@@ -1,0 +1,7 @@
+/target
+oxiscope-data/
+*.sqlite
+.DS_Store
+node_modules/
+web/dist/
+.claude/

@@ -1,0 +1,23 @@
+[package]
+name = "oxi-bench"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "oxi-bench"
+path = "src/main.rs"
+
+[dependencies]
+oxi-types = { workspace = true }
+oxi-store = { workspace = true }
+arrow = { workspace = true }
+datafusion = { workspace = true }
+tokio = { workspace = true }
+clap = { workspace = true }
+anyhow = { workspace = true }
+rand = { workspace = true }
+rand_distr = { workspace = true }
+chrono = { workspace = true }
