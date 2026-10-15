@@ -46,8 +46,10 @@ enum Command {
     Config,
     /// Query recent issues directly from local storage as JSON.
     Issues {
-        #[arg(long, default_value = "20")]
+        #[arg(long, default_value = "20", value_parser = parse_limit)]
         limit: usize,
+        #[arg(long, default_value = "0", value_parser = parse_offset)]
+        offset: usize,
     },
     /// Read a full event directly from local storage as JSON.
     Event { id: String },
@@ -58,8 +60,67 @@ enum Command {
 }
 
 #[tokio::main]
-async fn main() -> Result<()> {
-    let args = Args::parse();
+async fn main() -> std::process::ExitCode {
+    let args = match Args::try_parse() {
+        Ok(args) => args,
+        Err(error) if !error.use_stderr() => error.exit(),
+        Err(error) => {
+            print_error("invalid_arguments", &error.to_string());
+            return std::process::ExitCode::from(2);
+        }
+    };
+    match run(args).await {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            let code = error
+                .downcast_ref::<CliError>()
+                .map_or("operation_failed", |error| error.code);
+            print_error(code, &format!("{error:#}"));
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn print_error(code: &str, message: &str) {
+    eprintln!(
+        "{}",
+        json!({"schema_version":1,"error":{"code":code,"message":message}})
+    );
+}
+
+#[derive(Debug)]
+struct CliError {
+    code: &'static str,
+    message: &'static str,
+}
+
+impl std::fmt::Display for CliError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message)
+    }
+}
+
+impl std::error::Error for CliError {}
+
+fn parse_limit(input: &str) -> std::result::Result<usize, String> {
+    let value = input.parse::<usize>().map_err(|e| e.to_string())?;
+    if (1..=100).contains(&value) {
+        Ok(value)
+    } else {
+        Err("limit must be between 1 and 100".into())
+    }
+}
+
+fn parse_offset(input: &str) -> std::result::Result<usize, String> {
+    let value = input.parse::<usize>().map_err(|e| e.to_string())?;
+    if value <= 1_000_000 {
+        Ok(value)
+    } else {
+        Err("offset must be at most 1000000".into())
+    }
+}
+
+async fn run(args: Args) -> Result<()> {
     if matches!(args.command, Some(Command::Healthcheck)) {
         let host = if args.host.is_unspecified() {
             "127.0.0.1".parse()?
@@ -77,6 +138,17 @@ async fn main() -> Result<()> {
         stream.take(4096).read_to_string(&mut response)?;
         anyhow::ensure!(response.starts_with("HTTP/1.1 200"), "server is not ready");
         return Ok(());
+    }
+    if matches!(
+        args.command,
+        Some(Command::Issues { .. } | Command::Event { .. } | Command::Mcp)
+    ) && !args.data_dir.join("oxiscope.sqlite").is_file()
+    {
+        return Err(CliError {
+            code: "storage_not_initialized",
+            message: "storage does not exist; run config or serve with this data directory first",
+        }
+        .into());
     }
     let store = Store::open(&args.data_dir)?;
     match args.command.unwrap_or(Command::Serve) {
@@ -108,8 +180,14 @@ async fn main() -> Result<()> {
                 )?
             );
         }
-        Command::Issues { limit } => println!("{}", store.issues(limit, 0)?),
-        Command::Event { id } => println!("{}", store.event(&id)?.context("event not found")?),
+        Command::Issues { limit, offset } => println!("{}", store.issues(limit, offset)?),
+        Command::Event { id } => println!(
+            "{}",
+            store.event(&id)?.ok_or(CliError {
+                code: "event_not_found",
+                message: "event not found",
+            })?
+        ),
         Command::Mcp => oxi_mcp::run(store)?,
         Command::Serve => {
             let lock = std::fs::OpenOptions::new()

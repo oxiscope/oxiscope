@@ -80,6 +80,96 @@ fn cli_config_queries_and_stdio_protocol() {
     assert!(lines[1]["result"].is_object());
 }
 
+fn assert_json_error(output: std::process::Output, exit: i32, code: &str) {
+    assert_eq!(output.status.code(), Some(exit));
+    assert!(output.stdout.is_empty());
+    let error: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(error["schema_version"], 1);
+    assert_eq!(error["error"]["code"], code);
+    assert!(!error["error"]["message"].as_str().unwrap().is_empty());
+}
+
+#[test]
+fn agent_errors_are_json_and_queries_do_not_initialize_missing_storage() {
+    let parent = tempfile::tempdir().unwrap();
+    let dir = parent.path().join("missing");
+    for args in [vec!["issues"], vec!["event", "missing"], vec!["mcp"]] {
+        assert_json_error(
+            command(&dir, 8080).args(args).output().unwrap(),
+            1,
+            "storage_not_initialized",
+        );
+        assert!(!dir.exists());
+    }
+    for args in [
+        vec!["issues", "--limit", "0"],
+        vec!["issues", "--limit", "101"],
+        vec!["issues", "--limit", "no"],
+        vec!["issues", "--offset", "1000001"],
+        vec!["issues", "--offset", "no"],
+        vec!["unknown-command"],
+    ] {
+        assert_json_error(
+            command(&dir, 8080).args(args).output().unwrap(),
+            2,
+            "invalid_arguments",
+        );
+        assert!(!dir.exists());
+    }
+    let help = command(&dir, 8080).arg("--help").output().unwrap();
+    assert!(help.status.success());
+    assert!(help.stderr.is_empty());
+    assert!(String::from_utf8(help.stdout).unwrap().contains("Usage:"));
+    assert!(!dir.exists());
+
+    Store::open(&dir).unwrap();
+    assert_json_error(
+        command(&dir, 8080)
+            .args(["event", "missing"])
+            .output()
+            .unwrap(),
+        1,
+        "event_not_found",
+    );
+    std::fs::write(dir.join("oxiscope.sqlite"), b"invalid database").unwrap();
+    assert_json_error(
+        command(&dir, 8080).arg("issues").output().unwrap(),
+        1,
+        "operation_failed",
+    );
+}
+
+#[test]
+fn cli_issue_pages_follow_next_offset_without_duplicates() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path()).unwrap();
+    store
+        .ingest(vec![
+            json!({"message":"first"}),
+            json!({"message":"second"}),
+        ])
+        .unwrap();
+    let expected = store.issues(100, 0).unwrap();
+    let page = |offset: &str| {
+        let output = command(dir.path(), 8080)
+            .args(["issues", "--limit", "1", "--offset", offset])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert!(output.stderr.is_empty());
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    let first = page("0");
+    assert_eq!(first["next_offset"], 1);
+    assert_eq!(first["items"][0], expected["items"][0]);
+    let second = page(&first["next_offset"].to_string());
+    assert!(second["next_offset"].is_null());
+    assert_eq!(second["items"][0], expected["items"][1]);
+    let empty = page("1000000");
+    assert_eq!(empty["items"], json!([]));
+    assert!(empty["next_offset"].is_null());
+}
+
 struct Running(Child);
 impl Drop for Running {
     fn drop(&mut self) {
