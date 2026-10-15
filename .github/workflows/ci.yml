@@ -1,0 +1,75 @@
+name: POC checks
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+concurrency:
+  group: poc-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy, llvm-tools-preview
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo xtask check
+      - run: cargo install cargo-llvm-cov --version 0.8.7 --locked
+      - run: cargo llvm-cov --locked -p oxi-server -p oxi-ingest -p oxi-catalog -p oxi-mcp --fail-under-lines 90 --lcov --output-path target/coverage.lcov
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rust-coverage
+          path: target/coverage.lcov
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: tests/sdk/typescript/package-lock.json
+      - run: npm ci --prefix tests/sdk/typescript
+      - run: npx --no-install playwright install --with-deps chromium
+        working-directory: tests/sdk/typescript
+      - run: cargo xtask sdk-harness
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sdk-compatibility-report
+          path: target/sdk-harness.json
+  benchmark-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: cargo xtask benchmark --requests 100 --concurrency 1 --overload-concurrency 32
+      - name: Check functional benchmark contract (no speed threshold)
+        run: |
+          node --input-type=module <<'JS'
+          import { readFileSync } from 'node:fs';
+          import assert from 'node:assert/strict';
+          const report = JSON.parse(readFileSync('target/benchmark.json', 'utf8'));
+          assert.equal(report.status, 'complete');
+          assert.equal(report.phases[0].measurements.acknowledged, 100);
+          assert.equal(report.phases[0].measurements.errors, 0);
+          assert.equal(report.ready_after_stress, true);
+          JS
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: benchmark-smoke-report
+          path: target/benchmark.json
+  container:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker compose up --build -d --wait
+      - run: docker compose exec -T oxiscope oxiscope healthcheck
+      - run: docker compose down
+        if: always()
