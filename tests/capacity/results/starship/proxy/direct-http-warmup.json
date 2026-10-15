@@ -1,0 +1,164 @@
+{
+  "client_platform": {
+    "arch": "aarch64",
+    "family": "unix",
+    "os": "macos"
+  },
+  "client_profile": "release",
+  "drain_seconds": 0.25789325,
+  "drained": true,
+  "final_queue": {
+    "indexed_events": 5000,
+    "indexing_errors_since_start": 0,
+    "max_pending_bytes": 67108864,
+    "oldest_received_at": null,
+    "pending_bytes": 0,
+    "pending_events": 0,
+    "worker_alive": true
+  },
+  "finished_at": "2026-10-15T22:36:25.222472+00:00",
+  "initial_queue": {
+    "indexed_events": 0,
+    "indexing_errors_since_start": 0,
+    "max_pending_bytes": 67108864,
+    "oldest_received_at": null,
+    "pending_bytes": 0,
+    "pending_events": 0,
+    "worker_alive": true
+  },
+  "load": {
+    "acknowledged": 5000,
+    "acknowledged_latency_ms": {
+      "max": 37.530292,
+      "p50": 6.6,
+      "p95": 10.2,
+      "p99": 15.2,
+      "resolution_ms": 0.1
+    },
+    "acknowledged_per_second": 999.0867098613479,
+    "all_response_latency_ms": {
+      "max": 37.530292,
+      "p50": 6.6,
+      "p95": 10.2,
+      "p99": 15.2,
+      "resolution_ms": 0.1
+    },
+    "ambiguous": 0,
+    "client_schedule_misses": 0,
+    "elapsed_seconds": 5.004570625,
+    "outcomes": {
+      "200_acknowledged": 5000
+    },
+    "rejected": 0,
+    "scheduled": 5000,
+    "sent": 5000
+  },
+  "load_finished_at": "2026-10-15T22:36:24.886366+00:00",
+  "methodology": {
+    "automatic_retries": false,
+    "latency": "request task start to response, excluding schedule lag; histogram overflow quantiles are null",
+    "limitations": [
+      "Only first up to 100 acknowledged completions checked after drain; no crash injected",
+      "Queue samples include all server clients and existing data",
+      "Queue drain is not proof of zero loss",
+      "Target CPU, memory and disk resources must be collected separately"
+    ],
+    "load_model": "open_loop",
+    "payload": "synthetic printable ASCII padding, uncompressed, one issue; random is deterministic xorshift per ID, not SDK data",
+    "schedule_miss": "no available slot or scheduler over 10ms late; no deferred sends"
+  },
+  "queue_after_load": {
+    "indexed_events": 4989,
+    "indexing_errors_since_start": 0,
+    "max_pending_bytes": 67108864,
+    "oldest_received_at": 1792103784639,
+    "pending_bytes": 12705,
+    "pending_events": 11,
+    "worker_alive": true
+  },
+  "queue_samples": [
+    {
+      "queue": {
+        "indexed_events": 981,
+        "indexing_errors_since_start": 0,
+        "max_pending_bytes": 67108864,
+        "oldest_received_at": 1792103780632,
+        "pending_bytes": 18480,
+        "pending_events": 16,
+        "worker_alive": true
+      },
+      "seconds": 1.000753167
+    },
+    {
+      "queue": {
+        "indexed_events": 1988,
+        "indexing_errors_since_start": 0,
+        "max_pending_bytes": 67108864,
+        "oldest_received_at": 1792103781639,
+        "pending_bytes": 12705,
+        "pending_events": 11,
+        "worker_alive": true
+      },
+      "seconds": 2.003352875
+    },
+    {
+      "queue": {
+        "indexed_events": 2988,
+        "indexing_errors_since_start": 0,
+        "max_pending_bytes": 67108864,
+        "oldest_received_at": 1792103782637,
+        "pending_bytes": 16170,
+        "pending_events": 14,
+        "worker_alive": true
+      },
+      "seconds": 3.004786042
+    },
+    {
+      "queue": {
+        "indexed_events": 3991,
+        "indexing_errors_since_start": 0,
+        "max_pending_bytes": 67108864,
+        "oldest_received_at": 1792103783640,
+        "pending_bytes": 17325,
+        "pending_events": 15,
+        "worker_alive": true
+      },
+      "seconds": 4.00960725
+    },
+    {
+      "queue": {
+        "indexed_events": 5000,
+        "indexing_errors_since_start": 0,
+        "max_pending_bytes": 67108864,
+        "oldest_received_at": null,
+        "pending_bytes": 0,
+        "pending_events": 0,
+        "worker_alive": true
+      },
+      "seconds": 5.012766792
+    }
+  ],
+  "run_id": "f690fa2e59591031",
+  "schema_version": 1,
+  "settings": {
+    "base_url": "http://127.0.0.1:18080",
+    "certificate_validation": true,
+    "concurrency": 128,
+    "custom_ca": false,
+    "drain_timeout_secs": 120,
+    "http_version": "HTTP/1.1",
+    "payload_padding_bytes": 1024,
+    "payload_pattern": "Random",
+    "rate": 1000,
+    "seconds": 5,
+    "timeout_secs": 10,
+    "tls_backend": "rustls"
+  },
+  "started_at": "2026-10-15T22:36:19.881785+00:00",
+  "status": "completed",
+  "verification": {
+    "sampled": 100,
+    "scope": "first up to 100 acknowledged completions; no crash injected",
+    "verified": 100
+  }
+}

@@ -159,3 +159,187 @@ covered by `cargo xtask burst`; power-loss/hardware-loss behavior is not validat
 Capacity exhaustion is a503 with Retry-After, not silently discarded telemetry.
 Clients need persistent local spooling/retries to cover responses they never
 receive, admission rejection and server/network downtime.
+
+## Constrained Firecracker capacity lab
+
+`tests/capacity/firecracker/` contains the configuration and guest scripts used
+for the Starship experiment: one vCPU, 256 MiB guest RAM, no swap, a separate
+2 GiB ext4 data drive, and Firecracker `Writeback` block devices. The initial
+queue budget is 64 MiB and indexing runs every 10 ms during ingestion. This is
+an experimental target, not a published capacity guarantee.
+
+The Linux-only helper requires Firecracker/KVM, sudo, jq, e2fsprogs, OpenSSH,
+and a prepared Ubuntu rootfs containing bash, openssh-server, iproute2, procps,
+coreutils, mount, and the shared libraries required by the release binary.
+The measured base was Ubuntu 24.04. Packages were installed into a copied
+rootfs with service startup disabled; no existing runner service was started.
+The helper intentionally does not download images or install host packages.
+
+```sh
+# Run on the Linux host; use unused paths and subnet 172.30.247.0/30.
+lab=tests/capacity/firecracker/lab.sh
+work=/var/tmp/oxiscope-capacity-example
+"$lab" prepare "$work" /path/to/prepared-rootfs.ext4 /path/to/vmlinux /path/to/oxiscope
+"$lab" boot "$work"
+ssh -i "$work/id_ed25519" -o UserKnownHostsFile="$work/known_hosts" root@172.30.247.2
+# Inside the guest, synchronize UTC with the host before measurements:
+date -u -s @HOST_EPOCH_SECONDS
+oxiscope-lab-service start
+nohup oxiscope-lab-monitor >/run/monitor.log 2>&1 </dev/null &
+# Capture credentials privately; do not commit or publish this output.
+oxiscope --data-dir /data/oxiscope config
+```
+
+Use `oxiscope-lab-service stop`, `start [index-delay-ms]`, `kill`, and `status`
+inside the guest for server lifecycle and persisted queue inspection. The
+monitor records service RSS, guest available RAM, filesystem free space and
+allocated data-directory bytes every two seconds in `/run/oxiscope-metrics.csv`.
+It stops the service when free data space falls below 256 MiB; this is a coarse
+experimental guard, not a production disk quota. Capture metrics before stopping
+the VM because `/run` is temporary. After collecting results, stop the guest
+service, exit SSH, then run `"$lab" stop "$work"` on the host. Disk images and
+private keys remain in the private work directory for explicit later removal.
+Do not publish the database, keys, or server log without inspecting credentials.
+
+The helper refuses an existing work directory or tap, copies the source rootfs,
+uses a custom minimal init, and only creates the `oxilab0` host-only tap. It does
+not change host forwarding, NAT, firewall rules, or existing runner services.
+Only one lab using this fixed subnet/tap may run per host. Confirm the subnet is
+unused first. The measured configuration contains example asset paths; the helper
+rewrites them under the selected work directory.
+
+For a client on another machine, forward the guest port through the host:
+
+```sh
+ssh -N -L 18080:172.30.247.2:8080 starship
+```
+
+This path includes SSH/Tailscale overhead and multiplexing; report it with the
+results, and do not treat measured latency as pure server latency. Record client
+schedule misses separately from HTTP rejection and ambiguous delivery. Keep
+indexing enabled for sustained tests and observe whether backlog grows.
+
+The 256 MiB budget limits guest RAM, not the entire host footprint: Firecracker
+threads, host filesystem cache, SSH transport and other host workloads consume
+additional resources. The measured host used encrypted NVMe-backed btrfs; the
+data image was created with NOCOW before writes to disable compression. Guest
+ext4, host btrfs, encryption, and flush latency all affect results. The host was
+shared and no fixed IOPS quota or CPU affinity was applied. A minimal init also
+has lower overhead than a general-purpose VM running systemd and background
+services. Keep these conditions attached to any performance claim.
+
+### HTTP and TLS proxy comparisons
+
+The optional lab fixtures `nginx.conf`, `Caddyfile`, `guest-proxy.sh`, and
+`test-certificates.sh` compare direct HTTP with Nginx HTTP/TLS and Caddy HTTP/TLS.
+Install Nginx, Caddy and OpenSSL in the **copied** Ubuntu rootfs while the VM is
+off, keeping `/usr/sbin/policy-rc.d` set to exit 101. Do not mount an image that
+Firecracker is using. The measured packages were Ubuntu Nginx 1.24.0, Caddy
+2.6.2 and OpenSSL 3.0.13; these results do not characterize every newer release.
+
+Copy the proxy configs into `/etc/oxiscope-lab/`, install `guest-proxy.sh` as
+`/usr/local/bin/oxiscope-lab-proxy`, and generate private test certificates with:
+
+```sh
+# Inside the prepared guest (or chroot with the script installed):
+test-certificates.sh /etc/oxiscope-lab/tls
+nginx -t -c /etc/oxiscope-lab/nginx.conf
+caddy validate --config /etc/oxiscope-lab/Caddyfile --adapter caddyfile
+```
+
+The shared RSA-2048 leaf certificate is signed by an isolated seven-day test CA
+and includes `localhost` and `127.0.0.1`. Supply only `ca.crt` explicitly to the
+benchmark client. Never install this CA in global trust or publish its private
+key. Both proxies use the same certificate and HTTP/1.1; HTTP/2 and HTTP/3 are
+separate experiments. Direct TLS is not provided by the current API server.
+
+| Case | Guest port | Active extra process |
+| --- | --- | --- |
+| Direct HTTP | 8080 | None |
+| Nginx HTTP / TLS | 8081 / 8443 | Nginx master and one worker |
+| Caddy HTTP / TLS | 8082 / 8444 | Caddy |
+
+`oxiscope-lab-proxy direct`, `nginx`, or `caddy` stops the previous lab proxy and
+starts only the selected one. The proxy and Oxiscope share the same guest CPU
+and RAM budget. HTTP access logging is disabled. Nginx request/response buffering
+and upstream retries are disabled; Caddy uses its default unbuffered request
+path with zero retry duration. Both forward upstream errors and Retry-After,
+cap request bodies at 1 MiB, use 120-second idle timeouts and retain up to 64
+idle upstream connections. Nginx's request reuse limit is raised to 100,000 to
+avoid its default reconnection threshold during the comparison. Proxy process
+open-file limits are 4,096. These settings reduce confounders without asserting
+that the implementations have identical internal behavior.
+
+For paired runs, preserve the completed ingestion disk image offline and attach
+a **new** 2 GiB data image. Create `/data/oxiscope-proxy-benchmark-only` on this new
+disk. Only then can `oxiscope-lab-proxy reset` stop the server, remove the new
+benchmark database and restart it. Credentials change on every reset; capture
+them privately. Never place this marker on a production or evidence volume.
+
+Use the same fresh database, five-second warmup and 30-second measured load for
+each case, with the same rate, concurrency, payload, SDK event shape and client
+transport. This comparison is a short baseline, not a sustained capacity claim.
+Run `oxiscope-lab-proxy snapshot` before and after each measured phase to capture
+per-process CPU ticks, RSS, I/O counters and guest CPU/memory/disk counters.
+`guest-monitor.sh` adds summed Nginx master/worker RSS and Caddy RSS to its CSV.
+Retain raw counters, phase boundaries, client schedule misses and clock offset;
+report aggregate proxy memory rather than only the worker or server process.
+
+The client can forward all four proxy ports through the host with additional
+SSH `-L` arguments. TLS is then encrypted **inside** SSH, which is useful for a
+controlled same-path comparison but does not represent public TLS ingress.
+Keep certificate validation enabled and pass the isolated CA explicitly.
+
+Configuration semantics: [Nginx proxy module](https://nginx.org/en/docs/http/ngx_http_proxy_module.html),
+[Caddy reverse proxy](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy),
+and [Caddy request body limits](https://caddyserver.com/docs/caddyfile/directives/request_body).
+
+Run the matrix from the repository root on the separate client, after building
+the release xtask. Forward all five ports through **one** SSH connection for the
+comparison, including the direct path:
+
+```sh
+ssh -N -L 18080:172.30.247.2:8080 -L 18081:172.30.247.2:8081 \
+  -L 18082:172.30.247.2:8082 -L 18443:172.30.247.2:8443 \
+  -L 18444:172.30.247.2:8444 starship
+# In another terminal, with the prepared host helper at WORK/guest:
+tests/capacity/firecracker/proxy-matrix.sh target/firecracker/proxy
+OXISCOPE_LAB_REVERSE=1 OXISCOPE_LAB_SECONDS=15 OXISCOPE_LAB_STRESS_RATE=5000 \
+  tests/capacity/firecracker/proxy-matrix.sh target/firecracker/proxy-reverse
+node tests/capacity/summarize.mjs target/firecracker/proxy
+```
+
+`OXISCOPE_LAB_HOST` and `OXISCOPE_LAB_WORK` select the host and isolated work
+directory. The matrix expects WORK/guest to be an SSH wrapper accepting a quoted
+guest shell command. It removes its temporary credential JSON on exit, switches
+back to direct mode, and retains public reports/counters. Warmup delivery is also
+reported: the same offered schedule does not guarantee identical delivered seed
+counts if the client misses slots. A stress phase follows the measured phase in
+the same database. Resetting the database does not reset host/guest disk caches
+or eliminate shared-host noise.
+
+### Choosing a public HTTP entry point
+
+Oxiscope already serves HTTP; a second HTTP server is not inherently required.
+Direct HTTP is suitable for loopback, a controlled private network, or behind an
+existing ingress that terminates TLS. The current Oxiscope server does not
+terminate TLS itself. For a public VPS endpoint, use an HTTPS reverse proxy or
+load balancer, bind Oxiscope to loopback, and set its public base URL to the
+external HTTPS origin. Adding another proxy behind an existing ingress is optional.
+
+Caddy is a convenient option when automatic certificate acquisition and renewal
+matter. Nginx fits existing Nginx deployments and can have a smaller measured
+memory footprint; certificate provisioning is a separate configuration choice.
+The lab disables automatic HTTPS to share a private test certificate, so its
+Caddyfile is a benchmark fixture, not the public deployment default.
+
+Sentry self-hosted recommends a dedicated external load balancer/reverse proxy
+for TLS termination, client-IP forwarding and `/_health/` checks. Its Compose
+stack already contains an internal Nginx routing event APIs to Relay and other
+requests to Web. Those internal routing needs differ from this single-service
+POC. Neither reverse-proxy request buffering nor TLS changes Oxiscope's durable
+receipt contract: success must still follow the backend inbox commit.
+
+Sources: [Sentry production guidance](https://develop.sentry.dev/self-hosted/),
+[Sentry Nginx configuration](https://github.com/getsentry/self-hosted/blob/master/nginx.conf),
+[Caddy automatic HTTPS](https://caddyserver.com/docs/automatic-https).

@@ -1,0 +1,54 @@
+{
+  "schema_version": 1,
+  "experiment_date": "2026-10-15",
+  "server_revision": "0ffac53",
+  "server_sha256": "e174f6a195d881947ddcf2b3d8de59211b6fc29bfba0fe070a3fe447712dc0ee",
+  "client_revision_for_timestamped_direct_reports": "603afad",
+  "client_sha256_for_timestamped_direct_reports": "800d8106e6782c0aae67f4acbcf359cebdd657682a33cfebb5d79696d4ceb965",
+  "hypervisor": "Firecracker 1.15.1",
+  "host_cpu": "AMD Ryzen 7 8745HS, shared host, no fixed CPU affinity",
+  "guest_vcpus": 1,
+  "guest_memory_mib_profiles": [256, 128],
+  "guest_swap": false,
+  "guest_userspace": "Ubuntu 24.04, minimal custom init, no systemd background services",
+  "guest_kernel": "6.1.102",
+  "guest_kernel_sha256": "49ba99a5299444ac59dda2efc3569cc2d58a5d72ea6475a6bfc37aa0bf322e54",
+  "storage": {
+    "data_volume_gib": 2,
+    "guest_filesystem": "ext4",
+    "firecracker_cache_type": "Writeback",
+    "host_backing": "encrypted NVMe, btrfs; data image NOCOW to disable compression",
+    "iops_limit": null,
+    "sqlite": "WAL, synchronous=FULL",
+    "queue_max_bytes": 67108864,
+    "index_delay_ms": 10
+  },
+  "transport": "Separate macOS arm64 client through SSH/Tailscale tunnel to guest HTTP; connection reuse",
+  "workload": "One synthetic issue, unique event IDs, deterministic random printable ASCII padding, uncompressed envelopes",
+  "direct_run_order": [
+    "1cpu-256m-100eps.json",
+    "1cpu-256m-1000eps.json",
+    "1cpu-256m-5000eps.json",
+    "1cpu-256m-10000eps.json",
+    "1cpu-256m-3000eps-120s.json",
+    "1cpu-128m-1000eps-60s.json",
+    "1cpu-128m-100eps-64k.json"
+  ],
+  "sampled_resources": {
+    "interval_seconds": 2,
+    "256_mib_peak_server_rss_mib": 41.48046875,
+    "256_mib_min_guest_available_mib": 168.62890625,
+    "128_mib_peak_server_rss_mib": 43.359375,
+    "128_mib_min_guest_available_mib": 43.3671875
+  },
+  "limitations": [
+    "Exploratory trials of 15 to 120 seconds, not sustained production capacity guarantees or monetary cost measurements.",
+    "Direct runs share an accumulating database; the 128 MiB VM starts with 631142 indexed events. Memory profiles are not controlled same-data comparisons.",
+    "Guest RAM excludes VMM memory, host filesystem cache, SSH and load generator. No guest swap; host has swap and other workloads.",
+    "First three reports predate client timestamps; the first100 EPS report also predates the complete offered-window timing fix. Use their actual reported elapsed time.",
+    "Each run reads back only its first100 acknowledged completions. Indexed-count agreement and queue drain are not exhaustive per-ID crash recovery verification.",
+    "Resource samples may miss peaks; early256 MiB metric rows precede guest clock synchronization. Use clock-offset.json for later epoch correlation.",
+    "Maximum throughput is affected by client schedule misses, tunnel transport and server admission. A503 is a rejection, not successful delivery.",
+    "High-cardinality issues, long retention cleanup, TLS, and proxy overhead are separate workloads. Native direct reports have no TLS termination."
+  ]
+}

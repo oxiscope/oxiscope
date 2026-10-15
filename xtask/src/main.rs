@@ -1,6 +1,7 @@
 //! Development tooling only; never linked into the deployed server.
 mod benchmark;
 mod burst;
+mod capacity;
 mod check;
 mod harness;
 mod package;
@@ -19,6 +20,8 @@ struct Args {
 enum Task {
     /// Open-loop burst load, kill/restart recovery and capacity verification.
     Burst(burst::Options),
+    /// Measure a running remote server with bounded open-loop load and queue samples.
+    Capacity(capacity::Options),
     /// Measure release-server resources, throughput and latency locally.
     Benchmark(benchmark::Options),
     /// Run formatting, Clippy and tests for all active POC crates and tooling.
@@ -44,6 +47,7 @@ async fn main() -> Result<()> {
         .unwrap()
         .to_owned();
     match Args::parse().command {
+        Task::Capacity(options) => capacity::run(&root, options).await,
         Task::Burst(options) => burst::run(&root, options).await,
         Task::Benchmark(options) => benchmark::run(&root, options).await,
         Task::Check => check::run(&root),

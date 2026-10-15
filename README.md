@@ -234,3 +234,83 @@ are short bursts (roughly 0.25–1 second), not sustained capacity guarantees. T
 high-rate case with client misses did not deliver the full requested rate. Gzip
 payloads use highly compressible repeated ASCII. CI runs a smaller gzip burst
 and crash/replay check without a platform-dependent throughput threshold.
+
+## Remote capacity and constrained Firecracker experiments
+
+The Rust capacity client measures an existing server with normal indexing. It
+uses fixed-rate arrivals, bounded concurrency, unique event IDs and random ASCII
+padding. It records client scheduling misses separately from rejection and
+ambiguous delivery, samples queue depth, waits for drain, and reads back the first
+100 acknowledged completions. It does not inject a crash or verify every event ID.
+
+```sh
+cargo build --release --locked -p xtask
+# Keep the output of `oxiscope config` in a private, untracked file.
+target/release/xtask capacity --base-url http://127.0.0.1:18080 \
+  --config target/private-config.json --rate 1000 --seconds 60 \
+  --concurrency 128 --payload-bytes 1024 --report target/capacity.json
+# For a private test CA, use an HTTPS base URL and --ca-cert root.pem.
+# Public HTTPS uses normal certificate validation. HTTP/1.1 is forced for comparison.
+```
+
+[Starship reports](tests/capacity/results/starship/environment.json) retain the
+initial 2026-10-15 experiments on one Firecracker vCPU, SQLite WAL FULL and normal
+10ms indexing. The separate Mac client connected through an SSH/Tailscale tunnel.
+The 2GiB ext4 data disk used a compression-disabled backing image on encrypted
+NVMe/btrfs. These are short exploratory trials, not production capacity promises.
+
+| Guest RAM | Offered EPS / duration | ACK | Client misses | HTTP503 | ACK p99 |
+|---|---:|---:|---:|---:|---:|
+| 256MiB | 1,000 / 30s | 30,000 | 0 | 0 | 14.1ms |
+| 256MiB | 3,000 / 120s | 359,762 | 4 | 234 | 25.7ms |
+| 256MiB | 10,000 / 15s | 95,355 | 323 | 54,322 | 74.6ms |
+| 128MiB | 1,000 / 60s | 57,699 | 2,301 | 0 | 191.4ms |
+| 128MiB | 100 / 15s, 64KiB padding | 1,500 | 0 | 0 | 19.5ms |
+
+Other rows use 1KiB padding. All runs drained and their indexed-count increments
+matched their ACK totals; sampled readbacks succeeded. Ambiguous outcomes were
+zero. The database accumulated across these trials, and the 128MiB run started
+with 631,142 indexed events: these are **not** controlled comparisons of RAM size.
+Sampled peak server RSS was 41.5MiB/43.4MiB for the 256MiB/128MiB profiles. Guest RAM
+excludes Firecracker, host page cache, SSH and the load generator. The host used a
+shared Ryzen 7 8745HS without an IOPS quota; this does not establish a VPS price or
+identical performance on a cheap cloud instance.
+
+See [deployment instructions](docs/deployment.md#constrained-firecracker-capacity-lab)
+for the isolated lab and reverse-proxy matrix. CI checks accounting, durable
+receipt/readback contracts and TLS validation; it does not impose speed thresholds.
+
+### Proxy costs on the same constrained guest
+
+The [proxy environment](tests/capacity/results/starship/proxy-environment.json)
+records Nginx 1.24.0 and Caddy 2.6.2 Ubuntu packages sharing the same 1vCPU/256MiB
+guest with Oxiscope. The second matrix used one SSH tunnel for all paths, reversed
+the case order, and exercised HTTP/1.1 with a shared, validated test certificate.
+Each case started with a new database and warmup; a 15s 1,000-EPS phase preceded
+the following **15s offered 5,000-EPS** stress phase (75,000 scheduled events):
+
+| Path | Achieved ACK/s | Client misses | HTTP rejection | ACK p99 | Sampled proxy RSS peak |
+|---|---:|---:|---:|---:|---:|
+| Direct HTTP | 4,993 | 48 | 0 | 20.2ms | None |
+| Nginx HTTP | 4,967 | 444 | 0 | 26.1ms | 6.5MiB |
+| Nginx HTTPS | 4,780 | 2,888 | 0 | 52.8ms | 15.3MiB |
+| Caddy HTTP | 4,261 | 11,002 | 0 | 49.7ms | 49.7MiB |
+| Caddy HTTPS | 2,329 | 40,017 | 0 | 200.9ms | 54.0MiB |
+
+[Raw reports and resource summary](tests/capacity/results/starship/proxy-reverse/summary.json)
+retain actual delivery and resource brackets. All cases drained, indexed-count
+increments matched ACK totals, sampled readbacks succeeded and ambiguous outcomes
+were zero. Every stress case has client misses: these numbers are achieved
+throughput under this client/network/storage configuration, **not maximum or
+lossless capacity**. RSS excludes Oxiscope and guest OS; the total process RSS
+and guest available memory are in the summary.
+
+Tail latency varied substantially between repeats, including direct HTTP. The
+first matrix used separate SSH connections for direct/proxy paths and one Nginx
+HTTP sample was contaminated by a transient `caddy version` metadata command;
+both limitations are retained rather than hidden. Current results favor Nginx
+for this resource budget, while Caddy offers automatic public certificate
+management. They do not establish a general proxy ranking, newer-version results,
+or TLS handshake capacity. Separate [TLS rejection checks](tests/capacity/results/starship/proxy-rejection.json)
+verified that both proxies preserve backend503 and Retry-After1 without adding
+events. The backend remains responsible for durable acknowledgments.

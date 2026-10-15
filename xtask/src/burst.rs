@@ -251,7 +251,7 @@ impl Local {
     }
 }
 #[derive(Debug, PartialEq)]
-enum Outcome {
+pub(super) enum Outcome {
     Ack,
     Rejected(u16),
     Ambiguous(&'static str),
@@ -283,7 +283,13 @@ fn durable_receipt(body: &Value, id: &str, duplicate: bool) -> bool {
         && body["queued"] == true
         && body["durability"] == "sqlite_wal_full"
 }
-async fn send(client: &reqwest::Client, url: &str, id: &str, body: String, gzip: bool) -> Outcome {
+pub(super) async fn send(
+    client: &reqwest::Client,
+    url: &str,
+    id: &str,
+    body: String,
+    gzip: bool,
+) -> Outcome {
     let request = match request(client, url, body, gzip) {
         Ok(request) => request,
         Err(_) => return Outcome::Ambiguous("client_encoding_error"),

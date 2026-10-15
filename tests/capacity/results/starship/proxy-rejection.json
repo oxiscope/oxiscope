@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "transport": "HTTPS with explicit test CA verification",
+  "queue_max_bytes": 1,
+  "cases": [
+    {
+      "proxy": "nginx",
+      "status": 503,
+      "retry_after_seconds": 1,
+      "body": {
+        "code": "unavailable",
+        "error": "ingest queue capacity exhausted",
+        "retryable": true
+      }
+    },
+    {
+      "proxy": "caddy",
+      "status": 503,
+      "retry_after_seconds": 1,
+      "body": {
+        "code": "unavailable",
+        "error": "ingest queue capacity exhausted",
+        "retryable": true
+      }
+    }
+  ],
+  "indexed_before": 94732,
+  "indexed_after": 94732,
+  "pending_after": 0
+}
