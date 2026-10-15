@@ -23,20 +23,19 @@ for name in direct-http nginx-http caddy-http nginx-https caddy-https; do
   guest 'oxiscope-lab-proxy direct && oxiscope-lab-proxy reset'
   guest "oxiscope-lab-proxy $proxy"
   guest 'oxiscope --data-dir /data/oxiscope config' > "$out/config.json"
-  ca=()
-  if [[ "$base" = https:* ]]; then ca=(--ca-cert "$out/ca.crt"); fi
   ready=false
   for _attempt in {1..100}; do
-    curl_args=()
-    if [[ "$base" = https:* ]]; then curl_args=(--cacert "$out/ca.crt"); fi
-    if curl -fsS --max-time 1 "${curl_args[@]}" "$base/health/ready" >/dev/null 2>&1; then ready=true; break; fi
+    curl_args=(-fsS --max-time 1)
+    if [[ "$base" = https:* ]]; then curl_args+=(--cacert "$out/ca.crt"); fi
+    if curl "${curl_args[@]}" "$base/health/ready" >/dev/null 2>&1; then ready=true; break; fi
     sleep .1
   done
   "$ready" || { echo 'proxy readiness failed' >&2; exit 1; }
   args=(capacity --base-url "$base" --config "$out/config.json" --rate 1000 --concurrency 128 --payload-bytes 1024)
-  target/release/xtask "${args[@]}" "${ca[@]}" --seconds 5 --report "$out/$name-warmup.json"
+  if [[ "$base" = https:* ]]; then args+=(--ca-cert "$out/ca.crt"); fi
+  target/release/xtask "${args[@]}" --seconds 5 --report "$out/$name-warmup.json"
   guest 'oxiscope-lab-proxy snapshot' > "$out/$name-before.txt"
-  target/release/xtask "${args[@]}" "${ca[@]}" --seconds 30 --report "$out/$name.json"
+  target/release/xtask "${args[@]}" --seconds 30 --report "$out/$name.json"
   guest 'oxiscope-lab-proxy snapshot' > "$out/$name-after.txt"
 done
 guest 'cat /run/oxiscope-metrics.csv' > "$out/metrics.csv"
