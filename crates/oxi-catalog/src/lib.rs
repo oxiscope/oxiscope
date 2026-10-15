@@ -95,6 +95,7 @@ impl Store {
         let events = events
             .into_iter()
             .map(|mut e| {
+                anyhow::ensure!(e.is_object(), "event must be an object");
                 let id = match e.get("event_id") {
                     Some(Value::String(id)) => Uuid::parse_str(id).context("invalid event_id")?,
                     Some(_) => bail!("event_id must be a UUID string"),
@@ -167,6 +168,11 @@ impl Store {
             .map(|p| serde_json::from_str(&p).map_err(Into::into))
             .transpose()
     }
+}
+
+/// Validate an SDK event identity with the same parser used by persistence.
+pub fn valid_event_id(value: &Value) -> bool {
+    value.as_str().is_some_and(|id| Uuid::parse_str(id).is_ok())
 }
 
 fn issue_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {

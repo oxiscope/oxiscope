@@ -139,6 +139,11 @@ async fn http_contract_rejects_bad_input_and_exposes_only_public_metadata() {
         ("1", "broken", StatusCode::BAD_REQUEST),
         (
             "1",
+            "{}\n{\"type\":\"event\"}\n{\"event_id\":\"11111111111141118111111111111111-\"}",
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "1",
             "{}\n{\"type\":\"event\"}\n{\"event_id\":\"bad\"}",
             StatusCode::BAD_REQUEST,
         ),

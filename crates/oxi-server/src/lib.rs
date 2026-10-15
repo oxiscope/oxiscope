@@ -206,14 +206,10 @@ async fn envelope(
     }
     // Validate UUIDs at the edge so bad requests are 400, not storage errors.
     for event in &decoded.events {
-        if let Some(id) = event.get("event_id") {
-            let id = id
-                .as_str()
-                .ok_or(ApiError(StatusCode::BAD_REQUEST, "invalid event_id"))?;
-            let clean = id.replace('-', "");
-            if clean.len() != 32 || !clean.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return Err(ApiError(StatusCode::BAD_REQUEST, "invalid event_id"));
-            }
+        if let Some(id) = event.get("event_id")
+            && !oxi_catalog::valid_event_id(id)
+        {
+            return Err(ApiError(StatusCode::BAD_REQUEST, "invalid event_id"));
         }
     }
     let result = app.db(move |s| s.ingest(decoded.events)).await?;
@@ -268,4 +264,30 @@ async fn event(
         .await?
         .map(Json)
         .ok_or(ApiError(StatusCode::NOT_FOUND, "event not found"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use tower::ServiceExt;
+    #[tokio::test]
+    async fn overload_is_bounded_and_reports_unavailability() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = App::new(Store::open(dir.path()).unwrap()).unwrap();
+        let permit = app.slots.clone().acquire_many_owned(16).await.unwrap();
+        let res = router(app.clone())
+            .oneshot(Request::get("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(res.headers()["retry-after"], "1");
+        drop(permit);
+        let _db_permit = app.db_slots.clone().acquire_many_owned(16).await.unwrap();
+        let res = router(app)
+            .oneshot(Request::get("/health/ready").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
 }
