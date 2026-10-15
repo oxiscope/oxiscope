@@ -37,12 +37,12 @@ A returned event ID alone is never considered delivery evidence.
 ## One-command run
 
 ```sh
-python3 scripts/sdk-harness.py --install
+cargo xtask sdk-harness --install
 ```
 
 First run downloads pinned npm dependencies and Chromium, and builds both Rust
 executables. Subsequent runs need no `--install`. Requirements: current stable
-Rust plus a C compiler, Node.js 22.12+, Python 3.10+. Linux CI installs Playwright's
+Rust plus a C compiler and Node.js 22.12+. Linux CI installs Playwright's
 system dependencies with `playwright install --with-deps chromium`.
 
 The harness owns a temporary data directory and ephemeral loopback port. It never
@@ -67,7 +67,7 @@ binary attachments; they do not substitute for actual SDK coverage.
 ## Coverage and limitations
 
 Only the pinned SDK/runtime/error scenarios above are claimed. No blanket
-"all Sentry SDKs" claim. Add older JS majors, Python, Go, Java and .NET as separate
+"all Sentry SDKs" claim. Add older JS majors, Go, Java and .NET as separate
 fixtures. React/Next.js/Bun/Deno need their own runtime/integration checks;
 `@sentry/node` passing is not proof they work. SDK package size, framework
 instrumentation cost and browser source-map quality need separate evaluation.
@@ -84,8 +84,8 @@ root-cause accuracy or token usage. Those require an agent evaluation dataset.
 Run code checks:
 
 ```sh
-cargo test --locked -p oxi-server -p oxi-ingest -p oxi-catalog -p oxi-mcp
-cargo clippy --locked -p oxi-server -p oxi-ingest -p oxi-catalog -p oxi-mcp --all-targets -- -D warnings
+cargo test --locked -p xtask -p oxi-server -p oxi-ingest -p oxi-catalog -p oxi-mcp
+cargo clippy --locked -p xtask -p oxi-server -p oxi-ingest -p oxi-catalog -p oxi-mcp --all-targets -- -D warnings
 cargo llvm-cov --locked -p oxi-server -p oxi-ingest -p oxi-catalog -p oxi-mcp --summary-only
 ```
 
@@ -110,3 +110,8 @@ Local Rust validation (2026-10-15): 17 tests passed; POC line coverage **98.59%*
 including inline test blocks; it is not branch coverage or a statement that all
 failure modes are tested. CI requires at least 90% line coverage. See the retained
 [coverage summary](../tests/sdk/results/coverage-macos-arm64.txt).
+
+Rust tooling migration validation: all 21 tests passed (17 POC tests plus four
+`xtask` tests covering SDK event validation, failure reporting, archive formats,
+checksums and invalid package inputs). All three real SDK fixtures passed again.
+The coverage percentage above applies only to the POC crates, excluding `xtask`.

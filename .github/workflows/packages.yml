@@ -26,7 +26,7 @@ jobs:
         shell: bash
         env:
           BUILD_TARGET: ${{ matrix.target }}
-        run: python3 scripts/package.py "$BUILD_TARGET"
+        run: cargo xtask package "$BUILD_TARGET"
       - uses: actions/upload-artifact@v4
         with:
           name: oxiscope-${{ matrix.target }}

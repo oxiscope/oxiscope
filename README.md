@@ -77,13 +77,13 @@ Ingestion: `POST /api/1/envelope/`, authenticated with the separate DSN key.
 
 ## Verify with actual SDKs
 
-Requires Rust, Node.js 22.12+ and Python 3.10+. Python only orchestrates the test;
+Requires Rust and Node.js 22.12+. A Rust xtask orchestrates the test;
 all telemetry comes from official SDKs using their default HTTP transports.
 
 ```sh
-python3 scripts/sdk-harness.py --install
+cargo xtask sdk-harness --install
 # Subsequent runs:
-python3 scripts/sdk-harness.py
+cargo xtask sdk-harness
 ```
 
 The harness runs TypeScript/Node, TypeScript/Chromium and Rust fixtures against an

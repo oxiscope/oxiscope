@@ -38,7 +38,7 @@ Windows uses `oxiscope.exe`. macOS artifacts are currently unsigned; release
 signing/notarization is not implemented. No download/install URL is advertised
 until release assets actually exist. The current local macOS archive is built
 with `cargo build --release --locked -p oxi-server --target aarch64-apple-darwin`
-and packaged by `python3 scripts/package.py aarch64-apple-darwin`.
+and packaged by `cargo xtask package aarch64-apple-darwin`.
 
 ## Configuration
 
