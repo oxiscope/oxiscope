@@ -26,6 +26,9 @@ use tokio::{
 pub struct Options {
     #[arg(long)]
     pub base_url: String,
+    /// Additional trusted CA PEM bundle; HTTPS only, certificate and hostname checks remain enabled.
+    #[arg(long)]
+    pub ca_cert: Option<PathBuf>,
     /// Prefer OXISCOPE_CAPACITY_DSN to avoid command-line credential exposure.
     #[arg(long)]
     pub dsn: Option<String>,
@@ -208,6 +211,40 @@ fn capacity_envelope(dsn: &str, id: &str, bytes: usize, pattern: PayloadPattern)
         event
     )
 }
+fn capacity_client(options: &Options) -> Result<reqwest::Client> {
+    let url = reqwest::Url::parse(&options.base_url).context("invalid base-url")?;
+    ensure!(
+        matches!(url.scheme(), "http" | "https")
+            && url.path() == "/"
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none(),
+        "base-url must be HTTP(S) with root path, without credentials, query or fragment"
+    );
+    ensure!(
+        options.ca_cert.is_none() || url.scheme() == "https",
+        "--ca-cert requires an HTTPS base-url"
+    );
+    let mut builder = reqwest::Client::builder()
+        .no_proxy()
+        .http1_only()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(options.timeout_secs));
+    if let Some(path) = &options.ca_cert {
+        let pem = std::fs::read(path).context("read CA certificate bundle")?;
+        let certificates =
+            reqwest::Certificate::from_pem_bundle(&pem).context("invalid CA certificate bundle")?;
+        ensure!(
+            !certificates.is_empty(),
+            "CA bundle contains no certificates"
+        );
+        for certificate in certificates {
+            builder = builder.add_root_certificate(certificate);
+        }
+    }
+    builder.build().context("build capacity HTTP client")
+}
 pub async fn run(root: &Path, options: Options) -> Result<()> {
     let scheduled = options.validate()?;
     let config: Value = match &options.config {
@@ -229,22 +266,8 @@ pub async fn run(root: &Path, options: Options) -> Result<()> {
             .or_else(|| config["api_token"].as_str().map(str::to_owned)),
         "OXISCOPE_CAPACITY_READ_TOKEN",
     )?;
-    let url = reqwest::Url::parse(&options.base_url).context("invalid base-url")?;
-    ensure!(
-        url.scheme() == "http"
-            && url.path() == "/"
-            && url.username().is_empty()
-            && url.password().is_none()
-            && url.query().is_none()
-            && url.fragment().is_none(),
-        "base-url must be HTTP with root path, without credentials, query or fragment; use an SSH tunnel for remote targets"
-    );
+    let client = capacity_client(&options)?;
     let base = options.base_url.trim_end_matches('/').to_owned();
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(options.timeout_secs))
-        .build()?;
     let initial = queue(&client, &base, &token)
         .await
         .context("queue preflight failed")?;
@@ -351,7 +374,7 @@ pub async fn run(root: &Path, options: Options) -> Result<()> {
             verified += 1;
         }
     }
-    let report = json!({"schema_version":1,"started_at":started_at.to_rfc3339(),"load_finished_at":load_finished_at.to_rfc3339(),"finished_at":chrono::Utc::now().to_rfc3339(),"client_platform":{"os":std::env::consts::OS,"arch":std::env::consts::ARCH,"family":std::env::consts::FAMILY},"status":if !drained {"drain_timeout"} else if verified != verification_ids.len() {"verification_failed"} else {"completed"},"run_id":run_id,"client_profile":if cfg!(debug_assertions) {"debug"} else {"release"},"settings":{"base_url":base,"rate":options.rate,"seconds":options.seconds,"concurrency":options.concurrency,"payload_padding_bytes":options.payload_bytes,"payload_pattern":format!("{:?}",options.payload_pattern),"timeout_secs":options.timeout_secs,"drain_timeout_secs":options.drain_timeout_secs},"methodology":{"load_model":"open_loop","schedule_miss":"no available slot or scheduler over 10ms late; no deferred sends","payload":"synthetic printable ASCII padding, uncompressed, one issue; random is deterministic xorshift per ID, not SDK data","latency":"request task start to response, excluding schedule lag; histogram overflow quantiles are null","automatic_retries":false,"limitations":["Only first up to 100 acknowledged completions checked after drain; no crash injected","Queue samples include all server clients and existing data","Queue drain is not proof of zero loss","Target CPU, memory and disk resources must be collected separately"]},"load":results.report(scheduled,load_seconds),"verification":{"scope":"first up to 100 acknowledged completions; no crash injected","sampled":verification_ids.len(),"verified":verified},"queue_after_load":after_load,"initial_queue":initial,"queue_samples":samples,"final_queue":final_queue,"drained":drained,"drain_seconds":drain_seconds});
+    let report = json!({"schema_version":1,"started_at":started_at.to_rfc3339(),"load_finished_at":load_finished_at.to_rfc3339(),"finished_at":chrono::Utc::now().to_rfc3339(),"client_platform":{"os":std::env::consts::OS,"arch":std::env::consts::ARCH,"family":std::env::consts::FAMILY},"status":if !drained {"drain_timeout"} else if verified != verification_ids.len() {"verification_failed"} else {"completed"},"run_id":run_id,"client_profile":if cfg!(debug_assertions) {"debug"} else {"release"},"settings":{"base_url":base,"rate":options.rate,"seconds":options.seconds,"concurrency":options.concurrency,"payload_padding_bytes":options.payload_bytes,"payload_pattern":format!("{:?}",options.payload_pattern),"timeout_secs":options.timeout_secs,"http_version":"HTTP/1.1","tls_backend":"rustls","custom_ca":options.ca_cert.is_some(),"certificate_validation":true,"drain_timeout_secs":options.drain_timeout_secs},"methodology":{"load_model":"open_loop","schedule_miss":"no available slot or scheduler over 10ms late; no deferred sends","payload":"synthetic printable ASCII padding, uncompressed, one issue; random is deterministic xorshift per ID, not SDK data","latency":"request task start to response, excluding schedule lag; histogram overflow quantiles are null","automatic_retries":false,"limitations":["Only first up to 100 acknowledged completions checked after drain; no crash injected","Queue samples include all server clients and existing data","Queue drain is not proof of zero loss","Target CPU, memory and disk resources must be collected separately"]},"load":results.report(scheduled,load_seconds),"verification":{"scope":"first up to 100 acknowledged completions; no crash injected","sampled":verification_ids.len(),"verified":verified},"queue_after_load":after_load,"initial_queue":initial,"queue_samples":samples,"final_queue":final_queue,"drained":drained,"drain_seconds":drain_seconds});
     let path = options
         .report
         .unwrap_or_else(|| root.join("target/capacity.json"));
@@ -373,6 +396,7 @@ mod tests {
     fn options() -> Options {
         Options {
             base_url: "http://localhost".into(),
+            ca_cert: None,
             dsn: None,
             config: None,
             read_token: None,
@@ -455,5 +479,38 @@ mod tests {
         l.record(65000.0);
         assert!(l.report()["p99"].is_null());
         assert_eq!(l.report()["max"], 65000.0);
+    }
+    #[test]
+    fn transport_configuration_rejects_misleading_or_invalid_ca_options() {
+        let mut o = options();
+        assert!(capacity_client(&o).is_ok());
+        o.ca_cert = Some(PathBuf::from("missing.pem"));
+        assert!(
+            capacity_client(&o)
+                .unwrap_err()
+                .to_string()
+                .contains("requires an HTTPS")
+        );
+        o.base_url = "https://localhost".into();
+        assert!(
+            capacity_client(&o)
+                .unwrap_err()
+                .to_string()
+                .contains("read CA")
+        );
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), b"not a PEM certificate").unwrap();
+        o.ca_cert = Some(file.path().to_owned());
+        assert!(capacity_client(&o).is_err());
+        o.ca_cert = None;
+        for base in [
+            "ftp://localhost",
+            "https://user:secret@localhost",
+            "https://localhost/secret",
+            "https://localhost?token=secret",
+        ] {
+            o.base_url = base.into();
+            assert!(capacity_client(&o).is_err());
+        }
     }
 }
