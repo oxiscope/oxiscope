@@ -21,7 +21,8 @@ usage/highwater, separately from Rust counters. These are requested sizes, not R
 ## Local baseline: macOS arm64
 
 [Raw reports](../tests/profiling/results/macos-arm64/) were captured on macOS
-26.6.2 / APFS with the release profile. Production code is revision `8f6f707`;
+26.6.2 / APFS on an Apple M2 Max (12 logical CPUs, 32 GiB RAM), using Rust 1.98.1
+and the release profile. Production code is revision `8f6f707`;
 the profiler is `6dd186d`. No CPU or RAM limit was applied. Fixture events contain
 two stack frames, two breadcrumbs, tags, and deterministic padding; there is one
 issue. These are synthetic events, not a representative distribution of all SDK
