@@ -20,6 +20,14 @@ fn command(program: impl AsRef<std::ffi::OsStr>, cwd: &Path) -> Command {
 }
 
 async fn output(cmd: &mut Command, input: Option<String>) -> Result<Vec<u8>> {
+    process_output(cmd, input, false).await
+}
+
+async fn process_output(
+    cmd: &mut Command,
+    input: Option<String>,
+    expect_failure: bool,
+) -> Result<Vec<u8>> {
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     if input.is_some() {
         cmd.stdin(Stdio::piped());
@@ -38,7 +46,7 @@ async fn output(cmd: &mut Command, input: Option<String>) -> Result<Vec<u8>> {
         .context("child command timed out")??;
     // Never print SDK diagnostics: they may contain the DSN or API token.
     ensure!(
-        result.status.success(),
+        result.status.success() != expect_failure,
         "child command failed; diagnostics withheld to protect credentials"
     );
     Ok(result.stdout)
@@ -236,7 +244,8 @@ async fn exercise(
         server = local.start().await?;
         for id in all_ids { ensure!(local.get(&format!("/api/v1/events/{id}")).await?["event_id"]==id,"event missing after crash"); }
         ensure!(local.get("/api/v1/issues").await?["items"]==issues,"issue counts changed after crash");
-        check(report,"acknowledged_events_survive_process_kill_and_restart");
+check(report,"acknowledged_events_survive_process_kill_and_restart");
+failure_scenarios(root, &ts, &rust, &local, dsn, report).await?;
         Ok(())
     }.await;
     server
@@ -244,6 +253,96 @@ async fn exercise(
         .await
         .context("stop and reap harness server")?;
     result
+}
+
+async fn failure_scenarios(
+    root: &Path,
+    ts: &Path,
+    rust: &Path,
+    local: &Local,
+    dsn: &str,
+    report: &mut Value,
+) -> Result<()> {
+    report["failure_scenarios"] = json!([]);
+    for scenario in ["uncaught-exception", "unhandled-rejection", "panic"] {
+        let mut cmd = if scenario == "panic" {
+            command(
+                rust.join("target/debug")
+                    .join(executable("oxiscope-sdk-fixture")),
+                root,
+            )
+        } else {
+            let mut cmd = command("node", ts);
+            cmd.args(["--import", "tsx", "failures.ts"]);
+            cmd
+        };
+        cmd.env("SENTRY_DSN", dsn).env("HARNESS_SCENARIO", scenario);
+        let bytes = process_output(&mut cmd, None, true).await?;
+        let mut result = fixture_result(&bytes)?;
+        let id = string(&result, "id")?;
+        // Process has exited. A successful read proves crash handling drained the transport.
+        let event = local.get(&format!("/api/v1/events/{id}")).await?;
+        ensure!(event["event_id"] == id, "crash event ID mismatch");
+        ensure!(
+            event["tags"]["harness_scenario"] == scenario,
+            "crash scenario tag mismatch"
+        );
+        ensure!(
+            event["sdk"]["version"] == result["version"],
+            "crash SDK version mismatch"
+        );
+        let exceptions = values(&event["exception"]);
+        ensure!(!exceptions.is_empty(), "crash exception missing");
+        ensure!(
+            exceptions
+                .iter()
+                .any(|e| e["mechanism"]["handled"] == false),
+            "crash must be marked unhandled"
+        );
+        ensure!(
+            exceptions.iter().any(has_frames) || values(&event["threads"]).iter().any(has_frames),
+            "crash stack missing"
+        );
+        result["status"] = json!("pass");
+        result["persisted_after_process_exit"] = json!(true);
+        report["failure_scenarios"]
+            .as_array_mut()
+            .unwrap()
+            .push(result);
+        println!("PASS {scenario}: persisted after SDK process exit");
+    }
+    let bytes = output(
+        command("node", ts)
+            .args(["--import", "tsx", "failures.ts"])
+            .env("HARNESS_SCENARIO", "transport-failures"),
+        None,
+    )
+    .await?;
+    let mut result = fixture_result(&bytes)?;
+    ensure!(
+        result["disconnect"]["immediate_retry_observed"] == false
+            && result["rate_limit"]["subsequent_event_suppressed"] == true,
+        "unexpected SDK transport behavior"
+    );
+    result["status"] = json!("pass");
+    report["failure_scenarios"]
+        .as_array_mut()
+        .unwrap()
+        .push(result);
+    check(report, "crash_handlers_deliver_before_process_exit");
+    check(report, "node_transport_disconnect_and_retry_after");
+    println!("PASS Node transport failures: disconnect and Retry-After suppression");
+    Ok(())
+}
+
+fn fixture_result(bytes: &[u8]) -> Result<Value> {
+    serde_json::from_str(
+        std::str::from_utf8(bytes)?
+            .lines()
+            .last()
+            .context("missing fixture result")?,
+    )
+    .context("invalid fixture JSON")
 }
 
 fn string<'a>(v: &'a Value, key: &str) -> Result<&'a str> {

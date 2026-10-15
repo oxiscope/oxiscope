@@ -6,7 +6,22 @@ fn main() {
     options.release = Some("sdk-harness@1".into());
     options.environment = Some("test".into());
     options.attach_stacktrace = true;
+    let panic_scenario = std::env::var("HARNESS_SCENARIO").as_deref() == Ok("panic");
+    if panic_scenario {
+        options.before_send = Some(std::sync::Arc::new(|event| {
+            println!(
+                "{}",
+                serde_json::json!({"sdk":"rust","version":"0.49.3","scenario":"panic","panic_strategy":"unwind","shutdown":"guard_drop","id":event.event_id.simple().to_string()})
+            );
+            Some(event)
+        }));
+    }
     let guard = sentry::init((dsn, options));
+    if panic_scenario {
+        sentry::configure_scope(|scope| scope.set_tag("harness_scenario", "panic"));
+        // The SDK panic hook captures the event; guard Drop flushes while unwinding.
+        panic!("harness unhandled Rust panic");
+    }
     sentry::configure_scope(|scope| {
         scope.set_tag("harness", "rust");
         scope.set_context(
