@@ -1,3 +1,4 @@
+mod inbox;
 use axum::{
     Json, Router,
     body::{Body, Bytes, to_bytes},
@@ -7,6 +8,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
+pub use inbox::IngestConfig;
 use oxi_catalog::{Credentials, Store};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -27,16 +29,26 @@ pub struct App {
     keys: Credentials,
     slots: Arc<Semaphore>,
     db_slots: Arc<Semaphore>,
+    decode_slots: Arc<Semaphore>,
+    inbox: inbox::Inbox,
+    max_pending_bytes: u64,
 }
 
 impl App {
     pub fn new(store: Store) -> anyhow::Result<Self> {
+        Self::with_config(store, IngestConfig::default())
+    }
+    pub fn with_config(store: Store, config: IngestConfig) -> anyhow::Result<Self> {
         let keys = store.credentials()?;
+        let inbox = inbox::Inbox::start(Store::open(store.directory())?, config.clone())?;
         Ok(Self {
             store: Arc::new(Mutex::new(store)),
             keys,
-            slots: Arc::new(Semaphore::new(16)),
+            slots: Arc::new(Semaphore::new(128)),
             db_slots: Arc::new(Semaphore::new(16)),
+            decode_slots: Arc::new(Semaphore::new(8)),
+            inbox,
+            max_pending_bytes: config.max_pending_bytes,
         })
     }
     async fn db<T: Send + 'static>(
@@ -86,8 +98,8 @@ pub fn router(app: App) -> Router {
         .route("/", get(|| async { Json(json!({"name":"oxiscope","status":"poc","project_id":1,"capabilities":"/api/v1/capabilities"})) }))
         .route("/health/live", get(|| async { Json(json!({"status":"ok"})) }))
         .route("/health/ready", get(ready))
-        .route("/api/v1/capabilities", get(|| async { Json(json!({"schema_version":1,"signals":["errors"],"projects":1,"mcp":"stdio","max_event_bytes":oxi_ingest::MAX_EVENT,"unsupported":["source_maps","traces","logs","replay","profiles","attachments"],"durability":"SQLite WAL synchronous=FULL before HTTP success"})) }))
-        .route("/api/v1/issues", get(issues))
+        .route("/api/v1/capabilities", get(|| async { Json(json!({"schema_version":1,"signals":["errors"],"projects":1,"mcp":"stdio","max_event_bytes":oxi_ingest::MAX_EVENT,"unsupported":["source_maps","traces","logs","replay","profiles","attachments"],"durability":"SQLite inbox WAL synchronous=FULL before HTTP success; asynchronous indexing","ingest_receipt":"durable_queue","queue_status":"/api/v1/queue"})) }))
+        .route("/api/v1/queue", get(queue)).route("/api/v1/issues", get(issues))
         .route("/api/v1/issues/{id}", get(issue))
         .route("/api/v1/events/{id}", get(event))
         .layer(DefaultBodyLimit::max(oxi_ingest::MAX_BODY))
@@ -211,8 +223,20 @@ fn secret_equal(a: &str, b: &str) -> bool {
 }
 
 async fn ready(State(app): State<App>) -> Result<Json<Value>, ApiError> {
+    if !app.inbox.alive() {
+        return Err(ApiError::unavailable());
+    }
     app.db(|s| s.ready()).await?;
     Ok(Json(json!({"status":"ready"})))
+}
+
+async fn queue(State(app): State<App>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
+    read_auth(&headers, &app.keys.api_token)?;
+    let mut stats = app.db(|s| s.queue_stats()).await?;
+    stats["max_pending_bytes"] = json!(app.max_pending_bytes);
+    stats["worker_alive"] = json!(app.inbox.alive());
+    stats["indexing_errors_since_start"] = json!(app.inbox.indexing_errors());
+    Ok(Json(stats))
 }
 
 async fn envelope(
@@ -230,10 +254,19 @@ async fn envelope(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_owned();
-    let decoded = tokio::task::spawn_blocking(move || oxi_ingest::decode(&body, &encoding))
+    let decode_slot = app
+        .decode_slots
+        .clone()
+        .acquire_owned()
         .await
-        .map_err(|_| ApiError::unavailable())?
-        .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e.0))?;
+        .map_err(|_| ApiError::unavailable())?;
+    let decoded = tokio::task::spawn_blocking(move || {
+        let _slot = decode_slot;
+        oxi_ingest::decode(&body, &encoding)
+    })
+    .await
+    .map_err(|_| ApiError::unavailable())?
+    .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e.0))?;
     let mut supplied = Vec::new();
     if let Some(key) = query.get("sentry_key") {
         supplied.push(key.clone());
@@ -276,10 +309,20 @@ async fn envelope(
             return Err(ApiError(StatusCode::BAD_REQUEST, "invalid event_id"));
         }
     }
-    let result = app.db(move |s| s.ingest(decoded.events)).await?;
+    let result = app
+        .inbox
+        .enqueue(decoded.events)
+        .await
+        .map_err(|e| match e {
+            inbox::Failure::Capacity => ApiError(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "ingest queue capacity exhausted",
+            ),
+            inbox::Failure::Storage => ApiError::unavailable(),
+        })?;
     Ok(Json(
         json!({"id":result.event_ids.first(),"accepted":result.accepted,"duplicates":result.duplicates,
-        "event_ids":result.event_ids,"ignored_items":decoded.ignored}),
+        "event_ids":result.event_ids,"ignored_items":decoded.ignored,"queued":true,"durability":"sqlite_wal_full"}),
     ))
 }
 
@@ -339,7 +382,7 @@ mod tests {
     async fn overload_is_bounded_and_reports_unavailability() {
         let dir = tempfile::tempdir().unwrap();
         let app = App::new(Store::open(dir.path()).unwrap()).unwrap();
-        let permit = app.slots.clone().acquire_many_owned(16).await.unwrap();
+        let permit = app.slots.clone().acquire_many_owned(128).await.unwrap();
         let res = router(app.clone())
             .oneshot(
                 Request::post("/api/1/envelope/")

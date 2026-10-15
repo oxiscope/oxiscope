@@ -1,0 +1,280 @@
+//! Bounded admission and group commits. The in-memory channel is never an acknowledgment.
+use oxi_catalog::{IngestResult, Store};
+use serde_json::Value;
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc,
+    },
+    time::{Duration, Instant},
+};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
+
+#[derive(Clone)]
+pub struct IngestConfig {
+    /// Logical pending payload bytes, not a bound on total SQLite/WAL disk usage.
+    pub max_pending_bytes: u64,
+    /// Minimum interval between indexing batches; useful for testing slow consumers.
+    pub index_delay: Duration,
+}
+impl Default for IngestConfig {
+    fn default() -> Self {
+        Self {
+            max_pending_bytes: 256 * 1024 * 1024,
+            index_delay: Duration::from_millis(10),
+        }
+    }
+}
+#[derive(Debug)]
+pub enum Failure {
+    Capacity,
+    Storage,
+}
+struct Work {
+    events: Vec<Value>,
+    reply: oneshot::Sender<Result<IngestResult, Failure>>,
+    _memory: OwnedSemaphorePermit,
+}
+struct Inner {
+    sender: Option<mpsc::SyncSender<Work>>,
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+    memory: Arc<Semaphore>,
+    alive: Arc<AtomicBool>,
+    indexing_errors: Arc<AtomicU64>,
+}
+impl Drop for Inner {
+    fn drop(&mut self) {
+        self.sender.take();
+        if let Ok(thread) = self.thread.get_mut()
+            && let Some(thread) = thread.take()
+        {
+            let _ = thread.join();
+        }
+    }
+}
+#[derive(Clone)]
+pub struct Inbox(Arc<Inner>);
+impl Inbox {
+    pub fn start(mut store: Store, config: IngestConfig) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            config.max_pending_bytes > 0,
+            "queue capacity must be positive"
+        );
+        let (sender, receiver) = mpsc::sync_channel::<Work>(128);
+        let alive = Arc::new(AtomicBool::new(true));
+        let indexing_errors = Arc::new(AtomicU64::new(0));
+        let live = alive.clone();
+        let errors = indexing_errors.clone();
+        let thread = std::thread::Builder::new()
+            .name("durable-inbox".into())
+            .spawn(move || {
+                struct Exit(Arc<AtomicBool>);
+                impl Drop for Exit {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::Relaxed);
+                    }
+                }
+                let _exit = Exit(live);
+                let mut next_index = Instant::now() + config.index_delay;
+                loop {
+                    let mut work = Vec::new();
+                    let mut closed = false;
+                    match receiver.try_recv() {
+                        Ok(first) => {
+                            work.push(first);
+                            // A short bounded window amortizes fsync across concurrent SDK requests.
+                            std::thread::sleep(Duration::from_millis(2));
+                            while work.len() < 64 {
+                                match receiver.try_recv() {
+                                    Ok(item) => work.push(item),
+                                    Err(mpsc::TryRecvError::Empty) => break,
+                                    Err(mpsc::TryRecvError::Disconnected) => {
+                                        closed = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        Err(mpsc::TryRecvError::Empty) => {}
+                        Err(mpsc::TryRecvError::Disconnected) => closed = true,
+                    }
+                    if !work.is_empty() {
+                        let batches = work
+                            .iter_mut()
+                            .map(|w| std::mem::take(&mut w.events))
+                            .collect();
+                        match store.enqueue_batches(batches, config.max_pending_bytes) {
+                            Ok(results) => {
+                                for (item, result) in work.into_iter().zip(results) {
+                                    let _ = item.reply.send(result.map_err(|_| Failure::Capacity));
+                                }
+                            }
+                            Err(error) => {
+                                eprintln!("durable inbox commit failed: {error}");
+                                for item in work {
+                                    let _ = item.reply.send(Err(Failure::Storage));
+                                }
+                            }
+                        }
+                    }
+                    if closed {
+                        break;
+                    } // Unindexed acknowledged data stays durable for next startup.
+                    if Instant::now() >= next_index {
+                        match store.drain_pending(256) {
+                            Ok(_) => next_index = Instant::now() + config.index_delay,
+                            Err(error) => {
+                                errors.fetch_add(1, Ordering::Relaxed);
+                                eprintln!(
+                                    "inbox indexing failed; retaining pending events: {error}"
+                                );
+                                next_index = Instant::now()
+                                    + Duration::from_millis(250).max(config.index_delay);
+                            }
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            })?;
+        Ok(Self(Arc::new(Inner {
+            sender: Some(sender),
+            thread: Mutex::new(Some(thread)),
+            memory: Arc::new(Semaphore::new(16 * 1024 * 1024)),
+            alive,
+            indexing_errors,
+        })))
+    }
+    pub async fn enqueue(&self, events: Vec<Value>) -> Result<IngestResult, Failure> {
+        let size: usize = events.iter().map(|e| e.to_string().len()).sum();
+        let size = u32::try_from(size.max(1)).map_err(|_| Failure::Capacity)?;
+        let memory = self
+            .0
+            .memory
+            .clone()
+            .try_acquire_many_owned(size)
+            .map_err(|_| Failure::Capacity)?;
+        let (reply, response) = oneshot::channel();
+        self.0
+            .sender
+            .as_ref()
+            .unwrap()
+            .try_send(Work {
+                events,
+                reply,
+                _memory: memory,
+            })
+            .map_err(|_| Failure::Capacity)?;
+        response.await.map_err(|_| Failure::Storage)?
+    }
+    pub fn alive(&self) -> bool {
+        self.0.alive.load(Ordering::Relaxed)
+    }
+    pub fn indexing_errors(&self) -> u64 {
+        self.0.indexing_errors.load(Ordering::Relaxed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    #[tokio::test]
+    async fn admission_is_durable_bounded_and_recovers_after_invalid_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let inbox = Inbox::start(
+            Store::open(dir.path()).unwrap(),
+            IngestConfig {
+                max_pending_bytes: 300,
+                index_delay: Duration::from_secs(60),
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            inbox.enqueue(vec![json!({"event_id":"invalid"})]).await,
+            Err(Failure::Storage)
+        ));
+        let event = json!({"event_id":"11111111111141118111111111111111","message":"recover"});
+        assert_eq!(
+            inbox.enqueue(vec![event.clone()]).await.unwrap().accepted,
+            1
+        );
+        assert_eq!(inbox.enqueue(vec![event]).await.unwrap().duplicates, 1);
+        assert!(matches!(
+            inbox
+                .enqueue(vec![json!({"message":"x".repeat(400)})])
+                .await,
+            Err(Failure::Capacity)
+        ));
+        drop(inbox);
+        let mut store = Store::open(dir.path()).unwrap();
+        assert_eq!(store.queue_stats().unwrap()["pending_events"], 1);
+        assert_eq!(store.drain_pending(10).unwrap(), 1);
+        assert!(
+            store
+                .event("11111111111141118111111111111111")
+                .unwrap()
+                .is_some()
+        );
+    }
+    #[tokio::test]
+    async fn cancelled_receipt_still_commits_and_shutdown_finishes_admitted_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let inbox = Inbox::start(
+            Store::open(dir.path()).unwrap(),
+            IngestConfig {
+                index_delay: Duration::from_secs(60),
+                ..IngestConfig::default()
+            },
+        )
+        .unwrap();
+        // Simulate a disconnected HTTP caller after admission but before receipt.
+        let (reply, response) = oneshot::channel();
+        drop(response);
+        let memory = inbox.0.memory.clone().acquire_owned().await.unwrap();
+        inbox
+            .0
+            .sender
+            .as_ref()
+            .unwrap()
+            .try_send(Work {
+                events: vec![
+                    json!({"event_id":"22222222222242228222222222222222","message":"client gone"}),
+                ],
+                reply,
+                _memory: memory,
+            })
+            .unwrap();
+        drop(inbox); // Joins writer after remaining admitted channel work commits.
+        let mut store = Store::open(dir.path()).unwrap();
+        assert_eq!(store.queue_stats().unwrap()["pending_events"], 1);
+        let results = store
+            .enqueue_batches(
+                vec![vec![json!({"event_id":"22222222222242228222222222222222"})]],
+                10000,
+            )
+            .unwrap();
+        assert_eq!(results[0].as_ref().unwrap().duplicates, 1);
+    }
+    #[tokio::test]
+    async fn exhausted_memory_admission_never_acknowledges() {
+        let dir = tempfile::tempdir().unwrap();
+        let inbox =
+            Inbox::start(Store::open(dir.path()).unwrap(), IngestConfig::default()).unwrap();
+        let _all = inbox
+            .0
+            .memory
+            .clone()
+            .acquire_many_owned(16 * 1024 * 1024)
+            .await
+            .unwrap();
+        assert!(matches!(
+            inbox.enqueue(vec![json!({"message":"full"})]).await,
+            Err(Failure::Capacity)
+        ));
+        assert_eq!(
+            Store::open(dir.path()).unwrap().queue_stats().unwrap()["pending_events"],
+            0
+        );
+    }
+}
