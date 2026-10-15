@@ -1,0 +1,8 @@
+{
+  "client_before_epoch": 1792103395.376652,
+  "client_after_epoch": 1792103395.423894,
+  "host_epoch": 1792103395.4580147,
+  "client_midpoint_minus_host_seconds": -0.05774188041687012,
+  "round_trip_seconds": 0.047241926193237305,
+  "normalization": "Add client_midpoint_minus_host_seconds to raw host/guest epoch when correlating with client samples; raw logs unchanged."
+}
