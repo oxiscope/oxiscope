@@ -32,6 +32,32 @@ jobs:
         with:
           name: sdk-compatibility-report
           path: target/sdk-harness.json
+  benchmark-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: cargo xtask benchmark --requests 100 --concurrency 1 --overload-concurrency 32
+      - name: Check functional benchmark contract (no speed threshold)
+        run: |
+          node --input-type=module <<'JS'
+          import { readFileSync } from 'node:fs';
+          import assert from 'node:assert/strict';
+          const report = JSON.parse(readFileSync('target/benchmark.json', 'utf8'));
+          assert.equal(report.status, 'complete');
+          assert.equal(report.phases[0].measurements.acknowledged, 100);
+          assert.equal(report.phases[0].measurements.errors, 0);
+          assert.equal(report.ready_after_stress, true);
+          JS
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: benchmark-smoke-report
+          path: target/benchmark.json
   container:
     runs-on: ubuntu-latest
     steps:

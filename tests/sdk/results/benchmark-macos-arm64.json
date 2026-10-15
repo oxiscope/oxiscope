@@ -1,0 +1,116 @@
+{
+  "idle_rss_bytes": 5029888,
+  "methodology": {
+    "cpu": "server cumulative CPU delta from ps divided by worker completion wall time; 100% equals one CPU core; null when unavailable or phase duration is less than five CPU timer ticks; ps sampling brackets rather than exactly matches the phase",
+    "elapsed": "start before spawning workers to last worker completion; excludes result collection and final resource sampling",
+    "limitations": [
+      "client and server share host resources",
+      "closed-loop latency excludes queueing before a worker sends",
+      "two phases share a database; stress runs second",
+      "no warmup; first requests include cold-cache effects",
+      "no performance pass/fail thresholds; compare only equivalent hosts and filesystems"
+    ],
+    "load_model": "closed_loop",
+    "profile": "release",
+    "rss": "server process only; ps samples every approximately 100ms; null when unavailable; sampled peak is not a true peak",
+    "storage": "temporary local directory, SQLite WAL FULL",
+    "transport": "HTTP loopback, uncompressed envelopes, keepalive, no retries"
+  },
+  "phases": [
+    {
+      "measurements": {
+        "acknowledged": 10000,
+        "acknowledged_events_per_second": 11121.881825696984,
+        "completed_requests_per_second": 11121.881825696984,
+        "concurrency": 8,
+        "cpu_quantization_warning": false,
+        "cpu_timer_resolution_seconds": 0.01,
+        "elapsed_seconds": 0.899128417,
+        "errors": 0,
+        "latency_ms_acknowledged": {
+          "max": 2.7815000000000003,
+          "method": "nearest_rank",
+          "p50": 0.6351249999999999,
+          "p95": 1.200333,
+          "p99": 1.5253750000000001
+        },
+        "latency_ms_all": {
+          "max": 2.7815000000000003,
+          "method": "nearest_rank",
+          "p50": 0.6351249999999999,
+          "p95": 1.200333,
+          "p99": 1.5253750000000001
+        },
+        "outcomes": {
+          "200": 10000
+        },
+        "request_body_bytes": 13350000,
+        "requests": 10000,
+        "sampled_peak_rss_bytes": 13254656,
+        "server_cpu_percent_one_core": 169.05260375059416,
+        "server_cpu_seconds": 1.52,
+        "short_phase_warning": true,
+        "storage_bytes_after": 19824432,
+        "storage_bytes_before": 73784,
+        "storage_growth_bytes": 19750648
+      },
+      "name": "baseline"
+    },
+    {
+      "measurements": {
+        "acknowledged": 2303,
+        "acknowledged_events_per_second": 8693.064588518675,
+        "completed_requests_per_second": 37746.69816985964,
+        "concurrency": 64,
+        "cpu_quantization_warning": false,
+        "cpu_timer_resolution_seconds": 0.01,
+        "elapsed_seconds": 0.264923834,
+        "errors": 7697,
+        "latency_ms_acknowledged": {
+          "max": 17.511291,
+          "method": "nearest_rank",
+          "p50": 2.602208,
+          "p95": 5.230292,
+          "p99": 9.02825
+        },
+        "latency_ms_all": {
+          "max": 17.511291,
+          "method": "nearest_rank",
+          "p50": 1.1845,
+          "p95": 3.3577500000000002,
+          "p99": 5.573333
+        },
+        "outcomes": {
+          "200": 2303,
+          "503": 7697
+        },
+        "request_body_bytes": 13350000,
+        "requests": 10000,
+        "sampled_peak_rss_bytes": 17694720,
+        "server_cpu_percent_one_core": 200.057500300256,
+        "server_cpu_seconds": 0.5299999999999998,
+        "short_phase_warning": true,
+        "storage_bytes_after": 23437104,
+        "storage_bytes_before": 19824432,
+        "storage_growth_bytes": 3612672
+      },
+      "name": "stress"
+    }
+  ],
+  "platform": {
+    "arch": "aarch64",
+    "logical_cpus": 12,
+    "os": "macos"
+  },
+  "ready_after_stress": true,
+  "schema_version": 1,
+  "settings": {
+    "concurrency": 8,
+    "overload_concurrency": 64,
+    "padding_bytes": 1024,
+    "request_timeout_seconds": 10,
+    "requests_per_phase": 10000
+  },
+  "started_at": "2026-10-15T21:16:28.090287+00:00",
+  "status": "complete"
+}

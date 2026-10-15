@@ -128,3 +128,31 @@ Stable codes include `invalid_arguments`, `storage_not_initialized`,
 Queries against missing storage fail without creating a data directory. Local
 queries and MCP require privileged filesystem access; opening an existing store
 may run migrations, so this is not a SQLite read-only connection.
+
+## Measure the local release server
+
+```sh
+cargo xtask benchmark
+cargo xtask benchmark --requests 20000 --concurrency 8 --overload-concurrency 64
+```
+
+The command builds a release binary, starts an isolated temporary database, runs
+baseline and stress phases, checks readiness afterward, and removes the server
+and data. Results default to `target/benchmark.json`; use `--report PATH` to keep
+a comparison. Each phase records successful acknowledgments separately from
+HTTP/transport failures, latency percentiles, throughput, sampled server RSS,
+CPU when measurable, and SQLite/WAL storage growth. Memory/CPU fields are null
+when the platform cannot supply them. The stress phase does not require overload
+to occur; the outcome counts show what actually happened.
+
+These are closed-loop measurements on a shared local host, with no warmup.
+Sampled RSS is not a true peak, short phases give coarse resource measurements,
+and latency excludes time waiting for a worker. Compare equivalent machines,
+filesystems and settings; `status: complete` means measurement completed, not a
+performance guarantee. The benchmark never retries failed events.
+
+A retained [macOS arm64 measurement](tests/sdk/results/benchmark-macos-arm64.json)
+records 10,000/10,000 baseline acknowledgments and 2,303 stress acknowledgments
+with 7,697 HTTP 503 responses; readiness passed afterward. Both phases were
+shorter than one second, so use this as functional evidence and an initial
+measurement, not a sustained-load result.

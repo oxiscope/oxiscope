@@ -105,16 +105,16 @@ References:
 the three passing SDK runs on macOS arm64, including 9 persisted events and
 process-crash recovery. This is functional compatibility evidence, not a load test.
 
-Local Rust validation (2026-10-15): 17 tests passed; POC line coverage **98.59%**
-(980/994 lines), region coverage 95.37%. This is cargo-llvm-cov's source report,
+Local Rust validation (2026-10-15): 20 POC tests passed; POC line coverage **98.51%**
+(1056/1072 lines), region coverage 95.37%. This is cargo-llvm-cov's source report,
 including inline test blocks; it is not branch coverage or a statement that all
 failure modes are tested. CI requires at least 90% line coverage. See the retained
 [coverage summary](../tests/sdk/results/coverage-macos-arm64.txt).
 
-Rust tooling migration validation: all 21 tests passed (17 POC tests plus four
-`xtask` tests covering SDK event validation, failure reporting, archive formats,
-checksums and invalid package inputs). All three real SDK fixtures passed again.
-The coverage percentage above applies only to the POC crates, excluding `xtask`.
+Combined validation: all 29 tests passed (20 POC tests plus nine `xtask` tests).
+Tooling tests cover SDK event validation, failure reporting, archive formats,
+checksums, invalid inputs, benchmark percentiles, CPU timer resolution and storage
+accounting. The coverage percentage above excludes `xtask`.
 
 ## Failure-scenario evidence
 
