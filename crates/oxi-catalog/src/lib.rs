@@ -636,6 +636,62 @@ mod inbox_tests {
     }
 
     #[test]
+    fn failed_group_commit_exposes_no_partial_receipts() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        store.conn.execute_batch("CREATE TRIGGER fail_receipt BEFORE INSERT ON inbox WHEN NEW.id='00000000000000000000000000000002' BEGIN SELECT RAISE(ABORT,'simulated disk error'); END;").unwrap();
+        assert!(
+            store
+                .enqueue_batches(vec![vec![event(1)], vec![event(2)]], 4096)
+                .is_err()
+        );
+        assert_eq!(store.queue_stats().unwrap()["pending_events"], 0);
+        assert_eq!(store.queue_stats().unwrap()["pending_bytes"], 0);
+        store
+            .conn
+            .execute_batch("DROP TRIGGER fail_receipt;")
+            .unwrap();
+        assert_eq!(
+            store
+                .enqueue_batches(vec![vec![event(1), event(2)]], 4096)
+                .unwrap()
+                .remove(0)
+                .unwrap()
+                .accepted,
+            2
+        );
+    }
+
+    #[test]
+    fn separate_admission_and_indexer_connections_preserve_all_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut admission = Store::open(dir.path()).unwrap();
+        let mut indexer = Store::open(dir.path()).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for n in 1..=100 {
+                    let result = admission
+                        .enqueue_batches(vec![vec![event(n)]], 1024 * 1024)
+                        .unwrap()
+                        .remove(0)
+                        .unwrap();
+                    assert_eq!(result.accepted, 1);
+                }
+            });
+            scope.spawn(|| {
+                for _ in 0..100 {
+                    indexer.drain_pending(3).unwrap();
+                    std::thread::yield_now();
+                }
+            });
+        });
+        while indexer.drain_pending(3).unwrap() != 0 {}
+        assert_eq!(admission.queue_stats().unwrap()["pending_events"], 0);
+        assert_eq!(admission.queue_stats().unwrap()["indexed_events"], 100);
+        assert_eq!(admission.issues(10, 0).unwrap()["items"][0]["count"], 100);
+    }
+
+    #[test]
     fn migration_preserves_v1_credentials_and_events() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::open(dir.path()).unwrap();
