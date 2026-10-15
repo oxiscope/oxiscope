@@ -1,0 +1,271 @@
+use axum::{
+    Json, Router,
+    body::Bytes,
+    extract::{DefaultBodyLimit, Path, Query, Request, State},
+    http::{HeaderMap, Method, StatusCode, header},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::get,
+};
+use oxi_catalog::{Credentials, Store};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::sync::Semaphore;
+use tower_http::{
+    cors::{Any, CorsLayer},
+    timeout::TimeoutLayer,
+};
+
+#[derive(Clone)]
+pub struct App {
+    store: Arc<Mutex<Store>>,
+    keys: Credentials,
+    slots: Arc<Semaphore>,
+    db_slots: Arc<Semaphore>,
+}
+
+impl App {
+    pub fn new(store: Store) -> anyhow::Result<Self> {
+        let keys = store.credentials()?;
+        Ok(Self {
+            store: Arc::new(Mutex::new(store)),
+            keys,
+            slots: Arc::new(Semaphore::new(16)),
+            db_slots: Arc::new(Semaphore::new(16)),
+        })
+    }
+    async fn db<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&mut Store) -> anyhow::Result<T> + Send + 'static,
+    ) -> Result<T, ApiError> {
+        let store = self.store.clone();
+        let permit = self
+            .db_slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| ApiError::unavailable())?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let mut store = store
+                .lock()
+                .map_err(|_| anyhow::anyhow!("database mutex poisoned"))?;
+            work(&mut store)
+        })
+        .await
+        .map_err(|_| ApiError::unavailable())?
+        .map_err(|err| {
+            eprintln!("database operation failed: {err}");
+            ApiError::unavailable()
+        })
+    }
+}
+
+pub fn router(app: App) -> Router {
+    let ingest = Router::new()
+        .route("/api/{project}/envelope/", axum::routing::post(envelope))
+        .layer(
+            CorsLayer::new()
+                .allow_origin(Any)
+                .allow_methods([Method::POST, Method::OPTIONS])
+                .allow_headers([
+                    header::CONTENT_TYPE,
+                    header::CONTENT_ENCODING,
+                    axum::http::HeaderName::from_static("x-sentry-auth"),
+                ])
+                .expose_headers([
+                    header::RETRY_AFTER,
+                    axum::http::HeaderName::from_static("x-sentry-rate-limits"),
+                ]),
+        );
+    Router::new().merge(ingest)
+        .route("/", get(|| async { Json(json!({"name":"oxiscope","status":"poc","project_id":1,"capabilities":"/api/v1/capabilities"})) }))
+        .route("/health/live", get(|| async { Json(json!({"status":"ok"})) }))
+        .route("/health/ready", get(ready))
+        .route("/api/v1/capabilities", get(|| async { Json(json!({"schema_version":1,"signals":["errors"],"projects":1,"mcp":"stdio","max_event_bytes":oxi_ingest::MAX_EVENT,"unsupported":["source_maps","traces","logs","replay","profiles","attachments"],"durability":"SQLite WAL synchronous=FULL before HTTP success"})) }))
+        .route("/api/v1/issues", get(issues))
+        .route("/api/v1/issues/{id}", get(issue))
+        .route("/api/v1/events/{id}", get(event))
+        .layer(DefaultBodyLimit::max(oxi_ingest::MAX_BODY))
+        .layer(TimeoutLayer::with_status_code(StatusCode::REQUEST_TIMEOUT, Duration::from_secs(15)))
+        .layer(middleware::from_fn_with_state(app.clone(), capacity))
+        .with_state(app)
+}
+
+async fn capacity(State(app): State<App>, request: Request, next: Next) -> Response {
+    let Ok(_slot) = app.slots.clone().try_acquire_owned() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::RETRY_AFTER, "1")],
+            Json(json!({"error":"server busy"})),
+        )
+            .into_response();
+    };
+    next.run(request).await
+}
+
+#[derive(Debug)]
+struct ApiError(StatusCode, &'static str);
+impl ApiError {
+    fn unavailable() -> Self {
+        Self(StatusCode::SERVICE_UNAVAILABLE, "storage unavailable")
+    }
+}
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.0, Json(json!({"error":self.1}))).into_response()
+    }
+}
+
+fn read_auth(headers: &HeaderMap, expected: &str) -> Result<(), ApiError> {
+    let actual = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "));
+    if actual.is_some_and(|v| secret_equal(v, expected)) {
+        Ok(())
+    } else {
+        Err(ApiError(
+            StatusCode::UNAUTHORIZED,
+            "API bearer token required",
+        ))
+    }
+}
+
+fn secret_equal(a: &str, b: &str) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.bytes()
+        .zip(b.bytes())
+        .fold(0u8, |diff, (a, b)| diff | (a ^ b))
+        == 0
+}
+
+async fn ready(State(app): State<App>) -> Result<Json<Value>, ApiError> {
+    app.db(|s| s.ready()).await?;
+    Ok(Json(json!({"status":"ready"})))
+}
+
+async fn envelope(
+    State(app): State<App>,
+    Path(project): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    if project != "1" {
+        return Err(ApiError(StatusCode::NOT_FOUND, "unknown project"));
+    }
+    let encoding = headers
+        .get(header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_owned();
+    let decoded = tokio::task::spawn_blocking(move || oxi_ingest::decode(&body, &encoding))
+        .await
+        .map_err(|_| ApiError::unavailable())?
+        .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e.0))?;
+    let mut supplied = Vec::new();
+    if let Some(key) = query.get("sentry_key") {
+        supplied.push(key.clone());
+    }
+    if let Some(auth) = headers.get("x-sentry-auth") {
+        let auth = auth
+            .to_str()
+            .map_err(|_| ApiError(StatusCode::UNAUTHORIZED, "invalid Sentry auth"))?;
+        let auth = auth
+            .strip_prefix("Sentry ")
+            .ok_or(ApiError(StatusCode::UNAUTHORIZED, "invalid Sentry auth"))?;
+        let key = auth
+            .split(',')
+            .find_map(|s| s.trim().strip_prefix("sentry_key="))
+            .ok_or(ApiError(StatusCode::UNAUTHORIZED, "missing Sentry key"))?;
+        supplied.push(key.to_owned());
+    }
+    if let Some(dsn) = decoded.header.get("dsn") {
+        let dsn = dsn
+            .as_str()
+            .and_then(|s| url::Url::parse(s).ok())
+            .ok_or(ApiError(StatusCode::UNAUTHORIZED, "invalid envelope DSN"))?;
+        if dsn.path().trim_matches('/') != project {
+            return Err(ApiError(StatusCode::UNAUTHORIZED, "DSN project mismatch"));
+        }
+        supplied.push(dsn.username().to_owned());
+    }
+    if supplied.is_empty()
+        || supplied
+            .iter()
+            .any(|k| !secret_equal(k, &app.keys.ingest_key))
+    {
+        return Err(ApiError(StatusCode::UNAUTHORIZED, "invalid Sentry key"));
+    }
+    // Validate UUIDs at the edge so bad requests are 400, not storage errors.
+    for event in &decoded.events {
+        if let Some(id) = event.get("event_id") {
+            let id = id
+                .as_str()
+                .ok_or(ApiError(StatusCode::BAD_REQUEST, "invalid event_id"))?;
+            let clean = id.replace('-', "");
+            if clean.len() != 32 || !clean.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(ApiError(StatusCode::BAD_REQUEST, "invalid event_id"));
+            }
+        }
+    }
+    let result = app.db(move |s| s.ingest(decoded.events)).await?;
+    Ok(Json(
+        json!({"id":result.event_ids.first(),"accepted":result.accepted,"duplicates":result.duplicates,
+        "event_ids":result.event_ids,"ignored_items":decoded.ignored}),
+    ))
+}
+
+#[derive(Deserialize)]
+struct Page {
+    #[serde(default = "default_limit")]
+    limit: usize,
+    #[serde(default)]
+    offset: usize,
+}
+fn default_limit() -> usize {
+    20
+}
+
+async fn issues(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Query(page): Query<Page>,
+) -> Result<Json<Value>, ApiError> {
+    read_auth(&headers, &app.keys.api_token)?;
+    if !(1..=100).contains(&page.limit) || page.offset > 1_000_000 {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "invalid pagination"));
+    }
+    Ok(Json(
+        app.db(move |s| s.issues(page.limit, page.offset)).await?,
+    ))
+}
+async fn issue(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    read_auth(&headers, &app.keys.api_token)?;
+    app.db(move |s| s.issue(&id))
+        .await?
+        .map(Json)
+        .ok_or(ApiError(StatusCode::NOT_FOUND, "issue not found"))
+}
+async fn event(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    read_auth(&headers, &app.keys.api_token)?;
+    app.db(move |s| s.event(&id))
+        .await?
+        .map(Json)
+        .ok_or(ApiError(StatusCode::NOT_FOUND, "event not found"))
+}
