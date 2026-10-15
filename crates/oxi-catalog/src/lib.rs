@@ -3,11 +3,16 @@ use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::{fs::OpenOptions, path::Path, time::Duration};
+use std::{
+    fs::OpenOptions,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 use uuid::Uuid;
 
 pub struct Store {
     conn: Connection,
+    directory: PathBuf,
 }
 
 #[derive(Clone, Serialize)]
@@ -22,6 +27,9 @@ pub struct IngestResult {
     pub duplicates: usize,
     pub event_ids: Vec<String>,
 }
+
+#[derive(Debug)]
+pub struct QueueFull;
 
 impl Store {
     pub fn open(dir: &Path) -> Result<Self> {
@@ -46,7 +54,7 @@ impl Store {
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA cache_size=-4096;")?;
         let version: u32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if version > 1 {
+        if version > 2 {
             bail!("database schema is newer than this binary");
         }
         let tx = conn.transaction()?;
@@ -59,7 +67,12 @@ impl Store {
                 received_at INTEGER NOT NULL, payload TEXT NOT NULL);
             CREATE INDEX IF NOT EXISTS issues_recent ON issues(last_seen DESC, id DESC);
             CREATE INDEX IF NOT EXISTS events_issue ON events(issue_id, received_at DESC);
-            PRAGMA user_version=1;")?;
+            CREATE TABLE IF NOT EXISTS inbox (id TEXT PRIMARY KEY, received_at INTEGER NOT NULL, payload TEXT NOT NULL, bytes INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS inbox_size (singleton INTEGER PRIMARY KEY CHECK(singleton=1), events INTEGER NOT NULL, bytes INTEGER NOT NULL);
+            INSERT OR IGNORE INTO inbox_size VALUES (1, 0, 0);
+            CREATE TRIGGER IF NOT EXISTS inbox_insert AFTER INSERT ON inbox BEGIN UPDATE inbox_size SET events=events+1,bytes=bytes+NEW.bytes WHERE singleton=1; END;
+            CREATE TRIGGER IF NOT EXISTS inbox_delete AFTER DELETE ON inbox BEGIN UPDATE inbox_size SET events=events-1,bytes=bytes-OLD.bytes WHERE singleton=1; END;
+            PRAGMA user_version=2;")?;
         for key in ["ingest_key", "api_token"] {
             let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
             tx.execute(
@@ -68,7 +81,10 @@ impl Store {
             )?;
         }
         tx.commit()?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            directory: dir.to_path_buf(),
+        })
     }
 
     pub fn credentials(&self) -> Result<Credentials> {
@@ -91,22 +107,7 @@ impl Store {
     }
 
     pub fn ingest(&mut self, events: Vec<Value>) -> Result<IngestResult> {
-        // Validate the whole batch before writing; a bad ID never partially commits.
-        let events = events
-            .into_iter()
-            .map(|mut e| {
-                anyhow::ensure!(e.is_object(), "event must be an object");
-                let id = match e.get("event_id") {
-                    Some(Value::String(id)) => Uuid::parse_str(id).context("invalid event_id")?,
-                    Some(_) => bail!("event_id must be a UUID string"),
-                    None => Uuid::new_v4(),
-                }
-                .simple()
-                .to_string();
-                e["event_id"] = json!(id);
-                Ok((id, e))
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let events = normalize(events)?;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_millis() as i64;
@@ -119,7 +120,11 @@ impl Store {
         for (id, event) in events {
             result.event_ids.push(id.clone());
             if tx
-                .query_row("SELECT 1 FROM events WHERE id=?1", [&id], |_| Ok(()))
+                .query_row(
+                    "SELECT 1 FROM events WHERE id=?1 UNION ALL SELECT 1 FROM inbox WHERE id=?1",
+                    [&id],
+                    |_| Ok(()),
+                )
                 .optional()?
                 .is_some()
             {
@@ -139,6 +144,124 @@ impl Store {
         }
         tx.commit()?;
         Ok(result)
+    }
+
+    pub fn directory(&self) -> &Path {
+        &self.directory
+    }
+
+    /// Commit normalized envelopes to the durable inbox before acknowledging receipt.
+    /// Each batch is indivisible; capacity rejection does not affect other batches.
+    /// The bound counts serialized JSON bytes, not SQLite/WAL disk allocation.
+    pub fn enqueue_batches(
+        &mut self,
+        batches: Vec<Vec<Value>>,
+        max_pending_bytes: u64,
+    ) -> Result<Vec<std::result::Result<IngestResult, QueueFull>>> {
+        let batches = batches
+            .into_iter()
+            .map(normalize)
+            .collect::<Result<Vec<_>>>()?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_millis() as i64;
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut pending: u64 = tx
+            .query_row("SELECT bytes FROM inbox_size WHERE singleton=1", [], |r| {
+                r.get::<_, i64>(0)
+            })?
+            .try_into()
+            .context("negative inbox size")?;
+        let mut results = Vec::with_capacity(batches.len());
+        for batch in batches {
+            let mut result = IngestResult {
+                accepted: 0,
+                duplicates: 0,
+                event_ids: vec![],
+            };
+            let mut fresh = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            let mut bytes = 0u64;
+            for (id, event) in batch {
+                result.event_ids.push(id.clone());
+                if !seen.insert(id.clone()) || tx.query_row(
+                    "SELECT 1 FROM events WHERE id=?1 UNION ALL SELECT 1 FROM inbox WHERE id=?1",
+                    [&id], |_| Ok(())
+                ).optional()?.is_some() {
+                    result.duplicates += 1;
+                } else {
+                    let payload = event.to_string();
+                    bytes = bytes.checked_add(payload.len() as u64).context("inbox size overflow")?;
+                    fresh.push((id, payload));
+                }
+            }
+            if bytes > 0 && pending.saturating_add(bytes) > max_pending_bytes {
+                results.push(Err(QueueFull));
+                continue;
+            }
+            for (id, payload) in fresh {
+                tx.execute(
+                    "INSERT INTO inbox VALUES (?1,?2,?3,?4)",
+                    params![id, now, payload, payload.len() as i64],
+                )?;
+                result.accepted += 1;
+            }
+            pending += bytes;
+            results.push(Ok(result));
+        }
+        tx.commit()?;
+        Ok(results)
+    }
+
+    /// Index oldest receipts and remove them from the inbox in the same transaction.
+    /// An indexing failure rolls back all effects, leaving receipts available for replay.
+    pub fn drain_pending(&mut self, limit: usize) -> Result<usize> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let receipts = {
+            let mut stmt =
+                tx.prepare("SELECT id,received_at,payload FROM inbox ORDER BY rowid LIMIT ?1")?;
+            stmt.query_map([i64::try_from(limit).unwrap_or(i64::MAX)], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for (id, received_at, payload) in &receipts {
+            let event: Value = serde_json::from_str(payload)?;
+            if tx
+                .query_row("SELECT 1 FROM events WHERE id=?1", [id], |_| Ok(()))
+                .optional()?
+                .is_none()
+            {
+                let issue = fingerprint(&event);
+                tx.execute("INSERT INTO issues VALUES (?1, ?2, 1, ?3, ?3, ?4)
+                    ON CONFLICT(id) DO UPDATE SET count=count+1,
+                    first_seen=MIN(first_seen,excluded.first_seen),
+                    last_seen=MAX(last_seen,excluded.last_seen),
+                    latest_event_id=CASE WHEN excluded.last_seen>=last_seen THEN excluded.latest_event_id ELSE latest_event_id END",
+                    params![issue,title(&event),received_at,id])?;
+                tx.execute(
+                    "INSERT INTO events VALUES (?1,?2,?3,?4)",
+                    params![id, issue, received_at, payload],
+                )?;
+            }
+            tx.execute("DELETE FROM inbox WHERE id=?1", [id])?;
+        }
+        tx.commit()?;
+        Ok(receipts.len())
+    }
+
+    pub fn queue_stats(&self) -> Result<Value> {
+        self.conn.query_row("SELECT events,bytes,(SELECT received_at FROM inbox ORDER BY rowid LIMIT 1),(SELECT COUNT(*) FROM events) FROM inbox_size WHERE singleton=1", [], |row| {
+            Ok(json!({"pending_events":row.get::<_,i64>(0)?,"pending_bytes":row.get::<_,i64>(1)?,"oldest_received_at":row.get::<_,Option<i64>>(2)?,"indexed_events":row.get::<_,i64>(3)?}))
+        }).map_err(Into::into)
     }
 
     pub fn issues(&self, limit: usize, offset: usize) -> Result<Value> {
@@ -168,6 +291,24 @@ impl Store {
             .map(|p| serde_json::from_str(&p).map_err(Into::into))
             .transpose()
     }
+}
+
+fn normalize(events: Vec<Value>) -> Result<Vec<(String, Value)>> {
+    events
+        .into_iter()
+        .map(|mut event| {
+            anyhow::ensure!(event.is_object(), "event must be an object");
+            let id = match event.get("event_id") {
+                Some(Value::String(id)) => Uuid::parse_str(id).context("invalid event_id")?,
+                Some(_) => bail!("event_id must be a UUID string"),
+                None => Uuid::new_v4(),
+            }
+            .simple()
+            .to_string();
+            event["event_id"] = json!(id);
+            Ok((id, event))
+        })
+        .collect()
 }
 
 /// Validate an SDK event identity with the same parser used by persistence.
@@ -349,6 +490,182 @@ mod query_tests {
         assert_ne!(
             fingerprint(&json!({"exception":{"values":[{"type":"A","value":"x"}]}})),
             fingerprint(&json!({"exception":{"values":[{"type":"B","value":"x"}]}}))
+        );
+    }
+}
+
+#[cfg(test)]
+mod inbox_tests {
+    use super::*;
+    fn event(n: u128) -> Value {
+        json!({"event_id":Uuid::from_u128(n).to_string(),"message":"burst"})
+    }
+
+    #[test]
+    fn inbox_survives_restart_and_replays_once_with_receipt_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        assert_eq!(store.directory(), dir.path());
+        let results = store
+            .enqueue_batches(
+                vec![vec![event(1), event(1)], vec![event(1), event(2)]],
+                4096,
+            )
+            .unwrap();
+        for result in results {
+            let result = result.unwrap();
+            assert_eq!((result.accepted, result.duplicates), (1, 1));
+        }
+        assert_eq!(store.queue_stats().unwrap()["pending_events"], 2);
+        assert!(
+            store.issues(10, 0).unwrap()["items"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        // Legacy synchronous ingestion must not double-count queued IDs either.
+        assert_eq!(store.ingest(vec![event(1)]).unwrap().duplicates, 1);
+        let received = store.queue_stats().unwrap()["oldest_received_at"].clone();
+        drop(store);
+        let mut store = Store::open(dir.path()).unwrap();
+        assert_eq!(store.drain_pending(0).unwrap(), 0);
+        assert_eq!(store.drain_pending(1).unwrap(), 1);
+        assert_eq!(store.drain_pending(20).unwrap(), 1);
+        assert_eq!(store.drain_pending(20).unwrap(), 0);
+        let issue = &store.issues(10, 0).unwrap()["items"][0];
+        assert_eq!(issue["count"], 2);
+        assert_eq!(issue["first_seen"], received);
+        assert_eq!(
+            store.queue_stats().unwrap(),
+            json!({"pending_events":0,"pending_bytes":0,"oldest_received_at":null,"indexed_events":2})
+        );
+        assert_eq!(
+            store
+                .enqueue_batches(vec![vec![event(1)]], 0)
+                .unwrap()
+                .remove(0)
+                .unwrap()
+                .duplicates,
+            1
+        );
+    }
+
+    #[test]
+    fn capacity_is_atomic_per_batch_and_validation_is_atomic_per_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        let bytes = normalize(vec![event(1)]).unwrap()[0].1.to_string().len() as u64;
+        let mut result = store
+            .enqueue_batches(
+                vec![vec![event(1), event(2)], vec![event(3)], vec![event(4)]],
+                bytes,
+            )
+            .unwrap()
+            .into_iter();
+        assert!(result.next().unwrap().is_err());
+        assert_eq!(result.next().unwrap().unwrap().accepted, 1);
+        assert!(result.next().unwrap().is_err());
+        assert_eq!(store.queue_stats().unwrap()["pending_bytes"], bytes);
+        assert_eq!(
+            store
+                .enqueue_batches(vec![vec![event(3)]], 0)
+                .unwrap()
+                .remove(0)
+                .unwrap()
+                .duplicates,
+            1
+        );
+        assert!(
+            store
+                .enqueue_batches(vec![vec![event(5)], vec![json!({"event_id":"bad"})]], 4096)
+                .is_err()
+        );
+        assert!(
+            store
+                .enqueue_batches(vec![vec![json!(null)]], 4096)
+                .is_err()
+        );
+        assert_eq!(store.queue_stats().unwrap()["pending_events"], 1);
+        store.drain_pending(10).unwrap();
+        assert!(
+            store
+                .event(&Uuid::from_u128(1).simple().to_string())
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .event(&Uuid::from_u128(5).simple().to_string())
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            store
+                .enqueue_batches(vec![vec![event(4)]], bytes)
+                .unwrap()
+                .remove(0)
+                .unwrap()
+                .accepted,
+            1
+        );
+    }
+
+    #[test]
+    fn failed_indexing_rolls_back_deletion_counts_and_partial_indexing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        store
+            .enqueue_batches(vec![vec![event(1), event(2)]], 4096)
+            .unwrap();
+        let before = store.queue_stats().unwrap();
+        store.conn.execute_batch("CREATE TRIGGER fail_index BEFORE INSERT ON events WHEN NEW.id='00000000000000000000000000000002' BEGIN SELECT RAISE(ABORT,'simulated write failure'); END;").unwrap();
+        assert!(store.drain_pending(10).is_err());
+        assert_eq!(store.queue_stats().unwrap(), before);
+        assert!(
+            store.issues(10, 0).unwrap()["items"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        store
+            .conn
+            .execute_batch("DROP TRIGGER fail_index;")
+            .unwrap();
+        assert_eq!(store.drain_pending(10).unwrap(), 2);
+        assert_eq!(store.issues(10, 0).unwrap()["items"][0]["count"], 2);
+    }
+
+    #[test]
+    fn migration_preserves_v1_credentials_and_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        store.ingest(vec![event(1)]).unwrap();
+        let token = store.credentials().unwrap().api_token;
+        store
+            .conn
+            .execute_batch("DROP TABLE inbox; DROP TABLE inbox_size; PRAGMA user_version=1;")
+            .unwrap();
+        drop(store);
+        let mut store = Store::open(dir.path()).unwrap();
+        assert_eq!(store.credentials().unwrap().api_token, token);
+        assert_eq!(store.queue_stats().unwrap()["indexed_events"], 1);
+        assert_eq!(
+            store
+                .enqueue_batches(vec![vec![event(1), event(2)]], 4096)
+                .unwrap()
+                .remove(0)
+                .unwrap()
+                .duplicates,
+            1
+        );
+        assert_eq!(store.drain_pending(10).unwrap(), 1);
+        assert_eq!(store.issues(10, 0).unwrap()["items"][0]["count"], 2);
+        assert_eq!(
+            store
+                .conn
+                .query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
+                .unwrap(),
+            2
         );
     }
 }
