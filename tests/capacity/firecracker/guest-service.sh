@@ -6,7 +6,7 @@ case "${1:-status}" in
     pid=$(cat /data/oxiscope.pid)
     if [ "$(cat /proc/"$pid"/comm 2>/dev/null || true)" = oxiscope ]; then
       if [ "$1" = kill ]; then kill -KILL "$pid"; else kill -TERM "$pid"; fi
-      for attempt in $(seq 1 100); do
+      for _attempt in $(seq 1 100); do
         state=$(awk '/^State:/ {print $2}' /proc/"$pid"/status 2>/dev/null || true)
         [ -z "$state" ] || [ "$state" = Z ] && exit 0
         sleep .1

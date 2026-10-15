@@ -63,7 +63,7 @@ case "$command" in
       args=$(tr '\0' '\n' < "/proc/$pid/cmdline")
       [[ "$args" = *"$work/config.json"* ]] || { echo 'PID ownership mismatch' >&2; exit 1; }
       kill -TERM "$pid"
-      for attempt in $(seq 1 100); do
+      for _attempt in $(seq 1 100); do
         [ ! -e "/proc/$pid" ] && break
         sleep .1
       done
