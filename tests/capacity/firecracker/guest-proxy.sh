@@ -3,10 +3,15 @@ set -euo pipefail
 ulimit -n 4096
 config=/etc/oxiscope-lab
 stop_proxy() {
-  local name=$1 pidfile pid
+  local name=$1 pidfile pid state args
   pidfile=/run/oxiscope-$name.pid
   [ -f "$pidfile" ] || return 0
-  pid=$(cat "$pidfile")
+pid=$(cat "$pidfile")
+# nginx -t may create an empty PID file even without a running master.
+if [ -z "$pid" ]; then rm -f "$pidfile"; return 0; fi
+[[ "$pid" =~ ^[1-9][0-9]*$ ]] || { echo 'invalid proxy PID' >&2; exit 1; }
+state=$(awk '/^State:/ {print $2}' "/proc/$pid/status" 2>/dev/null || true)
+if [ -z "$state" ] || [ "$state" = Z ]; then rm -f "$pidfile"; return 0; fi
   if [ -r "/proc/$pid/cmdline" ]; then
     args=$(tr '\0' '\n' < "/proc/$pid/cmdline")
     [[ "$args" = *"$config/"* ]] || { echo 'proxy PID ownership mismatch' >&2; exit 1; }
