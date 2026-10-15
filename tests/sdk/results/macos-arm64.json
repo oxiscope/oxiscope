@@ -1,0 +1,46 @@
+{
+  "schema_version": 1,
+  "started_at": "2026-10-15T20:39:23.782355+00:00",
+  "status": "pass",
+  "results": [
+    {
+      "sdk": "typescript-node",
+      "version": "11.8.0",
+      "ids": [
+        "735d72959e7841b9b2437b0a23601578",
+        "a6a3e822a751446390e2d4f6bda7ca01",
+        "17cbff9e91fb4d73a2c95ae793444e20"
+      ],
+      "runtime": "v22.22.3",
+      "status": "pass"
+    },
+    {
+      "sdk": "typescript-browser",
+      "version": "11.8.0",
+      "ids": [
+        "990a285f32104df8b07fd39eb9187bc4",
+        "a92ce9687c1f4792872e6a3c30637afa",
+        "d75b0171147a42fc8b59b4918b221a5d"
+      ],
+      "runtime": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/156.0.8078.4 Safari/537.36",
+      "status": "pass"
+    },
+    {
+      "ids": [
+        "9a7a9e306cc546f59b7723e5ec777a83",
+        "51ce3289ad9541b185aa8f627635965f",
+        "1035ba626a8045dba055d673b307612a"
+      ],
+      "runtime": "aarch64",
+      "sdk": "rust",
+      "version": "0.49.3",
+      "status": "pass"
+    }
+  ],
+  "checks": [
+    "private_reads_require_api_token",
+    "custom_fingerprint_grouping",
+    "cli_and_mcp_investigation",
+    "acknowledged_events_survive_process_kill_and_restart"
+  ]
+}

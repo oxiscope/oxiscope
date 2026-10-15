@@ -5,3 +5,7 @@ oxiscope-data/
 node_modules/
 web/dist/
 .claude/
+**/target/
+/dist/
+*.sqlite-wal
+*.sqlite-shm
