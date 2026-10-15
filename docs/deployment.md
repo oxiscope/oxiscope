@@ -293,3 +293,53 @@ Keep certificate validation enabled and pass the isolated CA explicitly.
 Configuration semantics: [Nginx proxy module](https://nginx.org/en/docs/http/ngx_http_proxy_module.html),
 [Caddy reverse proxy](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy),
 and [Caddy request body limits](https://caddyserver.com/docs/caddyfile/directives/request_body).
+
+Run the matrix from the repository root on the separate client, after building
+the release xtask. Forward all five ports through **one** SSH connection for the
+comparison, including the direct path:
+
+```sh
+ssh -N -L 18080:172.30.247.2:8080 -L 18081:172.30.247.2:8081 \
+  -L 18082:172.30.247.2:8082 -L 18443:172.30.247.2:8443 \
+  -L 18444:172.30.247.2:8444 starship
+# In another terminal, with the prepared host helper at WORK/guest:
+tests/capacity/firecracker/proxy-matrix.sh target/firecracker/proxy
+OXISCOPE_LAB_REVERSE=1 OXISCOPE_LAB_SECONDS=15 OXISCOPE_LAB_STRESS_RATE=5000 \
+  tests/capacity/firecracker/proxy-matrix.sh target/firecracker/proxy-reverse
+node tests/capacity/summarize.mjs target/firecracker/proxy
+```
+
+`OXISCOPE_LAB_HOST` and `OXISCOPE_LAB_WORK` select the host and isolated work
+directory. The matrix expects WORK/guest to be an SSH wrapper accepting a quoted
+guest shell command. It removes its temporary credential JSON on exit, switches
+back to direct mode, and retains public reports/counters. Warmup delivery is also
+reported: the same offered schedule does not guarantee identical delivered seed
+counts if the client misses slots. A stress phase follows the measured phase in
+the same database. Resetting the database does not reset host/guest disk caches
+or eliminate shared-host noise.
+
+### Choosing a public HTTP entry point
+
+Oxiscope already serves HTTP; a second HTTP server is not inherently required.
+Direct HTTP is suitable for loopback, a controlled private network, or behind an
+existing ingress that terminates TLS. The current Oxiscope server does not
+terminate TLS itself. For a public VPS endpoint, use an HTTPS reverse proxy or
+load balancer, bind Oxiscope to loopback, and set its public base URL to the
+external HTTPS origin. Adding another proxy behind an existing ingress is optional.
+
+Caddy is a convenient option when automatic certificate acquisition and renewal
+matter. Nginx fits existing Nginx deployments and can have a smaller measured
+memory footprint; certificate provisioning is a separate configuration choice.
+The lab disables automatic HTTPS to share a private test certificate, so its
+Caddyfile is a benchmark fixture, not the public deployment default.
+
+Sentry self-hosted recommends a dedicated external load balancer/reverse proxy
+for TLS termination, client-IP forwarding and `/_health/` checks. Its Compose
+stack already contains an internal Nginx routing event APIs to Relay and other
+requests to Web. Those internal routing needs differ from this single-service
+POC. Neither reverse-proxy request buffering nor TLS changes Oxiscope's durable
+receipt contract: success must still follow the backend inbox commit.
+
+Sources: [Sentry production guidance](https://develop.sentry.dev/self-hosted/),
+[Sentry Nginx configuration](https://github.com/getsentry/self-hosted/blob/master/nginx.conf),
+[Caddy automatic HTTPS](https://caddyserver.com/docs/automatic-https).

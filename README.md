@@ -276,6 +276,6 @@ excludes Firecracker, host page cache, SSH and the load generator. The host used
 shared Ryzen 7 8745HS without an IOPS quota; this does not establish a VPS price or
 identical performance on a cheap cloud instance.
 
-See [deployment instructions](docs/deployment.md#constrained-firecracker-lab)
+See [deployment instructions](docs/deployment.md#constrained-firecracker-capacity-lab)
 for the isolated lab and reverse-proxy matrix. CI checks accounting, durable
 receipt/readback contracts and TLS validation; it does not impose speed thresholds.
