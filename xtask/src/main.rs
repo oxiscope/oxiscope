@@ -1,4 +1,5 @@
 //! Development tooling only; never linked into the deployed server.
+mod benchmark;
 mod check;
 mod harness;
 mod package;
@@ -15,6 +16,8 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Task {
+    /// Measure release-server resources, throughput and latency locally.
+    Benchmark(benchmark::Options),
     /// Run formatting, Clippy and tests for all active POC crates and tooling.
     Check,
 
@@ -38,6 +41,7 @@ async fn main() -> Result<()> {
         .unwrap()
         .to_owned();
     match Args::parse().command {
+        Task::Benchmark(options) => benchmark::run(&root, options).await,
         Task::Check => check::run(&root),
         Task::SdkHarness {
             install,
