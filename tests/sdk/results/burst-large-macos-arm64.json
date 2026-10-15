@@ -1,0 +1,101 @@
+{
+  "burst": {
+    "acknowledged": 2000,
+    "ambiguous": 0,
+    "client_schedule_misses": 0,
+    "elapsed_seconds": 1.007755459,
+    "latency_ms": {
+      "max": 16.354457999999997,
+      "p50": 4.043667,
+      "p95": 11.118166,
+      "p99": 13.056999999999999
+    },
+    "outcomes": {
+      "200_acknowledged": 2000
+    },
+    "rejected": 0,
+    "schedule_lag_ms": {
+      "max": 1.8839169999999998,
+      "p50": 1.0455,
+      "p95": 1.7455,
+      "p99": 1.847875
+    },
+    "scheduled": 2000,
+    "sent": 2000
+  },
+  "capacity_exhaustion": {
+    "queue": {
+      "indexed_events": 0,
+      "indexing_errors_since_start": 0,
+      "max_pending_bytes": 1,
+      "oldest_received_at": null,
+      "pending_bytes": 0,
+      "pending_events": 0,
+      "worker_alive": true
+    },
+    "retry_after": "1",
+    "status": 503
+  },
+  "methodology": {
+    "acknowledgement": "HTTP200 with accepted=1, matching ID, queued=true and durability=sqlite_wal_full",
+    "ambiguous": "transport failure, timeout, uncertain server error, or malformed success may already be durable; must retry same ID",
+    "client_profile": "release",
+    "durability_test": "force termination after responses, restart same directory, verify every acknowledged ID",
+    "limitations": [
+      "client and server share host resources",
+      "process crash is not power-loss testing",
+      "bounded disk and admission necessarily reject overload; this is not a zero-loss network guarantee"
+    ],
+    "load_model": "open_loop",
+    "payload": "repeated ASCII padding; highly compressible with gzip",
+    "schedule_miss": "no free concurrency slot or scheduler more than 10ms late; never deferred",
+    "server_profile": "release",
+    "transport": "HTTP loopback, keepalive, no automatic retries"
+  },
+  "queue_before_crash": {
+    "indexed_events": 0,
+    "indexing_errors_since_start": 0,
+    "max_pending_bytes": 139264000,
+    "oldest_received_at": 1792100493868,
+    "pending_bytes": 131350000,
+    "pending_events": 2000,
+    "worker_alive": true
+  },
+  "recovery": {
+    "acknowledged_ids_verified": 2000,
+    "missing_acknowledged": 0,
+    "queue_after_drain": {
+      "indexed_events": 2000,
+      "indexing_errors_since_start": 0,
+      "max_pending_bytes": 139264000,
+      "oldest_received_at": null,
+      "pending_bytes": 0,
+      "pending_events": 0,
+      "worker_alive": true
+    }
+  },
+  "replay": {
+    "indexed_count_unchanged": true,
+    "queue": {
+      "indexed_events": 2000,
+      "indexing_errors_since_start": 0,
+      "max_pending_bytes": 139264000,
+      "oldest_received_at": null,
+      "pending_bytes": 0,
+      "pending_events": 0,
+      "worker_alive": true
+    },
+    "replayed": 2000
+  },
+  "schema_version": 1,
+  "settings": {
+    "concurrency": 128,
+    "events": 2000,
+    "gzip": true,
+    "index_delay_ms": 60000,
+    "payload_bytes": 65536,
+    "rate": 2000
+  },
+  "started_at": "2026-10-15T21:41:33.528752+00:00",
+  "status": "pass"
+}

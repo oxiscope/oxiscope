@@ -105,13 +105,13 @@ References:
 the three passing SDK runs on macOS arm64, including 9 persisted events and
 process-crash recovery. This is functional compatibility evidence, not a load test.
 
-Local Rust validation (2026-10-15): 20 POC tests passed; POC line coverage **98.51%**
-(1056/1072 lines), region coverage 95.37%. This is cargo-llvm-cov's source report,
+Local Rust validation (2026-10-15): 36 POC tests passed; POC line coverage **98.33%**
+(1825/1856 lines), region coverage 95.97%. This is cargo-llvm-cov's source report,
 including inline test blocks; it is not branch coverage or a statement that all
 failure modes are tested. CI requires at least 90% line coverage. See the retained
 [coverage summary](../tests/sdk/results/coverage-macos-arm64.txt).
 
-Combined validation: all 29 tests passed (20 POC tests plus nine `xtask` tests).
+Combined validation: all 50 tests passed (36 POC tests plus fourteen `xtask` tests).
 Tooling tests cover SDK event validation, failure reporting, archive formats,
 checksums, invalid inputs, benchmark percentiles, CPU timer resolution and storage
 accounting. The coverage percentage above excludes `xtask`.
@@ -132,3 +132,9 @@ without successful delivery. Flush completion must not be interpreted as a
 server persistence acknowledgment. The JSON report records these observations
 separately from successful ingestion. Rust and browser transport-failure behavior,
 delayed retries and offline queues remain unverified.
+
+Durable-inbox validation additionally covers schema migration, group commit failure,
+indexing rollback/recovery, canceled receipt waits, bounded replay, queue capacity
+and pending-event visibility through HTTP/CLI/MCP. Real SDK checks wait for queue
+drain before asserting indexed queries. Burst/crash evidence and its scope are
+documented in the README; no claim is made that SDKs retain rejected events.

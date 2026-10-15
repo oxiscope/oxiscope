@@ -135,3 +135,27 @@ References reviewed 2026-10-15:
 - [oximg deployment targets](https://github.com/oximg/oximg/blob/main/docs/deploy-targets.md)
 - [Cloud Run container filesystem contract](https://docs.cloud.google.com/run/docs/container-contract#file_system)
 - [Cloudflare container architecture](https://developers.cloudflare.com/containers/concepts/architecture/)
+
+## Durable inbox and upgrade behavior
+
+Schema v2 adds a persistent inbox in the same SQLite database. Opening a v1 data
+directory migrates it automatically; an older server binary cannot open v2.
+Preserve the entire data directory when upgrading. A live SQLite WAL database
+must not be backed up by copying only `oxiscope.sqlite` while writes continue.
+A tested online backup/restore command is still future work.
+
+`serve --queue-max-bytes 268435456 --index-delay-ms 10` uses a 256 MiB logical
+pending payload budget and a 10 ms indexing interval. The same explicit `serve`
+command accepts `OXISCOPE_QUEUE_MAX_BYTES` and `OXISCOPE_INDEX_DELAY_MS`.
+Increasing the queue budget requires additional disk headroom for SQLite/WAL,
+indexes and retained events. The limit does not cap total filesystem consumption.
+Watch authenticated `/api/v1/queue` pending bytes, oldest receipt time and indexing
+errors. The local `queue` CLI reads persisted counts even when HTTP is stopped.
+
+HTTP200 confirms a committed inbox receipt; event/issue queries are eventually
+consistent. Graceful shutdown finishes already admitted writer work and leaves
+unindexed receipts durable for startup replay. Forced termination recovery is
+covered by `cargo xtask burst`; power-loss/hardware-loss behavior is not validated.
+Capacity exhaustion is a503 with Retry-After, not silently discarded telemetry.
+Clients need persistent local spooling/retries to cover responses they never
+receive, admission rejection and server/network downtime.
