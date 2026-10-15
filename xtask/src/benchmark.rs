@@ -62,7 +62,7 @@ pub async fn run(root: &Path, options: Options) -> Result<()> {
         .unwrap_or_else(|| root.join("target/benchmark.json"));
     let mut report = json!({"schema_version":1,"status":"running","started_at":chrono::Utc::now().to_rfc3339(),
         "platform":{"os":std::env::consts::OS,"arch":std::env::consts::ARCH,"logical_cpus":std::thread::available_parallelism().ok().map(|n|n.get())},
-        "methodology":{"profile":"release","load_model":"closed_loop","transport":"HTTP loopback, uncompressed envelopes, keepalive, no retries","storage":"temporary local directory, SQLite WAL FULL","rss":"server process only; ps samples every approximately 100ms; null when unavailable; sampled peak is not a true peak","cpu":"server cumulative CPU delta from ps divided by phase wall time; 100% equals one CPU core; null when unavailable","limitations":["client and server share host resources","closed-loop latency excludes queueing before a worker sends","two phases share a database; stress runs second","no warmup; first requests include cold-cache effects","no performance pass/fail thresholds; compare only equivalent hosts and filesystems"]},
+        "methodology":{"profile":"release","load_model":"closed_loop","elapsed":"start before spawning workers to last worker completion; excludes result collection and final resource sampling","transport":"HTTP loopback, uncompressed envelopes, keepalive, no retries","storage":"temporary local directory, SQLite WAL FULL","rss":"server process only; ps samples every approximately 100ms; null when unavailable; sampled peak is not a true peak","cpu":"server cumulative CPU delta from ps divided by worker completion wall time; 100% equals one CPU core; null when unavailable or phase duration is less than five CPU timer ticks; ps sampling brackets rather than exactly matches the phase","limitations":["client and server share host resources","closed-loop latency excludes queueing before a worker sends","two phases share a database; stress runs second","no warmup; first requests include cold-cache effects","no performance pass/fail thresholds; compare only equivalent hosts and filesystems"]},
         "settings":{"requests_per_phase":options.requests,"concurrency":options.concurrency,"overload_concurrency":options.overload_concurrency,"padding_bytes":options.payload_bytes,"request_timeout_seconds":options.timeout_secs},"phases":[]});
     let result = exercise(root, &options, &mut report).await;
     report["status"] = json!(if result.is_ok() { "complete" } else { "fail" });
@@ -245,26 +245,25 @@ impl Phase {
                     };
                     results.push((begin.elapsed().as_secs_f64() * 1000.0, status, ack, bytes));
                 }
-                results
+                (results, Instant::now())
             });
         }
         let mut samples = Vec::new();
+        let mut completed = started;
         let mut ticker = tokio::time::interval(Duration::from_millis(100));
         while !tasks.is_empty() {
             tokio::select! {
-                result = tasks.join_next() => { if let Some(result) = result { samples.extend(result?); } },
+                result = tasks.join_next() => { if let Some(result) = result { let (results, finished) = result?; samples.extend(results); completed = completed.max(finished); } },
                 _ = ticker.tick() => { if let Some(s) = sample(self.pid).await { peak = Some(peak.unwrap_or(0).max(s.rss)); } }
             }
         }
-        let elapsed = started.elapsed().as_secs_f64();
+        let elapsed = completed.duration_since(started).as_secs_f64();
         let after = sample(self.pid).await;
         if let Some(s) = &after {
             peak = Some(peak.unwrap_or(0).max(s.rss));
         }
-        let cpu = before
-            .as_ref()
-            .zip(after.as_ref())
-            .map(|(a, b)| (b.cpu_seconds - a.cpu_seconds).max(0.0));
+        let (cpu, cpu_resolution, cpu_quantization_warning) =
+            cpu_measurement(before.as_ref(), after.as_ref(), elapsed);
         let mut statuses = BTreeMap::<String, usize>::new();
         let mut all = Vec::new();
         let mut accepted = Vec::new();
@@ -283,7 +282,7 @@ impl Phase {
             json!({"short_phase_warning":elapsed<1.0,"requests":all.len(),"concurrency":concurrency.min(options.requests),"acknowledged":accepted.len(),"errors":all.len()-accepted.len(),"outcomes":statuses,"elapsed_seconds":elapsed,
             "completed_requests_per_second":all.len() as f64 / elapsed,"acknowledged_events_per_second":accepted.len() as f64 / elapsed,
             "latency_ms_all":percentiles(&mut all),"latency_ms_acknowledged":percentiles(&mut accepted),
-            "request_body_bytes":sent_bytes,"sampled_peak_rss_bytes":peak,"server_cpu_seconds":cpu,"server_cpu_percent_one_core":cpu.map(|s|s/elapsed*100.0),
+            "request_body_bytes":sent_bytes,"sampled_peak_rss_bytes":peak,"server_cpu_seconds":cpu,"cpu_timer_resolution_seconds":cpu_resolution,"cpu_quantization_warning":cpu_quantization_warning,"server_cpu_percent_one_core":cpu.map(|s|s/elapsed*100.0),
             "storage_bytes_before":before_bytes,"storage_bytes_after":after_bytes,"storage_growth_bytes":after_bytes as i64-before_bytes as i64}),
         )
     }
@@ -323,6 +322,26 @@ fn storage_bytes(path: &Path) -> Result<u64> {
 struct Sample {
     rss: u64,
     cpu_seconds: f64,
+    cpu_resolution_seconds: f64,
+}
+fn cpu_measurement(
+    before: Option<&Sample>,
+    after: Option<&Sample>,
+    elapsed: f64,
+) -> (Option<f64>, Option<f64>, bool) {
+    let Some((before, after)) = before.zip(after) else {
+        return (None, None, false);
+    };
+    let resolution = before
+        .cpu_resolution_seconds
+        .max(after.cpu_resolution_seconds);
+    let too_short = elapsed < 5.0 * resolution;
+    let delta = (after.cpu_seconds - before.cpu_seconds).max(0.0);
+    (
+        if too_short { None } else { Some(delta) },
+        Some(resolution),
+        too_short,
+    )
 }
 async fn sample(pid: u32) -> Option<Sample> {
     if !cfg!(unix) {
@@ -358,6 +377,9 @@ fn parse_sample(text: &str) -> Option<Sample> {
     Some(Sample {
         rss,
         cpu_seconds: days * 86400.0 + seconds,
+        cpu_resolution_seconds: time
+            .rsplit_once('.')
+            .map_or(1.0, |(_, fraction)| 10_f64.powi(-(fraction.len() as i32))),
     })
 }
 
@@ -382,6 +404,29 @@ mod tests {
         assert_eq!(parse_sample("1 1-02:03:04").unwrap().cpu_seconds, 93784.0);
         assert!(parse_sample("").is_none());
         assert!(parse_sample("bad 00:00").is_none());
+    }
+    #[test]
+    fn cpu_estimates_respect_reported_timer_resolution() {
+        let linux_before = parse_sample("1024 00:00:00").unwrap();
+        let linux_after = parse_sample("1024 00:00:00").unwrap();
+        assert_eq!(
+            cpu_measurement(Some(&linux_before), Some(&linux_after), 0.8),
+            (None, Some(1.0), true)
+        );
+        assert_eq!(
+            cpu_measurement(Some(&linux_before), Some(&linux_after), 5.0),
+            (Some(0.0), Some(1.0), false)
+        );
+        let mac_before = parse_sample("1024 0:00.00").unwrap();
+        let mac_after = parse_sample("1024 0:00.25").unwrap();
+        assert_eq!(
+            cpu_measurement(Some(&mac_before), Some(&mac_after), 0.8),
+            (Some(0.25), Some(0.01), false)
+        );
+        assert_eq!(
+            cpu_measurement(None, Some(&mac_after), 0.8),
+            (None, None, false)
+        );
     }
     #[test]
     fn payload_lengths_and_storage_accounting() {
