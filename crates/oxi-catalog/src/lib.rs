@@ -10,6 +10,8 @@ use std::{
 };
 use uuid::Uuid;
 
+const MAX_INDEX_BATCH_BYTES: usize = 4 * 1024 * 1024;
+
 pub struct Store {
     conn: Connection,
     directory: PathBuf,
@@ -217,21 +219,35 @@ impl Store {
 
     /// Index oldest receipts and remove them from the inbox in the same transaction.
     /// An indexing failure rolls back all effects, leaving receipts available for replay.
+    /// Payload buffering is capped at 4 MiB per batch, except that a single larger
+    /// receipt is always allowed so catalog callers cannot create a stuck queue.
     pub fn drain_pending(&mut self, limit: usize) -> Result<usize> {
         let tx = self
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let receipts = {
-            let mut stmt =
-                tx.prepare("SELECT id,received_at,payload FROM inbox ORDER BY rowid LIMIT ?1")?;
-            stmt.query_map([i64::try_from(limit).unwrap_or(i64::MAX)], |row| {
-                Ok((
+            let mut stmt = tx.prepare(
+                "SELECT id,received_at,payload,bytes FROM inbox ORDER BY rowid LIMIT ?1",
+            )?;
+            let mut rows = stmt.query([i64::try_from(limit).unwrap_or(i64::MAX)])?;
+            let mut receipts = Vec::new();
+            let mut buffered_bytes = 0usize;
+            while let Some(row) = rows.next()? {
+                let bytes =
+                    usize::try_from(row.get::<_, i64>(3)?).context("invalid receipt byte count")?;
+                if !receipts.is_empty()
+                    && buffered_bytes.saturating_add(bytes) > MAX_INDEX_BATCH_BYTES
+                {
+                    break;
+                }
+                receipts.push((
                     row.get::<_, String>(0)?,
                     row.get::<_, i64>(1)?,
                     row.get::<_, String>(2)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?
+                ));
+                buffered_bytes = buffered_bytes.saturating_add(bytes);
+            }
+            receipts
         };
         for (id, received_at, payload) in &receipts {
             let event: Value = serde_json::from_str(payload)?;
@@ -689,6 +705,75 @@ mod inbox_tests {
         assert_eq!(admission.queue_stats().unwrap()["pending_events"], 0);
         assert_eq!(admission.queue_stats().unwrap()["indexed_events"], 100);
         assert_eq!(admission.issues(10, 0).unwrap()["items"][0]["count"], 100);
+    }
+
+    #[test]
+    fn indexing_limits_buffered_payload_bytes_and_makes_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        let events = (1..=20)
+            .map(|n| {
+                let mut item = event(n);
+                item["extra"] = json!("x".repeat(256 * 1024 - 128));
+                item
+            })
+            .collect::<Vec<_>>();
+        let bytes = normalize(vec![events[0].clone()]).unwrap()[0]
+            .1
+            .to_string()
+            .len();
+        let expected = MAX_INDEX_BATCH_BYTES / bytes;
+        assert!(expected < events.len());
+        store
+            .enqueue_batches(vec![events], 16 * 1024 * 1024)
+            .unwrap();
+        assert_eq!(store.drain_pending(256).unwrap(), expected);
+        assert_eq!(
+            store.queue_stats().unwrap()["pending_events"],
+            20 - expected
+        );
+        assert_eq!(store.drain_pending(256).unwrap(), 20 - expected);
+        assert_eq!(store.queue_stats().unwrap()["indexed_events"], 20);
+        assert_eq!(store.issues(10, 0).unwrap()["items"][0]["count"], 20);
+        // Direct catalog callers can exceed the HTTP event limit; still ensure progress.
+        let mut giant = event(21);
+        giant["extra"] = json!("x".repeat(MAX_INDEX_BATCH_BYTES + 1));
+        store
+            .enqueue_batches(vec![vec![giant, event(22)]], 16 * 1024 * 1024)
+            .unwrap();
+        assert_eq!(store.drain_pending(256).unwrap(), 1);
+        assert_eq!(store.drain_pending(256).unwrap(), 1);
+        assert_eq!(store.queue_stats().unwrap()["pending_events"], 0);
+        assert_eq!(store.queue_stats().unwrap()["indexed_events"], 22);
+    }
+
+    #[test]
+    fn full_inbox_accepts_only_duplicates_and_rejects_mixed_batch_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        let bytes = normalize(vec![event(1)]).unwrap()[0].1.to_string().len() as u64;
+        store.ingest(vec![event(2)]).unwrap();
+        store.enqueue_batches(vec![vec![event(1)]], bytes).unwrap();
+        let stats = store.queue_stats().unwrap();
+        let mut results = store
+            .enqueue_batches(
+                vec![vec![event(1), event(2)], vec![event(1), event(3), event(2)]],
+                bytes,
+            )
+            .unwrap()
+            .into_iter();
+        let duplicate = results.next().unwrap().unwrap();
+        assert_eq!((duplicate.accepted, duplicate.duplicates), (0, 2));
+        assert!(results.next().unwrap().is_err());
+        assert_eq!(store.queue_stats().unwrap(), stats);
+        store.drain_pending(10).unwrap();
+        assert!(
+            store
+                .event(&Uuid::from_u128(3).simple().to_string())
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(store.issues(10, 0).unwrap()["items"][0]["count"], 2);
     }
 
     #[test]
