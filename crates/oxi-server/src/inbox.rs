@@ -61,6 +61,10 @@ impl Inbox {
             config.max_pending_bytes > 0,
             "queue capacity must be positive"
         );
+        anyhow::ensure!(
+            (Duration::from_millis(1)..=Duration::from_secs(60)).contains(&config.index_delay),
+            "index delay must be between 1ms and 60s"
+        );
         let (sender, receiver) = mpsc::sync_channel::<Work>(128);
         let alive = Arc::new(AtomicBool::new(true));
         let indexing_errors = Arc::new(AtomicU64::new(0));
@@ -189,6 +193,22 @@ impl Inbox {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn rejects_zero_or_unbounded_library_index_intervals() {
+        let dir = tempfile::tempdir().unwrap();
+        for delay in [Duration::ZERO, Duration::MAX] {
+            assert!(
+                Inbox::start(
+                    Store::open(dir.path()).unwrap(),
+                    IngestConfig {
+                        index_delay: delay,
+                        ..IngestConfig::default()
+                    }
+                )
+                .is_err()
+            );
+        }
+    }
     #[tokio::test]
     async fn admission_is_durable_bounded_and_recovers_after_invalid_work() {
         let dir = tempfile::tempdir().unwrap();
