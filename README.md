@@ -279,3 +279,38 @@ identical performance on a cheap cloud instance.
 See [deployment instructions](docs/deployment.md#constrained-firecracker-capacity-lab)
 for the isolated lab and reverse-proxy matrix. CI checks accounting, durable
 receipt/readback contracts and TLS validation; it does not impose speed thresholds.
+
+### Proxy costs on the same constrained guest
+
+The [proxy environment](tests/capacity/results/starship/proxy-environment.json)
+records Nginx 1.24.0 and Caddy 2.6.2 Ubuntu packages sharing the same 1vCPU/256MiB
+guest with Oxiscope. The second matrix used one SSH tunnel for all paths, reversed
+the case order, and exercised HTTP/1.1 with a shared, validated test certificate.
+Each case started with a new database and warmup; a 15s 1,000-EPS phase preceded
+the following **15s offered 5,000-EPS** stress phase (75,000 scheduled events):
+
+| Path | Achieved ACK/s | Client misses | HTTP rejection | ACK p99 | Sampled proxy RSS peak |
+|---|---:|---:|---:|---:|---:|
+| Direct HTTP | 4,993 | 48 | 0 | 20.2ms | None |
+| Nginx HTTP | 4,967 | 444 | 0 | 26.1ms | 6.5MiB |
+| Nginx HTTPS | 4,780 | 2,888 | 0 | 52.8ms | 15.3MiB |
+| Caddy HTTP | 4,261 | 11,002 | 0 | 49.7ms | 49.7MiB |
+| Caddy HTTPS | 2,329 | 40,017 | 0 | 200.9ms | 54.0MiB |
+
+[Raw reports and resource summary](tests/capacity/results/starship/proxy-reverse/summary.json)
+retain actual delivery and resource brackets. All cases drained, indexed-count
+increments matched ACK totals, sampled readbacks succeeded and ambiguous outcomes
+were zero. Every stress case has client misses: these numbers are achieved
+throughput under this client/network/storage configuration, **not maximum or
+lossless capacity**. RSS excludes Oxiscope and guest OS; the total process RSS
+and guest available memory are in the summary.
+
+Tail latency varied substantially between repeats, including direct HTTP. The
+first matrix used separate SSH connections for direct/proxy paths and one Nginx
+HTTP sample was contaminated by a transient `caddy version` metadata command;
+both limitations are retained rather than hidden. Current results favor Nginx
+for this resource budget, while Caddy offers automatic public certificate
+management. They do not establish a general proxy ranking, newer-version results,
+or TLS handshake capacity. Separate [TLS rejection checks](tests/capacity/results/starship/proxy-rejection.json)
+verified that both proxies preserve backend503 and Retry-After1 without adding
+events. The backend remains responsible for durable acknowledgments.
