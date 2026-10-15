@@ -237,6 +237,9 @@ and crash/replay check without a platform-dependent throughput threshold.
 
 ## Remote capacity and constrained Firecracker experiments
 
+For phase-level Rust allocation counts, SQLite native memory, and measured
+optimization candidates, see [allocation and performance profiling](docs/performance-profiling.md).
+
 The Rust capacity client measures an existing server with normal indexing. It
 uses fixed-rate arrivals, bounded concurrency, unique event IDs and random ASCII
 padding. It records client scheduling misses separately from rejection and
