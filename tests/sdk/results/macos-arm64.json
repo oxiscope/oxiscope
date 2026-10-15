@@ -1,46 +1,96 @@
 {
-  "schema_version": 1,
-  "started_at": "2026-10-15T20:41:56.907046+00:00",
-  "status": "pass",
-  "results": [
-    {
-      "sdk": "typescript-node",
-      "version": "11.8.0",
-      "ids": [
-        "21a56bb975754a25a1310de8c82fa2c2",
-        "ce50c8f5cc2f4b4796a66b3a7a2c1562",
-        "52b77f1c371a44fd99f09b22a28b80b8"
-      ],
-      "runtime": "v22.22.3",
-      "status": "pass"
-    },
-    {
-      "sdk": "typescript-browser",
-      "version": "11.8.0",
-      "ids": [
-        "823dd3d9656140b893480b7648fc68a6",
-        "65585d24a8044d8a95256bc6a9fd3256",
-        "7df5427f21ad4bec8c887b0bb237bbf1"
-      ],
-      "runtime": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/156.0.8078.4 Safari/537.36",
-      "status": "pass"
-    },
-    {
-      "ids": [
-        "5ca83931bafb45f5be5917b66d76ed4a",
-        "02ef3621fabc48b9854ca357866c31f8",
-        "6163a5302ba64a329731ac6ff395e145"
-      ],
-      "runtime": "aarch64",
-      "sdk": "rust",
-      "version": "0.49.3",
-      "status": "pass"
-    }
-  ],
   "checks": [
     "private_reads_require_api_token",
     "custom_fingerprint_grouping",
     "cli_and_mcp_investigation",
-    "acknowledged_events_survive_process_kill_and_restart"
-  ]
+    "acknowledged_events_survive_process_kill_and_restart",
+    "crash_handlers_deliver_before_process_exit",
+    "node_transport_disconnect_and_retry_after"
+  ],
+  "failure_scenarios": [
+    {
+      "id": "9fc277d0d21b4d55802b7d37e4ab5f49",
+      "persisted_after_process_exit": true,
+      "rejection_mode": "strict",
+      "scenario": "uncaught-exception",
+      "sdk": "typescript-node",
+      "status": "pass",
+      "version": "11.8.0"
+    },
+    {
+      "id": "ff40fada234340d0989429f687b29a5f",
+      "persisted_after_process_exit": true,
+      "rejection_mode": "strict",
+      "scenario": "unhandled-rejection",
+      "sdk": "typescript-node",
+      "status": "pass",
+      "version": "11.8.0"
+    },
+    {
+      "id": "128febc78bf6429685edf80ffaa15baf",
+      "panic_strategy": "unwind",
+      "persisted_after_process_exit": true,
+      "scenario": "panic",
+      "sdk": "rust",
+      "shutdown": "guard_drop",
+      "status": "pass",
+      "version": "0.49.3"
+    },
+    {
+      "delivery_acknowledged": false,
+      "disconnect": {
+        "flush_completed": true,
+        "immediate_retry_observed": false,
+        "observation_ms": 300,
+        "requests": 1
+      },
+      "rate_limit": {
+        "flush_completed": true,
+        "requests": 1,
+        "subsequent_event_suppressed": true
+      },
+      "scenario": "transport-failures",
+      "sdk": "typescript-node",
+      "status": "pass",
+      "version": "11.8.0"
+    }
+  ],
+  "results": [
+    {
+      "ids": [
+        "dba9b9d19a134b3fbe189d8335a8a319",
+        "204863e72f0047139fd728b40e14d22f",
+        "fab031fbf56d4b0da4956f8ab61b3b53"
+      ],
+      "runtime": "v22.22.3",
+      "sdk": "typescript-node",
+      "status": "pass",
+      "version": "11.8.0"
+    },
+    {
+      "ids": [
+        "c4dfce7b3f624ccea1c95e8eabe58e7a",
+        "5ba9cf20079c4b789e3db6a6362339f5",
+        "35d871fe7d0e415683d2c4d643cebdda"
+      ],
+      "runtime": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/156.0.8078.4 Safari/537.36",
+      "sdk": "typescript-browser",
+      "status": "pass",
+      "version": "11.8.0"
+    },
+    {
+      "ids": [
+        "2e3451d17cc84263b035c8afc2777c67",
+        "ba79f52ecff04858ae7e61e519a10bbd",
+        "42f3af93bf53491a9d36182fea48a384"
+      ],
+      "runtime": "aarch64",
+      "sdk": "rust",
+      "status": "pass",
+      "version": "0.49.3"
+    }
+  ],
+  "schema_version": 1,
+  "started_at": "2026-10-15T21:14:28.996727+00:00",
+  "status": "pass"
 }

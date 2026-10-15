@@ -115,3 +115,20 @@ Rust tooling migration validation: all 21 tests passed (17 POC tests plus four
 `xtask` tests covering SDK event validation, failure reporting, archive formats,
 checksums and invalid package inputs). All three real SDK fixtures passed again.
 The coverage percentage above applies only to the POC crates, excluding `xtask`.
+
+## Failure-scenario evidence
+
+The harness also verifies three crash events after the SDK processes exit with
+nonzero status: Node uncaught exception, Node unhandled rejection with explicitly
+configured **strict** handling, and Rust **unwind** panic with guard-drop flushing.
+Each must retain its event ID, scenario tag, SDK version, stack and unhandled
+mechanism. This does not cover Rust abort, SIGKILL, or arbitrary runtime crashes.
+
+A separate local endpoint exercises the real Node default transport: connection
+disconnect and HTTP 429 with `Retry-After: 60`. No immediate retry was observed in
+the additional 300 ms observation window after disconnect; the SDK suppresses a
+subsequent event within the rate-limit window. `flush` completed in these cases
+without successful delivery. Flush completion must not be interpreted as a
+server persistence acknowledgment. The JSON report records these observations
+separately from successful ingestion. Rust and browser transport-failure behavior,
+delayed retries and offline queues remain unverified.

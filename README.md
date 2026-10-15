@@ -118,3 +118,13 @@ HTTP errors retain the human-readable `error` string and add stable `code` and
 `retryable` fields, including malformed query parameters, oversized requests,
 unknown routes and overload. A `503` includes `Retry-After: 1`. This describes
 whether a caller may retry; it does not promise that every SDK retries delivery.
+
+CLI query success is JSON on stdout. Failures are JSON on stderr:
+`{"schema_version":1,"error":{"code":"event_not_found","message":"event not found"}}`.
+Argument errors exit with status 2, runtime errors with 1, success with 0.
+Stable codes include `invalid_arguments`, `storage_not_initialized`,
+`event_not_found` and `operation_failed`. Follow `next_offset` using
+`oxiscope issues --limit 20 --offset 20` (limit 1–100, offset 0–1000000).
+Queries against missing storage fail without creating a data directory. Local
+queries and MCP require privileged filesystem access; opening an existing store
+may run migrations, so this is not a SQLite read-only connection.
