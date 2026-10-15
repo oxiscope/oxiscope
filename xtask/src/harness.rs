@@ -249,15 +249,20 @@ async fn exercise(
             json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
             json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
             json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_issue_context","arguments":{"issue_id":rows[0]["id"]}}}),
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"get_ingestion_status","arguments":{}}}),
         ];
         let input = requests.iter().map(|r| format!("{r}\n")).collect::<String>();
         let bytes = output(&mut local.cmd("mcp"),Some(input)).await?;
         let replies = std::str::from_utf8(&bytes)?.lines().map(serde_json::from_str::<Value>).collect::<Result<Vec<_>,_>>()?;
-        ensure!(replies.len()==3,"incorrect MCP response count");
-        ensure!(replies[1]["result"]["tools"].as_array().is_some_and(|a| a.len()==3),"incorrect MCP tool list");
+        ensure!(replies.len()==4,"incorrect MCP response count");
+        ensure!(replies[1]["result"]["tools"].as_array().is_some_and(|a| a.len()==4),"incorrect MCP tool list");
         let context:Value = serde_json::from_str(replies[2]["result"]["content"][0]["text"].as_str().context("missing MCP context")?)?;
         ensure!(context["issue"]["id"]==rows[0]["id"] && context["event"]["data"]["event_id"]==rows[0]["latest_event_id"],"MCP context mismatch");
+        let queue:Value = serde_json::from_str(replies[3]["result"]["content"][0]["text"].as_str().context("missing MCP ingestion status")?)?;
+        ensure!(queue["pending_events"] == 0 && queue["indexed_events"] == producers * 3,"MCP ingestion status mismatch");
+        check(report,"mcp_reports_ingestion_progress");
         check(report,"cli_and_mcp_investigation");
+
         server.kill().await?;
         server = local.start().await?;
         for id in all_ids { ensure!(local.get(&format!("/api/v1/events/{id}")).await?["event_id"]==id,"event missing after crash"); }
