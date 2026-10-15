@@ -1,0 +1,48 @@
+# Manual packaging only. Artifacts are uploaded to this workflow, not published releases.
+name: Build deployment artifacts
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  binary:
+    strategy:
+      matrix:
+        include:
+          - {os: ubuntu-24.04, target: x86_64-unknown-linux-musl}
+          - {os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl}
+          - {os: macos-15, target: aarch64-apple-darwin}
+          - {os: macos-15, target: x86_64-apple-darwin}
+          - {os: windows-latest, target: x86_64-pc-windows-msvc}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - run: cargo build --locked --release -p oxi-server --target ${{ matrix.target }}
+      - name: Package binary with license and checksum
+        shell: bash
+        env:
+          BUILD_TARGET: ${{ matrix.target }}
+        run: python3 scripts/package.py "$BUILD_TARGET"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: oxiscope-${{ matrix.target }}
+          path: dist/*
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          outputs: type=oci,dest=/tmp/oxiscope-image.tar
+      - uses: actions/upload-artifact@v4
+        with:
+          name: oxiscope-multiarch-oci
+          path: /tmp/oxiscope-image.tar

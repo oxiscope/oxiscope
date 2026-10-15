@@ -1,5 +1,9 @@
 # Oxiscope — MVP Plan
 
+> Historical observability research. Superseded for the active Rust error-tracking
+> POC by README.md, docs/deployment.md and docs/sdk-compatibility.md (2026-10-15).
+> The Arrow/Parquet roadmap below is not implemented by the current server.
+
 > A modern, Rust-based open-source observability platform: OTLP-native ingest,
 > plain-Parquet storage on object storage, SQL + PromQL queries, and an
 > agent-native surface (MCP/CLI/API) alongside the web GUI.

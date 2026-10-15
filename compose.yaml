@@ -1,0 +1,19 @@
+services:
+  oxiscope:
+    build: .
+    image: oxiscope:local
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      OXISCOPE_BASE_URL: ${OXISCOPE_BASE_URL:-http://localhost:8080}
+    volumes:
+      - oxiscope-data:/data
+    restart: unless-stopped
+    stop_grace_period: 30s
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+volumes:
+  oxiscope-data:

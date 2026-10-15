@@ -1,0 +1,9 @@
+.git
+.claude
+target
+**/target
+**/node_modules
+oxiscope-data
+*.sqlite*
+tests
+docs

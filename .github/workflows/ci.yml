@@ -1,0 +1,43 @@
+name: POC checks
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy, llvm-tools-preview
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check -p oxi-server -p oxi-ingest -p oxi-catalog -p oxi-mcp
+      - run: cargo clippy --locked -p oxi-server -p oxi-ingest -p oxi-catalog -p oxi-mcp --all-targets -- -D warnings
+      - run: cargo install cargo-llvm-cov --version 0.8.7 --locked
+      - run: cargo llvm-cov --locked -p oxi-server -p oxi-ingest -p oxi-catalog -p oxi-mcp --fail-under-lines 90 --lcov --output-path target/coverage.lcov
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rust-coverage
+          path: target/coverage.lcov
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: tests/sdk/typescript/package-lock.json
+      - run: npm ci --prefix tests/sdk/typescript
+      - run: npx --no-install playwright install --with-deps chromium
+        working-directory: tests/sdk/typescript
+      - run: python3 scripts/sdk-harness.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sdk-compatibility-report
+          path: target/sdk-harness.json
+  container:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker compose up --build -d --wait
+      - run: docker compose exec -T oxiscope oxiscope healthcheck
+      - run: docker compose down
+        if: always()

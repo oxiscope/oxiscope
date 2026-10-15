@@ -1,0 +1,24 @@
+[Unit]
+Description=Oxiscope error tracking
+After=network.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=oxiscope
+StateDirectoryMode=0700
+Environment=OXISCOPE_DATA_DIR=/var/lib/oxiscope
+Environment=OXISCOPE_HOST=127.0.0.1
+Environment=PORT=8080
+ExecStart=/usr/local/bin/oxiscope serve
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=30
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
