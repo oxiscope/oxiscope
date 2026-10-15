@@ -277,4 +277,99 @@ mod tests {
             0
         );
     }
+    #[tokio::test]
+    async fn failed_indexing_retains_receipts_and_recovers_without_double_counting() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let control = rusqlite::Connection::open(dir.path().join("oxiscope.sqlite")).unwrap();
+        control.busy_timeout(Duration::from_secs(5)).unwrap();
+        control.execute_batch("CREATE TRIGGER inject_failure BEFORE INSERT ON events BEGIN SELECT RAISE(ABORT,'injected index failure'); END;").unwrap();
+        let inbox = Inbox::start(
+            store,
+            IngestConfig {
+                index_delay: Duration::from_millis(1),
+                ..IngestConfig::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            inbox
+                .enqueue(vec![json!({"message":"same"})])
+                .await
+                .unwrap()
+                .accepted,
+            1
+        );
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while inbox.indexing_errors() == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            inbox
+                .enqueue(vec![json!({"message":"same"})])
+                .await
+                .unwrap()
+                .accepted,
+            1
+        );
+        let reader = Store::open(dir.path()).unwrap();
+        assert_eq!(reader.queue_stats().unwrap()["pending_events"], 2);
+        assert_eq!(reader.queue_stats().unwrap()["indexed_events"], 0);
+        control
+            .execute_batch("DROP TRIGGER inject_failure;")
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while reader.queue_stats().unwrap()["pending_events"] != 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(reader.queue_stats().unwrap()["indexed_events"], 2);
+        assert_eq!(reader.issues(10, 0).unwrap()["items"][0]["count"], 2);
+    }
+    #[tokio::test]
+    async fn cancelled_http_wait_during_locked_commit_can_retry_same_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let inbox = Inbox::start(
+            Store::open(dir.path()).unwrap(),
+            IngestConfig {
+                index_delay: Duration::from_secs(60),
+                ..IngestConfig::default()
+            },
+        )
+        .unwrap();
+        let control = rusqlite::Connection::open(dir.path().join("oxiscope.sqlite")).unwrap();
+        control.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        let event =
+            json!({"event_id":"33333333333343338333333333333333","message":"response lost"});
+        let pending = inbox.clone();
+        let payload = event.clone();
+        let task = tokio::spawn(async move { pending.enqueue(vec![payload]).await });
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while inbox.0.memory.available_permits() == 16 * 1024 * 1024 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!task.is_finished());
+        task.abort();
+        let _ = task.await;
+        control.execute_batch("ROLLBACK;").unwrap();
+        let result = inbox.enqueue(vec![event]).await.unwrap();
+        assert_eq!(result.accepted, 0);
+        assert_eq!(result.duplicates, 1);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while inbox.0.memory.available_permits() != 16 * 1024 * 1024 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(inbox.0.memory.available_permits(), 16 * 1024 * 1024);
+    }
 }

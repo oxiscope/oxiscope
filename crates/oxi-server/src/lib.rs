@@ -28,6 +28,7 @@ pub struct App {
     store: Arc<Mutex<Store>>,
     keys: Credentials,
     slots: Arc<Semaphore>,
+    control_slots: Arc<Semaphore>,
     db_slots: Arc<Semaphore>,
     decode_slots: Arc<Semaphore>,
     inbox: inbox::Inbox,
@@ -45,6 +46,7 @@ impl App {
             store: Arc::new(Mutex::new(store)),
             keys,
             slots: Arc::new(Semaphore::new(128)),
+            control_slots: Arc::new(Semaphore::new(16)),
             db_slots: Arc::new(Semaphore::new(16)),
             decode_slots: Arc::new(Semaphore::new(8)),
             inbox,
@@ -173,7 +175,14 @@ async fn error_contract(request: Request, next: Next) -> Response {
 }
 
 async fn capacity(State(app): State<App>, request: Request, next: Next) -> Response {
-    let Ok(_slot) = app.slots.clone().try_acquire_owned() else {
+    let slots = if request.uri().path().starts_with("/api/")
+        && request.uri().path().ends_with("/envelope/")
+    {
+        &app.slots
+    } else {
+        &app.control_slots
+    };
+    let Ok(_slot) = slots.clone().try_acquire_owned() else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             [(header::RETRY_AFTER, "1")],
@@ -405,6 +414,15 @@ mod tests {
             serde_json::from_slice(&to_bytes(res.into_body(), 65536).await.unwrap()).unwrap();
         assert_eq!(body["code"], "unavailable");
         assert_eq!(body["retryable"], true);
+        let health = router(app.clone())
+            .oneshot(Request::get("/health/ready").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            health.status(),
+            StatusCode::OK,
+            "ingest overload must not consume health admission slots"
+        );
         drop(permit);
         let _db_permit = app.db_slots.clone().acquire_many_owned(16).await.unwrap();
         let res = router(app)
