@@ -27,6 +27,9 @@ pub struct Options {
     pub concurrency: usize,
     #[arg(long, default_value_t = 1024)]
     pub payload_bytes: usize,
+    /// Compress HTTP envelope bodies (queue accounting remains decoded bytes).
+    #[arg(long)]
+    pub gzip: bool,
     /// Delay indexing long enough to leave a durable backlog before force termination.
     #[arg(long, default_value_t = 60000)]
     pub index_delay_ms: u64,
@@ -74,8 +77,8 @@ pub async fn run(root: &Path, options: Options) -> Result<()> {
         .clone()
         .unwrap_or_else(|| root.join("target/burst.json"));
     let mut report = json!({"schema_version":1,"status":"running","started_at":chrono::Utc::now().to_rfc3339(),
-        "methodology":{"load_model":"open_loop","schedule_miss":"no free concurrency slot or scheduler more than 10ms late; never deferred","transport":"HTTP loopback, keepalive, no automatic retries","acknowledgement":"HTTP200 with accepted=1 and matching ID","ambiguous":"transport failure, timeout, or malformed success may already be durable; must retry same ID","durability_test":"force termination after responses, restart same directory, verify every acknowledged ID","limitations":["client and server share host resources","process crash is not power-loss testing","bounded disk and admission necessarily reject overload; this is not a zero-loss network guarantee"]},
-        "settings":{"events":options.events,"rate":options.rate,"concurrency":options.concurrency,"payload_bytes":options.payload_bytes,"index_delay_ms":options.index_delay_ms}});
+        "methodology":{"client_profile":if cfg!(debug_assertions) {"debug"} else {"release"},"server_profile":"release","payload":"repeated ASCII padding; highly compressible with gzip","load_model":"open_loop","schedule_miss":"no free concurrency slot or scheduler more than 10ms late; never deferred","transport":"HTTP loopback, keepalive, no automatic retries","acknowledgement":"HTTP200 with accepted=1 and matching ID","ambiguous":"transport failure, timeout, or malformed success may already be durable; must retry same ID","durability_test":"force termination after responses, restart same directory, verify every acknowledged ID","limitations":["client and server share host resources","process crash is not power-loss testing","bounded disk and admission necessarily reject overload; this is not a zero-loss network guarantee"]},
+        "settings":{"events":options.events,"rate":options.rate,"concurrency":options.concurrency,"payload_bytes":options.payload_bytes,"gzip":options.gzip,"index_delay_ms":options.index_delay_ms}});
     let result = exercise(root, &options, &mut report).await;
     report["status"] = json!(if result.is_ok() { "pass" } else { "fail" });
     if result.is_err() {
@@ -228,10 +231,11 @@ impl Local {
             let url = format!("{}/api/1/envelope/", self.base);
             let id = format!("{:032x}", index + 1);
             let body = envelope(&self.dsn, &id, options.payload_bytes);
+            let gzip = options.gzip;
             tasks.spawn(async move {
                 let _permit = permit;
                 let started = Instant::now();
-                let outcome = send(&client, &url, &id, body).await;
+                let outcome = send(&client, &url, &id, body, gzip).await;
                 (
                     id,
                     outcome,
@@ -252,14 +256,33 @@ enum Outcome {
     Rejected(u16),
     Ambiguous(&'static str),
 }
-async fn send(client: &reqwest::Client, url: &str, id: &str, body: String) -> Outcome {
-    match client
+fn request(
+    client: &reqwest::Client,
+    url: &str,
+    body: String,
+    gzip: bool,
+) -> Result<reqwest::RequestBuilder> {
+    use std::io::Write;
+    let request = client
         .post(url)
-        .header("content-type", "application/x-sentry-envelope")
-        .body(body)
-        .send()
-        .await
-    {
+        .header("content-type", "application/x-sentry-envelope");
+    if gzip {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(body.as_bytes())?;
+        Ok(request
+            .header("content-encoding", "gzip")
+            .body(encoder.finish()?))
+    } else {
+        Ok(request.body(body))
+    }
+}
+async fn send(client: &reqwest::Client, url: &str, id: &str, body: String, gzip: bool) -> Outcome {
+    let request = match request(client, url, body, gzip) {
+        Ok(request) => request,
+        Err(_) => return Outcome::Ambiguous("client_encoding_error"),
+    };
+
+    match request.send().await {
         Ok(response) => {
             let status = response.status().as_u16();
             if !(200..300).contains(&status) {
@@ -346,6 +369,7 @@ async fn exercise(root: &Path, options: &Options, report: &mut Value) -> Result<
     let mut server = local.start(options.index_delay_ms, capacity).await?;
     let result = async {
         let (measurements,ids) = local.burst(options).await?;
+        eprintln!("burst: {} acknowledged, {} rejected, {} ambiguous, {} client schedule misses", measurements["acknowledged"], measurements["rejected"], measurements["ambiguous"], measurements["client_schedule_misses"]);
         report["burst"] = measurements;
         ensure!(!ids.is_empty(),"no acknowledgements to verify");
         report["queue_before_crash"] = local.get("/api/v1/queue").await?;
@@ -358,9 +382,10 @@ async fn exercise(root: &Path, options: &Options, report: &mut Value) -> Result<
             ensure!(local.get(&format!("/api/v1/events/{id}")).await?["event_id"] == *id,"acknowledged event lost after crash");
         }
         report["recovery"] = json!({"acknowledged_ids_verified":ids.len(),"missing_acknowledged":0,"queue_after_drain":drained});
+        eprintln!("recovery: verified {} acknowledged IDs; replaying duplicates", ids.len());
         // Replay precisely the acknowledged subset; transport failures remain explicitly ambiguous.
         for id in &ids {
-            let response = local.client.post(format!("{}/api/1/envelope/",local.base)).header("content-type","application/x-sentry-envelope").body(envelope(&local.dsn,id,options.payload_bytes)).send().await?;
+            let response = request(&local.client,&format!("{}/api/1/envelope/",local.base),envelope(&local.dsn,id,options.payload_bytes),options.gzip)?.send().await?;
             ensure!(response.status().is_success(),"duplicate replay failed");
         }
         let replayed = local.drain(options.drain_timeout_secs).await?;
@@ -376,13 +401,14 @@ async fn exercise(root: &Path, options: &Options, report: &mut Value) -> Result<
     let mut server = tiny.start(options.index_delay_ms, 1).await?;
     let result = async {
         let id = "ffffffffffffffffffffffffffffffff";
-        let response = tiny
-            .client
-            .post(format!("{}/api/1/envelope/", tiny.base))
-            .header("content-type", "application/x-sentry-envelope")
-            .body(envelope(&tiny.dsn, id, options.payload_bytes))
-            .send()
-            .await?;
+        let response = request(
+            &tiny.client,
+            &format!("{}/api/1/envelope/", tiny.base),
+            envelope(&tiny.dsn, id, options.payload_bytes),
+            options.gzip,
+        )?
+        .send()
+        .await?;
         let status = response.status().as_u16();
         let retry_after = response
             .headers()
@@ -464,7 +490,14 @@ mod tests {
                 .build()
                 .unwrap();
             assert_eq!(
-                send(&client, &format!("http://{address}/"), "abc", "test".into()).await,
+                send(
+                    &client,
+                    &format!("http://{address}/"),
+                    "abc",
+                    "test".into(),
+                    false
+                )
+                .await,
                 expected
             );
             server.await.unwrap();
@@ -478,9 +511,44 @@ mod tests {
             .build()
             .unwrap();
         assert_eq!(
-            send(&client, &format!("http://{address}/"), "abc", "test".into()).await,
+            send(
+                &client,
+                &format!("http://{address}/"),
+                "abc",
+                "test".into(),
+                false
+            )
+            .await,
             Outcome::Ambiguous("transport_error")
         );
+    }
+    #[test]
+    fn gzip_wire_body_round_trips_and_declares_content_encoding() {
+        use std::io::Read;
+        let client = reqwest::Client::new();
+        let body = envelope(
+            "http://key@localhost/1",
+            "00000000000000000000000000000001",
+            65536,
+        );
+        let encoded = request(&client, "http://localhost/", body.clone(), true)
+            .unwrap()
+            .build()
+            .unwrap();
+        assert_eq!(encoded.headers()["content-encoding"], "gzip");
+        let bytes = encoded.body().unwrap().as_bytes().unwrap();
+        assert!(bytes.len() < body.len());
+        let mut decoded = String::new();
+        flate2::read::GzDecoder::new(bytes)
+            .read_to_string(&mut decoded)
+            .unwrap();
+        assert_eq!(decoded, body);
+        let plain = request(&client, "http://localhost/", body.clone(), false)
+            .unwrap()
+            .build()
+            .unwrap();
+        assert!(plain.headers().get("content-encoding").is_none());
+        assert_eq!(plain.body().unwrap().as_bytes().unwrap(), body.as_bytes());
     }
     #[test]
     fn reject_unbounded_or_empty_bursts() {
@@ -489,6 +557,7 @@ mod tests {
             rate: 2000,
             concurrency: 128,
             payload_bytes: 1024,
+            gzip: false,
             index_delay_ms: 60000,
             timeout_secs: 10,
             drain_timeout_secs: 120,
