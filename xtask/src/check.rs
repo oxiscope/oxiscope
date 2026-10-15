@@ -23,6 +23,9 @@ pub fn run(root: &Path) -> Result<()> {
         }
         if task == "clippy" {
             command.args(["--all-targets", "--", "-D", "warnings"]);
+        } else if task == "test" {
+            // Include tooling example tests, including allocation accounting.
+            command.arg("--all-targets");
         }
         eprintln!("Running {task}");
         let status = command
