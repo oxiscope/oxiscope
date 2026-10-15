@@ -100,6 +100,9 @@ pub fn router(app: App) -> Router {
 // Normalize framework rejections as well as application errors. Keep status and
 // headers (including CORS) intact; do not expose parser internals to clients.
 async fn error_contract(request: Request, next: Next) -> Response {
+    let ingest_origin = request.uri().path().starts_with("/api/")
+        && request.uri().path().ends_with("/envelope/")
+        && request.headers().contains_key(header::ORIGIN);
     let response = next.run(request).await;
     let status = response.status();
     if !status.is_client_error() && !status.is_server_error() {
@@ -139,6 +142,18 @@ async fn error_contract(request: Request, next: Next) -> Response {
         axum::http::HeaderValue::from_static("application/json"),
     );
     parts.headers.remove(header::CONTENT_LENGTH);
+    // Capacity and timeout layers can reject before the ingestion CORS layer.
+    if ingest_origin {
+        parts.headers.insert(
+            header::ACCESS_CONTROL_ALLOW_ORIGIN,
+            axum::http::HeaderValue::from_static("*"),
+        );
+        parts.headers.insert(
+            header::ACCESS_CONTROL_EXPOSE_HEADERS,
+            axum::http::HeaderValue::from_static("retry-after,x-sentry-rate-limits"),
+        );
+    }
+
     Response::from_parts(
         parts,
         Body::from(json!({"error":message,"code":code,"retryable":retryable}).to_string()),
@@ -326,11 +341,23 @@ mod tests {
         let app = App::new(Store::open(dir.path()).unwrap()).unwrap();
         let permit = app.slots.clone().acquire_many_owned(16).await.unwrap();
         let res = router(app.clone())
-            .oneshot(Request::get("/").body(Body::empty()).unwrap())
+            .oneshot(
+                Request::post("/api/1/envelope/")
+                    .header("origin", "http://localhost:3000")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(res.headers()["retry-after"], "1");
+        assert_eq!(res.headers()["access-control-allow-origin"], "*");
+        assert!(
+            res.headers()["access-control-expose-headers"]
+                .to_str()
+                .unwrap()
+                .contains("retry-after")
+        );
         let body: Value =
             serde_json::from_slice(&to_bytes(res.into_body(), 65536).await.unwrap()).unwrap();
         assert_eq!(body["code"], "unavailable");
