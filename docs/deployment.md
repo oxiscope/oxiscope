@@ -159,3 +159,71 @@ covered by `cargo xtask burst`; power-loss/hardware-loss behavior is not validat
 Capacity exhaustion is a503 with Retry-After, not silently discarded telemetry.
 Clients need persistent local spooling/retries to cover responses they never
 receive, admission rejection and server/network downtime.
+
+## Constrained Firecracker capacity lab
+
+`tests/capacity/firecracker/` contains the configuration and guest scripts used
+for the Starship experiment: one vCPU, 256 MiB guest RAM, no swap, a separate
+2 GiB ext4 data drive, and Firecracker `Writeback` block devices. The initial
+queue budget is 64 MiB and indexing runs every 10 ms during ingestion. This is
+an experimental target, not a published capacity guarantee.
+
+The Linux-only helper requires Firecracker/KVM, sudo, jq, e2fsprogs, OpenSSH,
+and a prepared Ubuntu rootfs containing bash, openssh-server, iproute2, procps,
+coreutils, mount, and the shared libraries required by the release binary.
+The measured base was Ubuntu 24.04. Packages were installed into a copied
+rootfs with service startup disabled; no existing runner service was started.
+The helper intentionally does not download images or install host packages.
+
+```sh
+# Run on the Linux host; use unused paths and subnet 172.30.247.0/30.
+lab=tests/capacity/firecracker/lab.sh
+work=/var/tmp/oxiscope-capacity-example
+"$lab" prepare "$work" /path/to/prepared-rootfs.ext4 /path/to/vmlinux /path/to/oxiscope
+"$lab" boot "$work"
+ssh -i "$work/id_ed25519" -o UserKnownHostsFile="$work/known_hosts" root@172.30.247.2
+# Inside the guest, synchronize UTC with the host before measurements:
+date -u -s @HOST_EPOCH_SECONDS
+oxiscope-lab-service start
+nohup oxiscope-lab-monitor >/run/monitor.log 2>&1 </dev/null &
+# Capture credentials privately; do not commit or publish this output.
+oxiscope --data-dir /data/oxiscope config
+```
+
+Use `oxiscope-lab-service stop`, `start [index-delay-ms]`, `kill`, and `status`
+inside the guest for server lifecycle and persisted queue inspection. The
+monitor records service RSS, guest available RAM, filesystem free space and
+allocated data-directory bytes every two seconds in `/run/oxiscope-metrics.csv`.
+It stops the service when free data space falls below 256 MiB; this is a coarse
+experimental guard, not a production disk quota. Capture metrics before stopping
+the VM because `/run` is temporary. After collecting results, stop the guest
+service, exit SSH, then run `"$lab" stop "$work"` on the host. Disk images and
+private keys remain in the private work directory for explicit later removal.
+Do not publish the database, keys, or server log without inspecting credentials.
+
+The helper refuses an existing work directory or tap, copies the source rootfs,
+uses a custom minimal init, and only creates the `oxilab0` host-only tap. It does
+not change host forwarding, NAT, firewall rules, or existing runner services.
+Only one lab using this fixed subnet/tap may run per host. Confirm the subnet is
+unused first. The measured configuration contains example asset paths; the helper
+rewrites them under the selected work directory.
+
+For a client on another machine, forward the guest port through the host:
+
+```sh
+ssh -N -L 18080:172.30.247.2:8080 starship
+```
+
+This path includes SSH/Tailscale overhead and multiplexing; report it with the
+results, and do not treat measured latency as pure server latency. Record client
+schedule misses separately from HTTP rejection and ambiguous delivery. Keep
+indexing enabled for sustained tests and observe whether backlog grows.
+
+The 256 MiB budget limits guest RAM, not the entire host footprint: Firecracker
+threads, host filesystem cache, SSH transport and other host workloads consume
+additional resources. The measured host used encrypted NVMe-backed btrfs; the
+data image was created with NOCOW before writes to disable compression. Guest
+ext4, host btrfs, encryption, and flush latency all affect results. The host was
+shared and no fixed IOPS quota or CPU affinity was applied. A minimal init also
+has lower overhead than a general-purpose VM running systemd and background
+services. Keep these conditions attached to any performance claim.
