@@ -77,7 +77,7 @@ pub async fn run(root: &Path, options: Options) -> Result<()> {
         .clone()
         .unwrap_or_else(|| root.join("target/burst.json"));
     let mut report = json!({"schema_version":1,"status":"running","started_at":chrono::Utc::now().to_rfc3339(),
-        "methodology":{"client_profile":if cfg!(debug_assertions) {"debug"} else {"release"},"server_profile":"release","payload":"repeated ASCII padding; highly compressible with gzip","load_model":"open_loop","schedule_miss":"no free concurrency slot or scheduler more than 10ms late; never deferred","transport":"HTTP loopback, keepalive, no automatic retries","acknowledgement":"HTTP200 with accepted=1 and matching ID","ambiguous":"transport failure, timeout, or malformed success may already be durable; must retry same ID","durability_test":"force termination after responses, restart same directory, verify every acknowledged ID","limitations":["client and server share host resources","process crash is not power-loss testing","bounded disk and admission necessarily reject overload; this is not a zero-loss network guarantee"]},
+        "methodology":{"client_profile":if cfg!(debug_assertions) {"debug"} else {"release"},"server_profile":"release","payload":"repeated ASCII padding; highly compressible with gzip","load_model":"open_loop","schedule_miss":"no free concurrency slot or scheduler more than 10ms late; never deferred","transport":"HTTP loopback, keepalive, no automatic retries","acknowledgement":"HTTP200 with accepted=1, matching ID, queued=true and durability=sqlite_wal_full","ambiguous":"transport failure, timeout, uncertain server error, or malformed success may already be durable; must retry same ID","durability_test":"force termination after responses, restart same directory, verify every acknowledged ID","limitations":["client and server share host resources","process crash is not power-loss testing","bounded disk and admission necessarily reject overload; this is not a zero-loss network guarantee"]},
         "settings":{"events":options.events,"rate":options.rate,"concurrency":options.concurrency,"payload_bytes":options.payload_bytes,"gzip":options.gzip,"index_delay_ms":options.index_delay_ms}});
     let result = exercise(root, &options, &mut report).await;
     report["status"] = json!(if result.is_ok() { "pass" } else { "fail" });
@@ -276,6 +276,13 @@ fn request(
         Ok(request.body(body))
     }
 }
+fn durable_receipt(body: &Value, id: &str, duplicate: bool) -> bool {
+    body["id"] == id
+        && body["accepted"] == usize::from(!duplicate)
+        && (!duplicate || body["duplicates"] == 1)
+        && body["queued"] == true
+        && body["durability"] == "sqlite_wal_full"
+}
 async fn send(client: &reqwest::Client, url: &str, id: &str, body: String, gzip: bool) -> Outcome {
     let request = match request(client, url, body, gzip) {
         Ok(request) => request,
@@ -285,13 +292,31 @@ async fn send(client: &reqwest::Client, url: &str, id: &str, body: String, gzip:
     match request.send().await {
         Ok(response) => {
             let status = response.status().as_u16();
+            // A timeout or server failure may happen after durable admission.
+            if status == 408 {
+                return Outcome::Ambiguous("http_408");
+            }
+            if (500..600).contains(&status) {
+                let body = response.json::<Value>().await.ok();
+                let rejected_before_admission = status == 503
+                    && body.as_ref().is_some_and(|body| {
+                        body["code"] == "unavailable"
+                            && matches!(
+                                body["error"].as_str(),
+                                Some("server busy" | "ingest queue capacity exhausted")
+                            )
+                    });
+                return if rejected_before_admission {
+                    Outcome::Rejected(status)
+                } else {
+                    Outcome::Ambiguous("http_server_error")
+                };
+            }
             if !(200..300).contains(&status) {
                 return Outcome::Rejected(status);
             }
             match response.json::<Value>().await {
-                Ok(body) if status == 200 && body["accepted"] == 1 && body["id"] == id => {
-                    Outcome::Ack
-                }
+                Ok(body) if status == 200 && durable_receipt(&body, id, false) => Outcome::Ack,
                 _ => Outcome::Ambiguous("invalid_success_response"),
             }
         }
@@ -386,7 +411,10 @@ async fn exercise(root: &Path, options: &Options, report: &mut Value) -> Result<
         // Replay precisely the acknowledged subset; transport failures remain explicitly ambiguous.
         for id in &ids {
             let response = request(&local.client,&format!("{}/api/1/envelope/",local.base),envelope(&local.dsn,id,options.payload_bytes),options.gzip)?.send().await?;
-            ensure!(response.status().is_success(),"duplicate replay failed");
+            ensure!(response.status().as_u16() == 200,"duplicate replay failed");
+            let receipt = response.json::<Value>().await?;
+            ensure!(durable_receipt(&receipt, id, true),"duplicate replay receipt mismatch");
+
         }
         let replayed = local.drain(options.drain_timeout_secs).await?;
         ensure!(replayed["indexed_events"] == drained["indexed_events"],"duplicate replay changed indexed count");
@@ -458,7 +486,11 @@ mod tests {
     async fn classify_real_http_responses_without_false_acknowledgements() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         for (status, body, expected) in [
-            (200, r#"{"accepted":1,"id":"abc"}"#, Outcome::Ack),
+            (
+                200,
+                r#"{"accepted":1,"id":"abc","queued":true,"durability":"sqlite_wal_full"}"#,
+                Outcome::Ack,
+            ),
             (
                 200,
                 r#"{"accepted":1,"id":"wrong"}"#,
@@ -469,7 +501,39 @@ mod tests {
                 "broken",
                 Outcome::Ambiguous("invalid_success_response"),
             ),
-            (503, "overloaded", Outcome::Rejected(503)),
+            (
+                200,
+                r#"{"accepted":1,"id":"abc"}"#,
+                Outcome::Ambiguous("invalid_success_response"),
+            ),
+            (408, "timed out", Outcome::Ambiguous("http_408")),
+            (
+                500,
+                "internal error",
+                Outcome::Ambiguous("http_server_error"),
+            ),
+            (503, "overloaded", Outcome::Ambiguous("http_server_error")),
+            (
+                503,
+                r#"{"code":"unavailable","error":"storage unavailable"}"#,
+                Outcome::Ambiguous("http_server_error"),
+            ),
+            (
+                503,
+                r#"{"code":"wrong","error":"server busy"}"#,
+                Outcome::Ambiguous("http_server_error"),
+            ),
+            (
+                503,
+                r#"{"code":"unavailable","error":"server busy"}"#,
+                Outcome::Rejected(503),
+            ),
+            (
+                503,
+                r#"{"code":"unavailable","error":"ingest queue capacity exhausted"}"#,
+                Outcome::Rejected(503),
+            ),
+            (400, "invalid request", Outcome::Rejected(400)),
         ] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
@@ -549,6 +613,22 @@ mod tests {
             .unwrap();
         assert!(plain.headers().get("content-encoding").is_none());
         assert_eq!(plain.body().unwrap().as_bytes().unwrap(), body.as_bytes());
+    }
+    #[test]
+    fn duplicate_replay_requires_an_explicit_durable_duplicate_receipt() {
+        let valid = json!({"id":"abc","accepted":0,"duplicates":1,"queued":true,"durability":"sqlite_wal_full"});
+        assert!(durable_receipt(&valid, "abc", true));
+        assert!(!durable_receipt(&valid, "other", true));
+        for (key, value) in [
+            ("accepted", json!(1)),
+            ("duplicates", json!(0)),
+            ("queued", json!(false)),
+            ("durability", json!("memory")),
+        ] {
+            let mut invalid = valid.clone();
+            invalid[key] = value;
+            assert!(!durable_receipt(&invalid, "abc", true), "{key}");
+        }
     }
     #[test]
     fn reject_unbounded_or_empty_bursts() {
