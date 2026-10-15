@@ -8,7 +8,11 @@ out=${1:-target/firecracker/proxy}
 [[ "$lab" =~ ^/var/tmp/oxiscope-[a-zA-Z0-9._-]+$ ]] || { echo 'invalid lab path' >&2; exit 2; }
 umask 077
 mkdir -p "$out"
-guest() { ssh -o BatchMode=yes "$host" "$lab/guest" "$1"; }
+guest() {
+  local quoted
+  printf -v quoted '%q' "$1"
+  ssh -o BatchMode=yes "$host" "$lab/guest $quoted"
+}
 scp -q "$host:$lab/ca.crt" "$out/ca.crt"
 trap 'guest "oxiscope-lab-proxy direct" >/dev/null 2>&1 || true; rm -f "$out/config.json"' EXIT
 for name in direct-http nginx-http caddy-http nginx-https caddy-https; do
