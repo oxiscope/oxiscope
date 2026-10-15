@@ -47,6 +47,14 @@ try {
   }
   const report = JSON.parse(readFileSync(reportPath, 'utf8'));
   assert.equal(report.status, 'completed');
+  const timestamps = [report.started_at, report.load_finished_at, report.finished_at].map(Date.parse);
+  assert.ok(timestamps.every(Number.isFinite), 'UTC correlation timestamps required');
+  assert.ok(timestamps[0] <= timestamps[1] && timestamps[1] <= timestamps[2]);
+  assert.ok(report.load.elapsed_seconds >= 2, 'measure complete offered-load window');
+  assert.equal(report.client_platform.arch, process.arch === 'arm64' ? 'aarch64' : process.arch === 'x64' ? 'x86_64' : process.arch);
+  assert.ok(report.client_platform.os);
+  assert.ok(report.client_platform.family);
+
   assert.equal(report.load.scheduled, 100);
   assert.equal(report.load.sent + report.load.client_schedule_misses, 100);
   assert.equal(report.load.sent, report.load.acknowledged + report.load.rejected + report.load.ambiguous);

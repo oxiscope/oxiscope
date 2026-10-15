@@ -249,6 +249,7 @@ pub async fn run(root: &Path, options: Options) -> Result<()> {
         .await
         .context("queue preflight failed")?;
     let mut results = Results::default();
+    let started_at = chrono::Utc::now();
     let began = Instant::now();
     let seed = format!(
         "{}:{}",
@@ -318,6 +319,7 @@ pub async fn run(root: &Path, options: Options) -> Result<()> {
         results.record(outcome, ms);
     }
     let load_seconds = began.elapsed().as_secs_f64();
+    let load_finished_at = chrono::Utc::now();
     let after_load = queue(&client, &base, &token).await.ok();
     let drain_began = Instant::now();
     let mut drained = false;
@@ -349,7 +351,7 @@ pub async fn run(root: &Path, options: Options) -> Result<()> {
             verified += 1;
         }
     }
-    let report = json!({"schema_version":1,"status":if !drained {"drain_timeout"} else if verified != verification_ids.len() {"verification_failed"} else {"completed"},"run_id":run_id,"client_profile":if cfg!(debug_assertions) {"debug"} else {"release"},"settings":{"base_url":base,"rate":options.rate,"seconds":options.seconds,"concurrency":options.concurrency,"payload_padding_bytes":options.payload_bytes,"payload_pattern":format!("{:?}",options.payload_pattern),"timeout_secs":options.timeout_secs,"drain_timeout_secs":options.drain_timeout_secs},"methodology":{"load_model":"open_loop","schedule_miss":"no available slot or scheduler over 10ms late; no deferred sends","payload":"synthetic printable ASCII padding, uncompressed, one issue; random is deterministic xorshift per ID, not SDK data","latency":"request task start to response, excluding schedule lag; histogram overflow quantiles are null","automatic_retries":false,"limitations":["Only first up to 100 acknowledged completions checked after drain; no crash injected","Queue samples include all server clients and existing data","Queue drain is not proof of zero loss","Target CPU, memory and disk resources must be collected separately"]},"load":results.report(scheduled,load_seconds),"verification":{"scope":"first up to 100 acknowledged completions; no crash injected","sampled":verification_ids.len(),"verified":verified},"queue_after_load":after_load,"initial_queue":initial,"queue_samples":samples,"final_queue":final_queue,"drained":drained,"drain_seconds":drain_seconds});
+    let report = json!({"schema_version":1,"started_at":started_at.to_rfc3339(),"load_finished_at":load_finished_at.to_rfc3339(),"finished_at":chrono::Utc::now().to_rfc3339(),"client_platform":{"os":std::env::consts::OS,"arch":std::env::consts::ARCH,"family":std::env::consts::FAMILY},"status":if !drained {"drain_timeout"} else if verified != verification_ids.len() {"verification_failed"} else {"completed"},"run_id":run_id,"client_profile":if cfg!(debug_assertions) {"debug"} else {"release"},"settings":{"base_url":base,"rate":options.rate,"seconds":options.seconds,"concurrency":options.concurrency,"payload_padding_bytes":options.payload_bytes,"payload_pattern":format!("{:?}",options.payload_pattern),"timeout_secs":options.timeout_secs,"drain_timeout_secs":options.drain_timeout_secs},"methodology":{"load_model":"open_loop","schedule_miss":"no available slot or scheduler over 10ms late; no deferred sends","payload":"synthetic printable ASCII padding, uncompressed, one issue; random is deterministic xorshift per ID, not SDK data","latency":"request task start to response, excluding schedule lag; histogram overflow quantiles are null","automatic_retries":false,"limitations":["Only first up to 100 acknowledged completions checked after drain; no crash injected","Queue samples include all server clients and existing data","Queue drain is not proof of zero loss","Target CPU, memory and disk resources must be collected separately"]},"load":results.report(scheduled,load_seconds),"verification":{"scope":"first up to 100 acknowledged completions; no crash injected","sampled":verification_ids.len(),"verified":verified},"queue_after_load":after_load,"initial_queue":initial,"queue_samples":samples,"final_queue":final_queue,"drained":drained,"drain_seconds":drain_seconds});
     let path = options
         .report
         .unwrap_or_else(|| root.join("target/capacity.json"));
