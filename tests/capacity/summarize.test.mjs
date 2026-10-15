@@ -19,13 +19,21 @@ test('CPU accounting excludes duplicated guest time and treats process replaceme
   after.processes[0].start = 2;
   assert.equal(resources(before, after, []).process_cpu.server.percent_of_one_core, null);
 });
-test('memory samples use guest bracket and simultaneous RSS sum, absent values stay unknown', () => {
-  const rows = metrics('epoch,rss_kib,nginx_rss_kib,caddy_rss_kib,mem_available_kib\n99,99999,0,0,0\n100,1024,2048,0,4096\n110,2048,0,0,3072\n111,99999,0,0,0\n');
-  const before = { epoch: 100, cpu: Array(8).fill(0), processes: [], disk: null };
+test('memory samples exclude boundary seconds and other server PIDs, flag unexpected proxies', () => {
+  const rows = metrics('epoch,pid,rss_kib,nginx_rss_kib,caddy_rss_kib,mem_available_kib\n99,42,99999,0,0,0\n100,42,99999,0,0,0\n101,42,1024,2048,0,4096\n105,99,99999,0,0,0\n109,42,2048,0,0,3072\n110,42,99999,0,32768,0\n111,42,99999,0,0,0\n');
+  const before = { epoch: 100, cpu: Array(8).fill(0), processes: [{ name: 'oxiscope', pid: 42, start: 1, ticks: 0 }], disk: null };
   const after = { ...before, epoch: 110, cpu: [1, 0, 0, 9, 0, 0, 0, 0] };
   const m = resources(before, after, rows).sampled_memory;
   assert.equal(m.samples, 2); assert.equal(m.peak_summed_process_rss_mib, 3); assert.equal(m.min_guest_available_mib, 3);
+  assert.equal(m.peak_caddy_rss_mib, 0);
+  assert.equal(m.validation.excluded_boundary_samples, 2);
+  assert.equal(m.validation.excluded_identity_samples, 1);
+  assert.deepEqual(m.validation.unexpected_proxy_names, ['nginx']);
+  assert.equal(m.validation.unexpected_proxy_samples, 1);
   assert.equal(resources(before, after, []).sampled_memory.peak_server_rss_mib, null);
+  const restarted = { ...after, processes: [{ name: 'oxiscope', pid: 42, start: 2, ticks: 0 }] };
+  assert.equal(resources(before, restarted, rows).sampled_memory.samples, 0);
+  assert.equal(resources(before, restarted, rows).sampled_memory.validation.stable_server_identity, false);
 });
 test('block layer sectors use 512 bytes independent of filesystem block size', () => {
   const before = snapshot('100\ncpu 0 0 0 1 0 0 0 0\n254 16 vdb 1 0 4 8 2 0 16 5 0 2 5\n');

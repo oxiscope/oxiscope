@@ -53,13 +53,29 @@ export function resources(before, after, rows, hz = 100) {
     const complete = old.length === current.length && pairs.every(([p, q]) => q && p.ticks >= q.ticks);
     processCpu[name] = { matched_processes: pairs.filter(([, q]) => q).length, complete_pid_set: complete, percent_of_one_core: complete ? pairs.reduce((sum, [p, q]) => sum + p.ticks - q.ticks, 0) / hz / seconds * 100 : null };
   }
-  const samples = rows.filter((r) => r.epoch >= before.epoch && r.epoch <= after.epoch);
+  const serverBefore = before.processes.filter((p) => p.name === 'oxiscope');
+  const serverAfter = after.processes.filter((p) => p.name === 'oxiscope');
+  const stableServer = serverBefore.length === 1 && serverAfter.length === 1
+    && serverBefore[0].pid === serverAfter[0].pid && serverBefore[0].start === serverAfter[0].start;
+  // Whole-second snapshot timestamps cannot attribute boundary-second samples.
+  const window = rows.filter((r) => r.epoch > before.epoch && r.epoch < after.epoch);
+  const samples = window.filter((r) => stableServer && r.pid === serverBefore[0].pid);
+  const unexpectedProxies = ['nginx', 'caddy'].filter((name) => !names.includes(name)
+    && samples.some((r) => r[`${name}_rss_kib`] > 0));
+  const sampleValidation = {
+    stable_server_identity: stableServer,
+    server_pid: stableServer ? serverBefore[0].pid : null,
+    excluded_boundary_samples: rows.filter((r) => r.epoch === before.epoch || r.epoch === after.epoch).length,
+    excluded_identity_samples: window.length - samples.length,
+    unexpected_proxy_names: unexpectedProxies,
+    unexpected_proxy_samples: samples.filter((r) => unexpectedProxies.some((name) => r[`${name}_rss_kib`] > 0)).length,
+  };
   const finite = (key) => samples.map((r) => r[key]).filter((v) => typeof v === 'number' && Number.isFinite(v));
   const peak = (key) => finite(key).length ? Math.max(...finite(key)) / 1024 : null;
   const available = finite('mem_available_kib');
   const sums = samples.filter((r) => ['rss_kib', 'nginx_rss_kib', 'caddy_rss_kib'].every((k) => typeof r[k] === 'number' && Number.isFinite(r[k]))).map((r) => (r.rss_kib + r.nginx_rss_kib + r.caddy_rss_kib) / 1024);
   const diskDelta = before.disk && after.disk ? Object.fromEntries(Object.keys(before.disk).map((k) => [k.replace('sectors', 'bytes'), (after.disk[k] - before.disk[k]) * 512])) : null;
-  return { snapshot_start_epoch: before.epoch, snapshot_end_epoch: after.epoch, snapshot_seconds: seconds, guest_cpu_percent: { busy_excluding_iowait_and_steal: percent(total - delta[3] - delta[4] - delta[7]), iowait: percent(delta[4]), steal: percent(delta[7]), idle: percent(delta[3]) }, process_cpu: processCpu, data_device_io: diskDelta, sampled_memory: { samples: samples.length, peak_server_rss_mib: peak('rss_kib'), peak_nginx_rss_mib: peak('nginx_rss_kib'), peak_caddy_rss_mib: peak('caddy_rss_kib'), peak_summed_process_rss_mib: sums.length ? Math.max(...sums) : null, min_guest_available_mib: available.length ? Math.min(...available) / 1024 : null } };
+  return { snapshot_start_epoch: before.epoch, snapshot_end_epoch: after.epoch, snapshot_seconds: seconds, guest_cpu_percent: { busy_excluding_iowait_and_steal: percent(total - delta[3] - delta[4] - delta[7]), iowait: percent(delta[4]), steal: percent(delta[7]), idle: percent(delta[3]) }, process_cpu: processCpu, data_device_io: diskDelta, sampled_memory: { validation: sampleValidation, samples: samples.length, peak_server_rss_mib: peak('rss_kib'), peak_nginx_rss_mib: peak('nginx_rss_kib'), peak_caddy_rss_mib: peak('caddy_rss_kib'), peak_summed_process_rss_mib: sums.length ? Math.max(...sums) : null, min_guest_available_mib: available.length ? Math.min(...available) / 1024 : null } };
 }
 export function summarize(directory, metricsPath = join(directory, 'metrics.csv')) {
   const rows = existsSync(metricsPath) ? metrics(readFileSync(metricsPath, 'utf8')) : [];
@@ -76,7 +92,7 @@ export function summarize(directory, metricsPath = join(directory, 'metrics.csv'
     const queueSummary = { samples: queueSamples.length, failed_samples: (report.queue_samples ?? []).length - queueSamples.length, max_pending_events: queueSamples.length ? Math.max(...queueSamples.map((s) => s.queue.pending_events)) : null, max_pending_bytes: queueSamples.length ? Math.max(...queueSamples.map((s) => s.queue.pending_bytes)) : null };
     cases.push({ queue_samples_summary: queueSummary, name, report_status: report.status, settings: { rate: report.settings.rate, seconds: report.settings.seconds, payload_padding_bytes: report.settings.payload_padding_bytes }, load: report.load, queue_after_load: report.queue_after_load, verification: report.verification, resources: resources(before, after, rows) });
   }
-  return { schema_version: 1, methodology: { clock_ticks_per_second: 100, resource_window: 'Guest snapshot bracket, including load, drain, verification and snapshot overhead; not exact request-load interval.', process_cpu: 'Matched PID and starttime only; 100% is one core; snapshot epoch timestamps have one-second precision.', guest_cpu: 'Counter proportions exclude duplicate guest fields; iowait and steal reported separately.', memory: 'Guest-epoch samples inside inclusive snapshot bracket; sampled peaks can miss transients. Summed RSS double-counts shared pages; excludes VMM and host cache.', disk: 'Guest vdb block-layer sectors multiplied by 512; includes filesystem and WAL writes, not physical host device writes.', comparison: 'Exploratory runs; client schedule misses and rejected requests remain in outcomes. Completion is not a lossless capacity verdict.' }, cases };
+  return { schema_version: 1, methodology: { clock_ticks_per_second: 100, resource_window: 'Guest snapshot bracket, including load, drain, verification and snapshot overhead; not exact request-load interval.', process_cpu: 'Matched PID and starttime only; 100% is one core; snapshot epoch timestamps have one-second precision.', guest_cpu: 'Counter proportions exclude duplicate guest fields; iowait and steal reported separately.', memory: 'Guest-epoch samples strictly inside snapshot bracket, excluding ambiguous whole-second boundaries, matched to the same Oxiscope PID/starttime in both snapshots. Unexpected proxy RSS is retained and flagged. Sampled peaks can miss transients. Summed RSS double-counts shared pages; excludes VMM and host cache.', disk: 'Guest vdb block-layer sectors multiplied by 512; includes filesystem and WAL writes, not physical host device writes.', comparison: 'Exploratory runs; client schedule misses and rejected requests remain in outcomes. Completion is not a lossless capacity verdict.' }, cases };
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   if (!process.argv[2]) throw new Error('usage: summarize.mjs DIRECTORY [METRICS_CSV]');
