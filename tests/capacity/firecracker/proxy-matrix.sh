@@ -2,7 +2,7 @@
 # Run from the separate load-generator machine after preparing the isolated lab.
 # Requires existing SSH forwards:18080/18081/18082/18443/18444 to guest ports.
 set -euo pipefail
-host=${OXISCOPE_LAB_HOST:-starship}
+host=${OXISCOPE_LAB_HOST:-benchmark-host}
 lab=${OXISCOPE_LAB_WORK:-/var/tmp/oxiscope-firecracker-lab}
 out=${1:-target/firecracker/proxy}
 load_seconds=${OXISCOPE_LAB_SECONDS:-30}

@@ -253,7 +253,7 @@ target/release/xtask capacity --base-url http://127.0.0.1:18080 \
 # Public HTTPS uses normal certificate validation. HTTP/1.1 is forced for comparison.
 ```
 
-[Starship reports](tests/capacity/results/starship/environment.json) retain the
+[Linux x86_64 Firecracker reports](tests/capacity/results/firecracker-linux-x86_64/environment.json) retain the
 initial 2026-10-15 experiments on one Firecracker vCPU, SQLite WAL FULL and normal
 10ms indexing. The separate Mac client connected through an SSH/Tailscale tunnel.
 The 2GiB ext4 data disk used a compression-disabled backing image on encrypted
@@ -282,7 +282,7 @@ receipt/readback contracts and TLS validation; it does not impose speed threshol
 
 ### Proxy costs on the same constrained guest
 
-The [proxy environment](tests/capacity/results/starship/proxy-environment.json)
+The [proxy environment](tests/capacity/results/firecracker-linux-x86_64/proxy-environment.json)
 records Nginx 1.24.0 and Caddy 2.6.2 Ubuntu packages sharing the same 1vCPU/256MiB
 guest with Oxiscope. The second matrix used one SSH tunnel for all paths, reversed
 the case order, and exercised HTTP/1.1 with a shared, validated test certificate.
@@ -297,7 +297,7 @@ the following **15s offered 5,000-EPS** stress phase (75,000 scheduled events):
 | Caddy HTTP | 4,261 | 11,002 | 0 | 49.7ms | 49.7MiB |
 | Caddy HTTPS | 2,329 | 40,017 | 0 | 200.9ms | 54.0MiB |
 
-[Raw reports and resource summary](tests/capacity/results/starship/proxy-reverse/summary.json)
+[Raw reports and resource summary](tests/capacity/results/firecracker-linux-x86_64/proxy-reverse/summary.json)
 retain actual delivery and resource brackets. All cases drained, indexed-count
 increments matched ACK totals, sampled readbacks succeeded and ambiguous outcomes
 were zero. Every stress case has client misses: these numbers are achieved
@@ -311,6 +311,6 @@ HTTP sample was contaminated by a transient `caddy version` metadata command;
 both limitations are retained rather than hidden. Current results favor Nginx
 for this resource budget, while Caddy offers automatic public certificate
 management. They do not establish a general proxy ranking, newer-version results,
-or TLS handshake capacity. Separate [TLS rejection checks](tests/capacity/results/starship/proxy-rejection.json)
+or TLS handshake capacity. Separate [TLS rejection checks](tests/capacity/results/firecracker-linux-x86_64/proxy-rejection.json)
 verified that both proxies preserve backend503 and Retry-After1 without adding
 events. The backend remains responsible for durable acknowledgments.

@@ -162,8 +162,15 @@ receive, admission rejection and server/network downtime.
 
 ## Constrained Firecracker capacity lab
 
+Use neutral target names in public artifacts, such as `firecracker-linux-x86_64`,
+and role-based SSH examples such as `benchmark-host`. Do not include personal
+device names, usernames, home-directory paths, or actual private-network addresses.
+Record CPU model, architecture, resource limits and storage characteristics when
+they explain a measurement. Set `OXISCOPE_LAB_HOST` locally to the actual SSH alias;
+that local value does not belong in committed reports, examples or PR descriptions.
+
 `tests/capacity/firecracker/` contains the configuration and guest scripts used
-for the Starship experiment: one vCPU, 256 MiB guest RAM, no swap, a separate
+for the Linux x86_64 Firecracker experiment: one vCPU, 256 MiB guest RAM, no swap, a separate
 2 GiB ext4 data drive, and Firecracker `Writeback` block devices. The initial
 queue budget is 64 MiB and indexing runs every 10 ms during ingestion. This is
 an experimental target, not a published capacity guarantee.
@@ -211,7 +218,7 @@ rewrites them under the selected work directory.
 For a client on another machine, forward the guest port through the host:
 
 ```sh
-ssh -N -L 18080:172.30.247.2:8080 starship
+ssh -N -L 18080:172.30.247.2:8080 benchmark-host
 ```
 
 This path includes SSH/Tailscale overhead and multiplexing; report it with the
@@ -301,7 +308,7 @@ comparison, including the direct path:
 ```sh
 ssh -N -L 18080:172.30.247.2:8080 -L 18081:172.30.247.2:8081 \
   -L 18082:172.30.247.2:8082 -L 18443:172.30.247.2:8443 \
-  -L 18444:172.30.247.2:8444 starship
+  -L 18444:172.30.247.2:8444 benchmark-host
 # In another terminal, with the prepared host helper at WORK/guest:
 tests/capacity/firecracker/proxy-matrix.sh target/firecracker/proxy
 OXISCOPE_LAB_REVERSE=1 OXISCOPE_LAB_SECONDS=15 OXISCOPE_LAB_STRESS_RATE=5000 \
