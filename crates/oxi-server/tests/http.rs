@@ -6,6 +6,38 @@ use oxi_catalog::Store;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
+async fn queue_status(app: &axum::Router, token: &str) -> Value {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/queue")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    serde_json::from_slice(&to_bytes(response.into_body(), 10000).await.unwrap()).unwrap()
+}
+
+async fn wait_for_indexing(app: &axum::Router, token: &str) {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let stats = queue_status(app, token).await;
+            let pending = stats["pending_events"]
+                .as_u64()
+                .expect("pending event count");
+            if pending == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("durably received events must become queryable");
+}
+
 #[tokio::test]
 async fn ingest_auth_dedup_read_auth_and_cors() {
     let dir = tempfile::tempdir().unwrap();
@@ -42,7 +74,9 @@ async fn ingest_auth_dedup_read_auth_and_cors() {
         let v: Value =
             serde_json::from_slice(&to_bytes(res.into_body(), 10000).await.unwrap()).unwrap();
         assert_eq!(v["accepted"], accepted);
+        assert_eq!(v["duplicates"], 1 - accepted);
     }
+    wait_for_indexing(&app, &keys.api_token).await;
     let res = app
         .clone()
         .oneshot(
@@ -215,6 +249,7 @@ async fn http_contract_rejects_bad_input_and_exposes_only_public_metadata() {
     let v: Value =
         serde_json::from_slice(&to_bytes(res.into_body(), 10000).await.unwrap()).unwrap();
     let id = v["id"].as_str().unwrap();
+    wait_for_indexing(&app, &keys.api_token).await;
     let paths = [
         (format!("/api/v1/events/{id}"), StatusCode::OK),
         ("/api/v1/events/missing".into(), StatusCode::NOT_FOUND),
@@ -287,4 +322,88 @@ async fn errors_have_machine_readable_codes_including_framework_rejections() {
         assert!(value["error"].is_string());
         assert!(!value.to_string().contains(&token));
     }
+}
+
+#[tokio::test]
+async fn queue_status_requires_read_credentials() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let keys = store.credentials().unwrap();
+    let app = oxi_server::router(oxi_server::App::new(store).unwrap());
+    for token in [None, Some(keys.ingest_key.as_str()), Some("invalid")] {
+        let mut request = Request::get("/api/v1/queue");
+        if let Some(token) = token {
+            request = request.header("authorization", format!("Bearer {token}"));
+        }
+        let response = app
+            .clone()
+            .oneshot(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+    let stats = queue_status(&app, &keys.api_token).await;
+    assert_eq!(stats["pending_events"], 0);
+    assert!(!stats.to_string().contains(&keys.api_token));
+    assert!(!stats.to_string().contains(&keys.ingest_key));
+}
+
+#[tokio::test]
+async fn acknowledged_event_survives_restart_before_indexing() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let keys = store.credentials().unwrap();
+    let app = oxi_server::router(
+        oxi_server::App::with_config(
+            store,
+            oxi_server::IngestConfig {
+                index_delay: std::time::Duration::from_secs(60),
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
+    let id = "22222222222242228222222222222222";
+    let envelope = format!(
+        "{{}}\n{{\"type\":\"event\"}}\n{}",
+        json!({"event_id":id,"message":"durable before indexing"})
+    );
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/1/envelope/?sentry_key={}", keys.ingest_key))
+                .body(Body::from(envelope))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let receipt: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 10000).await.unwrap()).unwrap();
+    assert_eq!(receipt["accepted"], 1);
+    assert_eq!(receipt["queued"], true);
+    assert_eq!(receipt["durability"], "sqlite_wal_full");
+    assert_eq!(
+        queue_status(&app, &keys.api_token).await["pending_events"],
+        1
+    );
+    let event_request = || {
+        Request::get(format!("/api/v1/events/{id}"))
+            .header("authorization", format!("Bearer {}", keys.api_token))
+            .body(Body::empty())
+            .unwrap()
+    };
+    let response = app.clone().oneshot(event_request()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    drop(app);
+
+    let store = Store::open(dir.path()).unwrap();
+    let app = oxi_server::router(oxi_server::App::new(store).unwrap());
+    wait_for_indexing(&app, &keys.api_token).await;
+    let response = app.oneshot(event_request()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let event: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 10000).await.unwrap()).unwrap();
+    assert_eq!(event["event_id"], id);
+    assert_eq!(event["message"], "durable before indexing");
 }
