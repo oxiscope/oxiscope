@@ -1,0 +1,452 @@
+{
+  "client_platform": {
+    "arch": "aarch64",
+    "family": "unix",
+    "os": "macos"
+  },
+  "client_profile": "release",
+  "drain_seconds": 0.000806167,
+  "drained": true,
+  "final_queue": {
+    "indexed_events": 34519,
+    "indexing_errors_since_start": 0,
+    "max_pending_bytes": 67108864,
+    "oldest_received_at": null,
+    "pending_bytes": 0,
+    "pending_events": 0,
+    "worker_alive": true
+  },
+  "finished_at": "2026-10-15T22:37:32.123155+00:00",
+  "initial_queue": {
+    "indexed_events": 5000,
+    "indexing_errors_since_start": 0,
+    "max_pending_bytes": 67108864,
+    "oldest_received_at": null,
+    "pending_bytes": 0,
+    "pending_events": 0,
+    "worker_alive": true
+  },
+  "load": {
+    "acknowledged": 29519,
+    "acknowledged_latency_ms": {
+      "max": 202.341666,
+      "p50": 7.5,
+      "p95": 120.4,
+      "p99": 158.0,
+      "resolution_ms": 0.1
+    },
+    "acknowledged_per_second": 983.7815244273605,
+    "all_response_latency_ms": {
+      "max": 202.341666,
+      "p50": 7.5,
+      "p95": 120.4,
+      "p99": 158.0,
+      "resolution_ms": 0.1
+    },
+    "ambiguous": 0,
+    "client_schedule_misses": 481,
+    "elapsed_seconds": 30.005645834,
+    "outcomes": {
+      "200_acknowledged": 29519
+    },
+    "rejected": 0,
+    "scheduled": 30000,
+    "sent": 29519
+  },
+  "load_finished_at": "2026-10-15T22:37:32.041805+00:00",
+  "methodology": {
+    "automatic_retries": false,
+    "latency": "request task start to response, excluding schedule lag; histogram overflow quantiles are null",
+    "limitations": [
+      "Only first up to 100 acknowledged completions checked after drain; no crash injected",
+      "Queue samples include all server clients and existing data",
+      "Queue drain is not proof of zero loss",
+      "Target CPU, memory and disk resources must be collected separately"
+    ],
+    "load_model": "open_loop",
+    "payload": "synthetic printable ASCII padding, uncompressed, one issue; random is deterministic xorshift per ID, not SDK data",
+    "schedule_miss": "no available slot or scheduler over 10ms late; no deferred sends"
+  },
+  "queue_after_load": {
+    "indexed_events": 34519,
+    "indexing_errors_since_start": 0,
+    "max_pending_bytes": 67108864,
+    "oldest_received_at": null,
+    "pending_bytes": 0,
+    "pending_events": 0,
+    "worker_alive": true
+  },
+  "queue_samples": [
+    {
+      "queue": {
+        "indexed_events": 5996,
+        "indexing_errors_since_start": 0,
+        "max_pending_bytes": 67108864,
+        "oldest_received_at": null,
+        "pending_bytes": 0,
+        "pending_events": 0,
+        "worker_alive": true
+      },
+      "seconds": 1.000893542
+    },
+    {
+      "queue": {
+        "indexed_events": 6987,
+        "indexing_errors_since_start": 0,
+        "max_pending_bytes": 67108864,
+        "oldest_received_at": 1792103823792,
+        "pending_bytes": 12705,
+        "pending_events": 11,
+        "worker_alive": true
+      },
+      "seconds": 2.003525417
+    },
+    {
+      "queue": {
+        "indexed_events": 8001,
+        "indexing_errors_since_start": 0,
+        "max_pending_bytes": 67108864,
+        "oldest_received_at": null,
+        "pending_bytes": 0,
+        "pending_events": 0,
+        "worker_alive": true
+      },
+      "seconds": 3.006798084
+    },
+    {
+      "queue": {
+        "indexed_events": 8999,
+        "indexing_errors_since_start": 0,
+        "max_pending_bytes": 67108864,
+        "oldest_received_at": null,
+        "pending_bytes": 0,
+        "pending_events": 0,
+        "worker_alive": true
+      },
+      "seconds": 4.008963084
+    },
+    {
+      "queue": {
+        "indexed_events": 9991,
+        "indexing_errors_since_start": 0,
+        "max_pending_bytes": 67108864,
+        "oldest_received_at": 1792103826796,
+        "pending_bytes": 17325,
+        "pending_events": 15,
+        "worker_alive": true
+      },
+      "seconds": 5.010942875
+    },
+    {
+      "queue": {
+        "indexed_events": 10994,
+        "indexing_errors_since_start": 0,
+        "max_pending_bytes": 67108864,
+        "oldest_received_at": 1792103827799,
+        "pending_bytes": 18480,
+        "pending_events": 16,
+        "worker_alive": true
+      },
+      "seconds": 6.013873334
+    },
+    {
+      "queue": {
+        "indexed_events": 12007,
+        "indexing_errors_since_start": 0,
+        "max_pending_bytes": 67108864,
+        "oldest_received_at": null,
+        "pending_bytes": 0,
+        "pending_events": 0,
+        "worker_alive": true
+      },
+      "seconds": 7.016585542
+    },
+    {
+      "queue": {
+        "indexed_events": 13011,
+        "indexing_errors_since_start": 0,
+        "max_pending_bytes": 67108864,
+        "oldest_received_at": 1792103829816,
+        "pending_bytes": 13860,
+        "pending_events": 12,
+        "worker_alive": true
+      },
+      "seconds": 8.025548
+    },
+    {
+      "queue": {
+        "indexed_events": 14022,
+        "indexing_errors_since_start": 0,
+        "max_pending_bytes": 67108864,
+        "oldest_received_at": null,
+        "pending_bytes": 0,
+        "pending_events": 0,
+        "worker_alive": true
+      },
+      "seconds": 9.029106167
+    },
+    {
+      "queue": {
+        "indexed_events": 15010,
+        "indexing_errors_since_start": 0,
+        "max_pending_bytes": 67108864,
+        "oldest_received_at": 1792103831819,
+        "pending_bytes": 23100,
+        "pending_events": 20,
+        "worker_alive": true
+      },
+      "seconds": 10.032547042
+    },
+    {
+      "queue": {
+        "indexed_events": 16033,
+        "indexing_errors_since_start": 0,
+        "max_pending_bytes": 67108864,
+        "oldest_received_at": null,
+        "pending_bytes": 0,
+        "pending_events": 0,
+        "worker_alive": true
+      },
+      "seconds": 11.0367915
+    },
+    {
+      "queue": {
+        "indexed_events": 17031,
+        "indexing_errors_since_start": 0,
+        "max_pending_bytes": 67108864,
+        "oldest_received_at": 1792103833836,
+        "pending_bytes": 8085,
+        "pending_events": 7,
+        "worker_alive": true
+      },
+      "seconds": 12.040201959
+    },
+    {
+      "queue": {
+        "indexed_events": 17954,
+        "indexing_errors_since_start": 0,
+        "max_pending_bytes": 67108864,
+        "oldest_received_at": null,
+        "pending_bytes": 0,
+        "pending_events": 0,
+        "worker_alive": true
+      },
+      "seconds": 13.044497459
+    },
+    {
+      "queue": {
+        "indexed_events": 18932,
+        "indexing_errors_since_start": 0,
+        "max_pending_bytes": 67108864,
+        "oldest_received_at": null,
+        "pending_bytes": 0,
+        "pending_events": 0,
+        "worker_alive": true
+      },
+      "seconds": 14.072364709
+    },
+    {
+      "queue": {
+        "indexed_events": 19917,
+        "indexing_errors_since_start": 0,
+        "max_pending_bytes": 67108864,
+        "oldest_received_at": 1792103836869,
+        "pending_bytes": 73920,
+        "pending_events": 64,
+        "worker_alive": true
+      },
+      "seconds": 15.099594584
+    },
+    {
+      "queue": {
+        "indexed_events": 20909,
+        "indexing_errors_since_start": 0,
+        "max_pending_bytes": 67108864,
+        "oldest_received_at": 1792103837837,
+        "pending_bytes": 46200,
+        "pending_events": 40,
+        "worker_alive": true
+      },
+      "seconds": 16.106159542
+    },
+    {
+      "queue": {
+        "indexed_events": 21848,
+        "indexing_errors_since_start": 0,
+        "max_pending_bytes": 67108864,
+        "oldest_received_at": 1792103838915,
+        "pending_bytes": 73920,
+        "pending_events": 64,
+        "worker_alive": true
+      },
+      "seconds": 17.133852542
+    },
+    {
+      "queue": {
+        "indexed_events": 22821,
+        "indexing_errors_since_start": 0,
+        "max_pending_bytes": 67108864,
+        "oldest_received_at": null,
+        "pending_bytes": 0,
+        "pending_events": 0,
+        "worker_alive": true
+      },
+      "seconds": 18.147087625
+    },
+    {
+      "queue": {
+        "indexed_events": 23810,
+        "indexing_errors_since_start": 0,
+        "max_pending_bytes": 67108864,
+        "oldest_received_at": null,
+        "pending_bytes": 0,
+        "pending_events": 0,
+        "worker_alive": true
+      },
+      "seconds": 19.181142209
+    },
+    {
+      "queue": {
+        "indexed_events": 24797,
+        "indexing_errors_since_start": 0,
+        "max_pending_bytes": 67108864,
+        "oldest_received_at": null,
+        "pending_bytes": 0,
+        "pending_events": 0,
+        "worker_alive": true
+      },
+      "seconds": 20.192843542
+    },
+    {
+      "queue": {
+        "indexed_events": 25799,
+        "indexing_errors_since_start": 0,
+        "max_pending_bytes": 67108864,
+        "oldest_received_at": 1792103842991,
+        "pending_bytes": 8085,
+        "pending_events": 7,
+        "worker_alive": true
+      },
+      "seconds": 21.196998042
+    },
+    {
+      "queue": {
+        "indexed_events": 26625,
+        "indexing_errors_since_start": 0,
+        "max_pending_bytes": 67108864,
+        "oldest_received_at": 1792103843969,
+        "pending_bytes": 73920,
+        "pending_events": 64,
+        "worker_alive": true
+      },
+      "seconds": 22.200149625
+    },
+    {
+      "queue": {
+        "indexed_events": 27713,
+        "indexing_errors_since_start": 0,
+        "max_pending_bytes": 67108864,
+        "oldest_received_at": 1792103844999,
+        "pending_bytes": 18480,
+        "pending_events": 16,
+        "worker_alive": true
+      },
+      "seconds": 23.212178875
+    },
+    {
+      "queue": {
+        "indexed_events": 28730,
+        "indexing_errors_since_start": 0,
+        "max_pending_bytes": 67108864,
+        "oldest_received_at": null,
+        "pending_bytes": 0,
+        "pending_events": 0,
+        "worker_alive": true
+      },
+      "seconds": 24.217087292
+    },
+    {
+      "queue": {
+        "indexed_events": 29729,
+        "indexing_errors_since_start": 0,
+        "max_pending_bytes": 67108864,
+        "oldest_received_at": 1792103847016,
+        "pending_bytes": 9240,
+        "pending_events": 8,
+        "worker_alive": true
+      },
+      "seconds": 25.220167459
+    },
+    {
+      "queue": {
+        "indexed_events": 30724,
+        "indexing_errors_since_start": 0,
+        "max_pending_bytes": 67108864,
+        "oldest_received_at": 1792103848009,
+        "pending_bytes": 16170,
+        "pending_events": 14,
+        "worker_alive": true
+      },
+      "seconds": 26.223583334
+    },
+    {
+      "queue": {
+        "indexed_events": 31728,
+        "indexing_errors_since_start": 0,
+        "max_pending_bytes": 67108864,
+        "oldest_received_at": 1792103849012,
+        "pending_bytes": 15015,
+        "pending_events": 13,
+        "worker_alive": true
+      },
+      "seconds": 27.226668792
+    },
+    {
+      "queue": {
+        "indexed_events": 32739,
+        "indexing_errors_since_start": 0,
+        "max_pending_bytes": 67108864,
+        "oldest_received_at": 1792103850025,
+        "pending_bytes": 8085,
+        "pending_events": 7,
+        "worker_alive": true
+      },
+      "seconds": 28.230574459
+    },
+    {
+      "queue": {
+        "indexed_events": 33745,
+        "indexing_errors_since_start": 0,
+        "max_pending_bytes": 67108864,
+        "oldest_received_at": 1792103851030,
+        "pending_bytes": 6930,
+        "pending_events": 6,
+        "worker_alive": true
+      },
+      "seconds": 29.234426459
+    }
+  ],
+  "run_id": "b76ff7d68d8702eb",
+  "schema_version": 1,
+  "settings": {
+    "base_url": "http://127.0.0.1:18081",
+    "certificate_validation": true,
+    "concurrency": 128,
+    "custom_ca": false,
+    "drain_timeout_secs": 120,
+    "http_version": "HTTP/1.1",
+    "payload_padding_bytes": 1024,
+    "payload_pattern": "Random",
+    "rate": 1000,
+    "seconds": 30,
+    "timeout_secs": 10,
+    "tls_backend": "rustls"
+  },
+  "started_at": "2026-10-15T22:37:02.036105+00:00",
+  "status": "completed",
+  "verification": {
+    "sampled": 100,
+    "scope": "first up to 100 acknowledged completions; no crash injected",
+    "verified": 100
+  }
+}

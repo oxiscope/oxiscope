@@ -1,0 +1,53 @@
+{
+  "schema_version": 1,
+  "experiment_date": "2026-10-15",
+  "base_environment": "environment.json",
+  "server_revision": "0ffac53",
+  "client_revision": "3ca94ac",
+  "client_sha256": "8064ed6e771a7f9bc9d093fc62eddbb38d63d5a6fb17ee7795466baa80f638d3",
+  "guest_vcpus": 1,
+  "guest_memory_mib": 256,
+  "queue_max_bytes_during_load": 67108864,
+  "index_delay_ms": 10,
+  "packages": {
+    "nginx": "1.24.0-2ubuntu7.18",
+    "caddy": "2.6.2-6ubuntu0.24.04.3",
+    "openssl": "3.0.13-0ubuntu3.16"
+  },
+  "config_sha256": {
+    "nginx.conf": "1c005d10982b83c607876c2e2c6224fd778a0d2e45a36047c9802d7a22d457b7",
+    "Caddyfile": "307a496f85ec4b4c7d5d451e804bb03580acd55af4660745e676e7a68f8e5cad"
+  },
+  "protocol": "HTTP/1.1 client and upstream, persistent connections; TLS1.2/1.3 allowed by proxies, shared RSA2048 leaf, explicit private CA trust and hostname verification",
+  "workload": "1KiB random ASCII padding, one synthetic issue, unique IDs, concurrency128, no retries",
+  "database_protocol": "New isolated database and restarted server per case; 5s warmup offered at1000 EPS, then measured load; stress follows measured load without reset. Warmup schedule misses can produce differing seed counts. Host and guest disk caches are not reset.",
+  "suites": {
+    "proxy": {
+      "order": ["direct-http", "nginx-http", "caddy-http", "nginx-https", "caddy-https"],
+      "seconds": 30,
+      "rate": 1000,
+      "caveats": [
+        "Direct path used one SSH forwarding process; all proxy paths shared a second process. Retained as an exploratory first pass, not a controlled transport comparison.",
+        "Nginx HTTP resource sample at epoch1792103844 includes a transient caddy version metadata command (23736KiB RSS). Summary flags unexpected proxy memory. Do not use its combined memory as a clean proxy comparison."
+      ]
+    },
+    "proxy-reverse": {
+      "order": ["caddy-https", "nginx-https", "caddy-http", "nginx-http", "direct-http"],
+      "seconds": 15,
+      "rate": 1000,
+      "stress_seconds": 15,
+      "stress_rate": 5000,
+      "transport": "All five paths share one SSH forwarding process; TLS is inside SSH. No metadata commands during measured phases."
+    }
+  },
+  "interpretation": [
+    "These are individual short trials with substantial tail-latency variation, not a reproducible maximum-capacity ranking or public-ingress benchmark.",
+    "All5k stress cases have client schedule misses. ACK throughput is achieved throughput at delivered load, not proof that the full offered rate is sustainable.",
+    "No stress case returned HTTP rejection or ambiguous outcomes; this is not evidence that no overload can reject. Separate one-byte queue checks verify both TLS proxies preserve503 and Retry-After1.",
+    "Indexing stayed enabled; all cases drained, indexed-count increments match ACK totals, and first100 ACK completions were retrieved. No crash was injected in proxy comparisons.",
+    "Resource CPU brackets include drain/readback overhead; memory peaks are sampled every2s and summed RSS is not unique physical memory. See each summary methodology and validation flags.",
+    "Results concern these Ubuntu distribution packages and settings, not the latest release of each proxy. TLS connection churn and HTTP2/3 require separate tests.",
+    "One-vCPU guest shares resources with proxy; host filesystem cache, VMM and SSH are outside the256MiB guest allocation. Shared-host storage/network variability remains."
+  ],
+  "cleanup": "Owned VM, proxy/server processes, host sampler and tap stopped; original runner services untouched. Private images and keys retained on host for inspection."
+}

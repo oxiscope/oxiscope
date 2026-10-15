@@ -1,0 +1,506 @@
+{
+  "schema_version": 1,
+  "methodology": {
+    "clock_ticks_per_second": 100,
+    "resource_window": "Guest snapshot bracket, including load, drain, verification and snapshot overhead; not exact request-load interval.",
+    "process_cpu": "Matched PID and starttime only; 100% is one core; snapshot epoch timestamps have one-second precision.",
+    "guest_cpu": "Counter proportions exclude duplicate guest fields; iowait and steal reported separately.",
+    "memory": "Guest-epoch samples strictly inside snapshot bracket, excluding ambiguous whole-second boundaries, matched to the same Oxiscope PID/starttime in both snapshots. Unexpected proxy RSS is retained and flagged. Sampled peaks can miss transients. Summed RSS double-counts shared pages; excludes VMM and host cache.",
+    "disk": "Guest vdb block-layer sectors multiplied by 512; includes filesystem and WAL writes, not physical host device writes.",
+    "comparison": "Exploratory runs; client schedule misses and rejected requests remain in outcomes. Completion is not a lossless capacity verdict."
+  },
+  "cases": [
+    {
+      "queue_samples_summary": {
+        "samples": 30,
+        "failed_samples": 0,
+        "max_pending_events": 64,
+        "max_pending_bytes": 73920
+      },
+      "name": "caddy-http",
+      "report_status": "completed",
+      "settings": {
+        "rate": 1000,
+        "seconds": 30,
+        "payload_padding_bytes": 1024
+      },
+      "load": {
+        "acknowledged": 29584,
+        "acknowledged_latency_ms": {
+          "max": 229.966,
+          "p50": 7.2,
+          "p95": 115.2,
+          "p99": 157.9,
+          "resolution_ms": 0.1
+        },
+        "acknowledged_per_second": 985.9997112112031,
+        "all_response_latency_ms": {
+          "max": 229.966,
+          "p50": 7.2,
+          "p95": 115.2,
+          "p99": 157.9,
+          "resolution_ms": 0.1
+        },
+        "ambiguous": 0,
+        "client_schedule_misses": 416,
+        "elapsed_seconds": 30.004065583,
+        "outcomes": {
+          "200_acknowledged": 29584
+        },
+        "rejected": 0,
+        "scheduled": 30000,
+        "sent": 29584
+      },
+      "queue_after_load": {
+        "indexed_events": 34574,
+        "indexing_errors_since_start": 0,
+        "max_pending_bytes": 67108864,
+        "oldest_received_at": 1792103888119,
+        "pending_bytes": 11550,
+        "pending_events": 10,
+        "worker_alive": true
+      },
+      "verification": {
+        "sampled": 100,
+        "scope": "first up to 100 acknowledged completions; no crash injected",
+        "verified": 100
+      },
+      "resources": {
+        "snapshot_start_epoch": 1792103858,
+        "snapshot_end_epoch": 1792103888,
+        "snapshot_seconds": 30,
+        "guest_cpu_percent": {
+          "busy_excluding_iowait_and_steal": 35.77501635055592,
+          "iowait": 43.754087638979726,
+          "steal": 0.032701111837802485,
+          "idle": 20.438194898626552
+        },
+        "process_cpu": {
+          "oxiscope": {
+            "matched_processes": 1,
+            "complete_pid_set": true,
+            "percent_of_one_core": 14.433333333333334
+          },
+          "caddy": {
+            "matched_processes": 1,
+            "complete_pid_set": true,
+            "percent_of_one_core": 16.8
+          }
+        },
+        "data_device_io": {
+          "read_bytes": 421888,
+          "written_bytes": 449085440
+        },
+        "sampled_memory": {
+          "validation": {
+            "stable_server_identity": true,
+            "server_pid": 2420,
+            "excluded_boundary_samples": 1,
+            "excluded_identity_samples": 0,
+            "unexpected_proxy_names": [],
+            "unexpected_proxy_samples": 0
+          },
+          "samples": 14,
+          "peak_server_rss_mib": 23.83203125,
+          "peak_nginx_rss_mib": 0,
+          "peak_caddy_rss_mib": 49.22265625,
+          "peak_summed_process_rss_mib": 71.01953125,
+          "min_guest_available_mib": 162.359375
+        }
+      }
+    },
+    {
+      "queue_samples_summary": {
+        "samples": 29,
+        "failed_samples": 0,
+        "max_pending_events": 64,
+        "max_pending_bytes": 73920
+      },
+      "name": "caddy-https",
+      "report_status": "completed",
+      "settings": {
+        "rate": 1000,
+        "seconds": 30,
+        "payload_padding_bytes": 1024
+      },
+      "load": {
+        "acknowledged": 29404,
+        "acknowledged_latency_ms": {
+          "max": 227.004167,
+          "p50": 7.1,
+          "p95": 119.7,
+          "p99": 172.5,
+          "resolution_ms": 0.1
+        },
+        "acknowledged_per_second": 979.884901219883,
+        "all_response_latency_ms": {
+          "max": 227.004167,
+          "p50": 7.1,
+          "p95": 119.7,
+          "p99": 172.5,
+          "resolution_ms": 0.1
+        },
+        "ambiguous": 0,
+        "client_schedule_misses": 596,
+        "elapsed_seconds": 30.007605958,
+        "outcomes": {
+          "200_acknowledged": 29404
+        },
+        "rejected": 0,
+        "scheduled": 30000,
+        "sent": 29404
+      },
+      "queue_after_load": {
+        "indexed_events": 34401,
+        "indexing_errors_since_start": 0,
+        "max_pending_bytes": 67108864,
+        "oldest_received_at": 1792103961949,
+        "pending_bytes": 3465,
+        "pending_events": 3,
+        "worker_alive": true
+      },
+      "verification": {
+        "sampled": 100,
+        "scope": "first up to 100 acknowledged completions; no crash injected",
+        "verified": 100
+      },
+      "resources": {
+        "snapshot_start_epoch": 1792103931,
+        "snapshot_end_epoch": 1792103962,
+        "snapshot_seconds": 31,
+        "guest_cpu_percent": {
+          "busy_excluding_iowait_and_steal": 36.83028553095926,
+          "iowait": 42.41257619505935,
+          "steal": 0.06416426050689766,
+          "idle": 20.692974013474494
+        },
+        "process_cpu": {
+          "oxiscope": {
+            "matched_processes": 1,
+            "complete_pid_set": true,
+            "percent_of_one_core": 13.516129032258064
+          },
+          "caddy": {
+            "matched_processes": 1,
+            "complete_pid_set": true,
+            "percent_of_one_core": 16.741935483870968
+          }
+        },
+        "data_device_io": {
+          "read_bytes": 0,
+          "written_bytes": 449916928
+        },
+        "sampled_memory": {
+          "validation": {
+            "stable_server_identity": true,
+            "server_pid": 3261,
+            "excluded_boundary_samples": 1,
+            "excluded_identity_samples": 0,
+            "unexpected_proxy_names": [],
+            "unexpected_proxy_samples": 0
+          },
+          "samples": 15,
+          "peak_server_rss_mib": 21.50390625,
+          "peak_nginx_rss_mib": 0,
+          "peak_caddy_rss_mib": 52.96875,
+          "peak_summed_process_rss_mib": 73.90625,
+          "min_guest_available_mib": 164.03515625
+        }
+      }
+    },
+    {
+      "queue_samples_summary": {
+        "samples": 30,
+        "failed_samples": 0,
+        "max_pending_events": 18,
+        "max_pending_bytes": 20790
+      },
+      "name": "direct-http",
+      "report_status": "completed",
+      "settings": {
+        "rate": 1000,
+        "seconds": 30,
+        "payload_padding_bytes": 1024
+      },
+      "load": {
+        "acknowledged": 30000,
+        "acknowledged_latency_ms": {
+          "max": 83.38275,
+          "p50": 6.6,
+          "p95": 10.1,
+          "p99": 15.1,
+          "resolution_ms": 0.1
+        },
+        "acknowledged_per_second": 999.7181725157885,
+        "all_response_latency_ms": {
+          "max": 83.38275,
+          "p50": 6.6,
+          "p95": 10.1,
+          "p99": 15.1,
+          "resolution_ms": 0.1
+        },
+        "ambiguous": 0,
+        "client_schedule_misses": 0,
+        "elapsed_seconds": 30.008457208,
+        "outcomes": {
+          "200_acknowledged": 30000
+        },
+        "rejected": 0,
+        "scheduled": 30000,
+        "sent": 30000
+      },
+      "queue_after_load": {
+        "indexed_events": 34999,
+        "indexing_errors_since_start": 0,
+        "max_pending_bytes": 67108864,
+        "oldest_received_at": 1792103815196,
+        "pending_bytes": 1155,
+        "pending_events": 1,
+        "worker_alive": true
+      },
+      "verification": {
+        "sampled": 100,
+        "scope": "first up to 100 acknowledged completions; no crash injected",
+        "verified": 100
+      },
+      "resources": {
+        "snapshot_start_epoch": 1792103785,
+        "snapshot_end_epoch": 1792103815,
+        "snapshot_seconds": 30,
+        "guest_cpu_percent": {
+          "busy_excluding_iowait_and_steal": 20.747726507241495,
+          "iowait": 43.24688447288649,
+          "steal": 0.033681374200067365,
+          "idle": 35.97170764567194
+        },
+        "process_cpu": {
+          "oxiscope": {
+            "matched_processes": 1,
+            "complete_pid_set": true,
+            "percent_of_one_core": 16.166666666666664
+          }
+        },
+        "data_device_io": {
+          "read_bytes": 0,
+          "written_bytes": 522891264
+        },
+        "sampled_memory": {
+          "validation": {
+            "stable_server_identity": true,
+            "server_pid": 1603,
+            "excluded_boundary_samples": 0,
+            "excluded_identity_samples": 0,
+            "unexpected_proxy_names": [],
+            "unexpected_proxy_samples": 0
+          },
+          "samples": 15,
+          "peak_server_rss_mib": 16.89453125,
+          "peak_nginx_rss_mib": 0,
+          "peak_caddy_rss_mib": 0,
+          "peak_summed_process_rss_mib": 16.89453125,
+          "min_guest_available_mib": 196.0234375
+        }
+      }
+    },
+    {
+      "queue_samples_summary": {
+        "samples": 29,
+        "failed_samples": 0,
+        "max_pending_events": 64,
+        "max_pending_bytes": 73920
+      },
+      "name": "nginx-http",
+      "report_status": "completed",
+      "settings": {
+        "rate": 1000,
+        "seconds": 30,
+        "payload_padding_bytes": 1024
+      },
+      "load": {
+        "acknowledged": 29519,
+        "acknowledged_latency_ms": {
+          "max": 202.341666,
+          "p50": 7.5,
+          "p95": 120.4,
+          "p99": 158,
+          "resolution_ms": 0.1
+        },
+        "acknowledged_per_second": 983.7815244273605,
+        "all_response_latency_ms": {
+          "max": 202.341666,
+          "p50": 7.5,
+          "p95": 120.4,
+          "p99": 158,
+          "resolution_ms": 0.1
+        },
+        "ambiguous": 0,
+        "client_schedule_misses": 481,
+        "elapsed_seconds": 30.005645834,
+        "outcomes": {
+          "200_acknowledged": 29519
+        },
+        "rejected": 0,
+        "scheduled": 30000,
+        "sent": 29519
+      },
+      "queue_after_load": {
+        "indexed_events": 34519,
+        "indexing_errors_since_start": 0,
+        "max_pending_bytes": 67108864,
+        "oldest_received_at": null,
+        "pending_bytes": 0,
+        "pending_events": 0,
+        "worker_alive": true
+      },
+      "verification": {
+        "sampled": 100,
+        "scope": "first up to 100 acknowledged completions; no crash injected",
+        "verified": 100
+      },
+      "resources": {
+        "snapshot_start_epoch": 1792103821,
+        "snapshot_end_epoch": 1792103852,
+        "snapshot_seconds": 31,
+        "guest_cpu_percent": {
+          "busy_excluding_iowait_and_steal": 24.46380697050938,
+          "iowait": 52.4798927613941,
+          "steal": 0.03351206434316354,
+          "idle": 23.02278820375335
+        },
+        "process_cpu": {
+          "oxiscope": {
+            "matched_processes": 1,
+            "complete_pid_set": true,
+            "percent_of_one_core": 13.193548387096774
+          },
+          "nginx": {
+            "matched_processes": 2,
+            "complete_pid_set": true,
+            "percent_of_one_core": 6.419354838709677
+          }
+        },
+        "data_device_io": {
+          "read_bytes": 0,
+          "written_bytes": 423677952
+        },
+        "sampled_memory": {
+          "validation": {
+            "stable_server_identity": true,
+            "server_pid": 1991,
+            "excluded_boundary_samples": 1,
+            "excluded_identity_samples": 0,
+            "unexpected_proxy_names": [
+              "caddy"
+            ],
+            "unexpected_proxy_samples": 1
+          },
+          "samples": 15,
+          "peak_server_rss_mib": 23.6953125,
+          "peak_nginx_rss_mib": 6.60546875,
+          "peak_caddy_rss_mib": 23.1796875,
+          "peak_summed_process_rss_mib": 52.48828125,
+          "min_guest_available_mib": 182.12109375
+        }
+      }
+    },
+    {
+      "queue_samples_summary": {
+        "samples": 30,
+        "failed_samples": 0,
+        "max_pending_events": 64,
+        "max_pending_bytes": 73920
+      },
+      "name": "nginx-https",
+      "report_status": "completed",
+      "settings": {
+        "rate": 1000,
+        "seconds": 30,
+        "payload_padding_bytes": 1024
+      },
+      "load": {
+        "acknowledged": 29269,
+        "acknowledged_latency_ms": {
+          "max": 297.14708299999995,
+          "p50": 6.9,
+          "p95": 119.6,
+          "p99": 173,
+          "resolution_ms": 0.1
+        },
+        "acknowledged_per_second": 975.4510703008476,
+        "all_response_latency_ms": {
+          "max": 297.14708299999995,
+          "p50": 6.9,
+          "p95": 119.6,
+          "p99": 173,
+          "resolution_ms": 0.1
+        },
+        "ambiguous": 0,
+        "client_schedule_misses": 731,
+        "elapsed_seconds": 30.0056055,
+        "outcomes": {
+          "200_acknowledged": 29269
+        },
+        "rejected": 0,
+        "scheduled": 30000,
+        "sent": 29269
+      },
+      "queue_after_load": {
+        "indexed_events": 34263,
+        "indexing_errors_since_start": 0,
+        "max_pending_bytes": 67108864,
+        "oldest_received_at": 1792103925031,
+        "pending_bytes": 6930,
+        "pending_events": 6,
+        "worker_alive": true
+      },
+      "verification": {
+        "sampled": 100,
+        "scope": "first up to 100 acknowledged completions; no crash injected",
+        "verified": 100
+      },
+      "resources": {
+        "snapshot_start_epoch": 1792103894,
+        "snapshot_end_epoch": 1792103925,
+        "snapshot_seconds": 31,
+        "guest_cpu_percent": {
+          "busy_excluding_iowait_and_steal": 26.13298048296394,
+          "iowait": 48.263314588157456,
+          "steal": 0.03307972213033411,
+          "idle": 25.570625206748264
+        },
+        "process_cpu": {
+          "oxiscope": {
+            "matched_processes": 1,
+            "complete_pid_set": true,
+            "percent_of_one_core": 13.35483870967742
+          },
+          "nginx": {
+            "matched_processes": 2,
+            "complete_pid_set": true,
+            "percent_of_one_core": 8.129032258064516
+          }
+        },
+        "data_device_io": {
+          "read_bytes": 0,
+          "written_bytes": 435896320
+        },
+        "sampled_memory": {
+          "validation": {
+            "stable_server_identity": true,
+            "server_pid": 2837,
+            "excluded_boundary_samples": 1,
+            "excluded_identity_samples": 0,
+            "unexpected_proxy_names": [],
+            "unexpected_proxy_samples": 0
+          },
+          "samples": 15,
+          "peak_server_rss_mib": 22.1484375,
+          "peak_nginx_rss_mib": 11.61328125,
+          "peak_caddy_rss_mib": 0,
+          "peak_summed_process_rss_mib": 33.76171875,
+          "min_guest_available_mib": 181.69921875
+        }
+      }
+    }
+  ]
+}
