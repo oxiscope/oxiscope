@@ -235,3 +235,56 @@ async fn http_contract_rejects_bad_input_and_exposes_only_public_metadata() {
         assert_eq!(res.status(), status);
     }
 }
+
+#[tokio::test]
+async fn errors_have_machine_readable_codes_including_framework_rejections() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let token = store.credentials().unwrap().api_token;
+    let app = oxi_server::router(oxi_server::App::new(store).unwrap());
+    for (method, path, body, status, code) in [
+        ("GET", "/missing", Body::empty(), 404, "not_found"),
+        (
+            "POST",
+            "/api/v1/issues",
+            Body::empty(),
+            405,
+            "method_not_allowed",
+        ),
+        (
+            "GET",
+            "/api/v1/issues?limit=abc",
+            Body::empty(),
+            400,
+            "invalid_request",
+        ),
+        (
+            "POST",
+            "/api/1/envelope/",
+            Body::from(vec![0; oxi_ingest::MAX_BODY + 1]),
+            413,
+            "payload_too_large",
+        ),
+    ] {
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(body)
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status().as_u16(), status);
+        assert_eq!(res.headers()["content-type"], "application/json");
+        let value: Value =
+            serde_json::from_slice(&to_bytes(res.into_body(), 65536).await.unwrap()).unwrap();
+        assert_eq!(value["code"], code);
+        assert_eq!(value["retryable"], false);
+        assert!(value["error"].is_string());
+        assert!(!value.to_string().contains(&token));
+    }
+}
