@@ -61,6 +61,8 @@ enum Command {
     },
     /// Read a full event directly from local storage as JSON.
     Event { id: String },
+    /// Inspect durable pending and indexed event counts as JSON.
+    Queue,
     /// Read-only MCP over stdio. Uses local filesystem access, no Node.js needed.
     Mcp,
     /// Check HTTP readiness. No external curl/wget dependency.
@@ -149,7 +151,7 @@ async fn run(args: Args) -> Result<()> {
     }
     if matches!(
         args.command,
-        Some(Command::Issues { .. } | Command::Event { .. } | Command::Mcp)
+        Some(Command::Issues { .. } | Command::Event { .. } | Command::Mcp | Command::Queue)
     ) && !args.data_dir.join("oxiscope.sqlite").is_file()
     {
         return Err(CliError {
@@ -200,6 +202,7 @@ async fn run(args: Args) -> Result<()> {
             })?
         ),
         Command::Mcp => oxi_mcp::run(store)?,
+        Command::Queue => println!("{}", store.queue_stats()?),
         Command::Serve {
             queue_max_bytes,
             index_delay_ms,

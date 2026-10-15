@@ -61,6 +61,11 @@ fn cli_config_queries_and_stdio_protocol() {
             .status
             .success()
     );
+    let out = command(dir.path(), 8080).arg("queue").output().unwrap();
+    assert!(out.status.success());
+    let stats: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(stats["pending_events"], 0);
+    assert_eq!(stats["indexed_events"], 1);
     let mut child = command(dir.path(), 8080)
         .arg("mcp")
         .stdin(Stdio::piped())
@@ -93,7 +98,12 @@ fn assert_json_error(output: std::process::Output, exit: i32, code: &str) {
 fn agent_errors_are_json_and_queries_do_not_initialize_missing_storage() {
     let parent = tempfile::tempdir().unwrap();
     let dir = parent.path().join("missing");
-    for args in [vec!["issues"], vec!["event", "missing"], vec!["mcp"]] {
+    for args in [
+        vec!["issues"],
+        vec!["event", "missing"],
+        vec!["mcp"],
+        vec!["queue"],
+    ] {
         assert_json_error(
             command(&dir, 8080).args(args).output().unwrap(),
             1,
