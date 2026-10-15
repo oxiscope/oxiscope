@@ -2725,6 +2725,7 @@ dependencies = [
  "oxi-catalog",
  "oxi-ingest",
  "oxi-mcp",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",

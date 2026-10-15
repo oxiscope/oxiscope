@@ -113,6 +113,22 @@ impl Local {
             .json()
             .await?)
     }
+    async fn wait_for_indexing(&self) -> Result<()> {
+        timeout(Duration::from_secs(15), async {
+            loop {
+                let stats = self.get("/api/v1/queue").await?;
+                let pending = stats["pending_events"]
+                    .as_u64()
+                    .context("queue status missing pending_events")?;
+                if pending == 0 {
+                    return Ok::<_, anyhow::Error>(());
+                }
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .context("durably received SDK events did not finish indexing")?
+    }
     async fn start(&self) -> Result<Child> {
         let mut child = self
             .cmd("serve")
@@ -208,6 +224,7 @@ async fn exercise(
             ensure!(ids.len()==3,"fixture must emit three events");
             let unique: HashSet<_> = ids.iter().filter_map(Value::as_str).collect();
             ensure!(unique.len()==3,"fixture event IDs must be distinct strings");
+            local.wait_for_indexing().await?;
             for (index,id) in ids.iter().enumerate() {
                 let id = id.as_str().context("invalid event ID")?;
                 let event = local.get(&format!("/api/v1/events/{id}")).await?;
@@ -224,6 +241,7 @@ async fn exercise(
         let mut counts = rows.iter().map(|i| i["count"].as_u64().unwrap_or(0)).collect::<Vec<_>>();counts.sort();
         ensure!(counts==[vec![1;producers],vec![2;producers]].concat(),"incorrect issue counts");
         check(report,"custom_fingerprint_grouping");
+        check(report,"durable_queue_drains_before_queries");
         let cli:Value = serde_json::from_slice(&output(&mut local.cmd("issues"),None).await?)?;
         ensure!(cli["items"]==issues,"CLI and HTTP disagree");
         let requests = [
@@ -231,15 +249,20 @@ async fn exercise(
             json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
             json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
             json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_issue_context","arguments":{"issue_id":rows[0]["id"]}}}),
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"get_ingestion_status","arguments":{}}}),
         ];
         let input = requests.iter().map(|r| format!("{r}\n")).collect::<String>();
         let bytes = output(&mut local.cmd("mcp"),Some(input)).await?;
         let replies = std::str::from_utf8(&bytes)?.lines().map(serde_json::from_str::<Value>).collect::<Result<Vec<_>,_>>()?;
-        ensure!(replies.len()==3,"incorrect MCP response count");
-        ensure!(replies[1]["result"]["tools"].as_array().is_some_and(|a| a.len()==3),"incorrect MCP tool list");
+        ensure!(replies.len()==4,"incorrect MCP response count");
+        ensure!(replies[1]["result"]["tools"].as_array().is_some_and(|a| a.len()==4),"incorrect MCP tool list");
         let context:Value = serde_json::from_str(replies[2]["result"]["content"][0]["text"].as_str().context("missing MCP context")?)?;
         ensure!(context["issue"]["id"]==rows[0]["id"] && context["event"]["data"]["event_id"]==rows[0]["latest_event_id"],"MCP context mismatch");
+        let queue:Value = serde_json::from_str(replies[3]["result"]["content"][0]["text"].as_str().context("missing MCP ingestion status")?)?;
+        ensure!(queue["pending_events"] == 0 && queue["indexed_events"] == producers * 3,"MCP ingestion status mismatch");
+        check(report,"mcp_reports_ingestion_progress");
         check(report,"cli_and_mcp_investigation");
+
         server.kill().await?;
         server = local.start().await?;
         for id in all_ids { ensure!(local.get(&format!("/api/v1/events/{id}")).await?["event_id"]==id,"event missing after crash"); }
@@ -280,7 +303,8 @@ async fn failure_scenarios(
         let bytes = process_output(&mut cmd, None, true).await?;
         let mut result = fixture_result(&bytes)?;
         let id = string(&result, "id")?;
-        // Process has exited. A successful read proves crash handling drained the transport.
+        // Process exit drains the SDK transport; server indexing may complete later.
+        local.wait_for_indexing().await?;
         let event = local.get(&format!("/api/v1/events/{id}")).await?;
         ensure!(event["event_id"] == id, "crash event ID mismatch");
         ensure!(

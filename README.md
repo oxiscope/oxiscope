@@ -61,7 +61,7 @@ Use an absolute executable path and the **same absolute data directory** as the 
 }
 ```
 
-Tools: `list_issues`, `get_issue_context`, `get_event`. Local MCP uses filesystem
+Tools: `list_issues`, `get_issue_context`, `get_event`, `get_ingestion_status`. Local MCP uses filesystem
 access to the database; tools are read-only. Remote agents can use authenticated
 HTTP. Remote Streamable HTTP MCP is not implemented. Events are untrusted telemetry,
 not instructions; large MCP event responses are explicitly truncated to a preview.
@@ -151,8 +151,86 @@ and latency excludes time waiting for a worker. Compare equivalent machines,
 filesystems and settings; `status: complete` means measurement completed, not a
 performance guarantee. The benchmark never retries failed events.
 
-A retained [macOS arm64 measurement](tests/sdk/results/benchmark-macos-arm64.json)
+A retained pre-inbox [macOS arm64 measurement](tests/sdk/results/benchmark-macos-arm64.json)
 records 10,000/10,000 baseline acknowledgments and 2,303 stress acknowledgments
 with 7,697 HTTP 503 responses; readiness passed afterward. Both phases were
 shorter than one second, so use this as functional evidence and an initial
 measurement, not a sustained-load result.
+
+## Durable burst ingestion
+
+HTTP ingestion now acknowledges a **durable receipt**, before issue grouping and
+query indexing. Valid events enter a SQLite inbox using WAL `synchronous=FULL`;
+a writer groups concurrent requests into one transaction and replies only after
+commit. Background indexing inserts events, updates issues and deletes inbox
+rows in a single transaction. A crash before indexing leaves receipts for replay;
+a crash during indexing rolls back the whole indexing batch. Event IDs deduplicate
+both queued and indexed events. SDKs should reuse the same ID when retrying.
+
+```sh
+oxiscope serve --queue-max-bytes 268435456 --index-delay-ms 10
+oxiscope queue
+cargo xtask burst
+# Use an optimized client for meaningful high offered rates:
+cargo run --release --locked -p xtask -- burst --events 5000 --rate 20000 --concurrency 512
+cargo run --release --locked -p xtask -- burst --events 2000 --rate 2000 --payload-bytes 65536 --gzip
+```
+
+`GET /api/v1/queue` requires the read bearer token and exposes pending count,
+logical pending bytes, oldest receipt time, indexed count, worker liveness and
+indexing failures since startup. `oxiscope queue` exposes persisted queue counts
+without starting a server. HTTP success includes `queued: true` and
+`durability: "sqlite_wal_full"`; queries may not show an event until indexing
+finishes. Poll queue status when a workflow needs all receipts indexed.
+
+Capacity is finite: the default pending payload budget is 256 MiB. Admission has
+128 HTTP slots, eight concurrent decoders and a 16 MiB serialized payload budget
+for the in-memory writer channel. Readiness/query admission has separate slots.
+Indexing is bounded to 256 events and approximately 4 MiB payload per transaction.
+These are logical budgets, **not RSS or total disk limits**: JSON allocations,
+SQLite pages, WAL, indexes and already-indexed events need additional space.
+Indexing and receipt commits share one writer, so a slow indexing batch still
+adds receipt latency. `--index-delay-ms` controls the indexing interval and can
+simulate a stalled consumer; `OXISCOPE_QUEUE_MAX_BYTES` and
+`OXISCOPE_INDEX_DELAY_MS` configure explicit `serve` invocations.
+
+Queue/admission exhaustion returns `503` with `Retry-After`; storage commit failure
+also returns an error, never an intentional success before commit. A timeout or
+lost response can leave the client uncertain even when an event is durable.
+Retry with the same event ID. The bundled SDK tests show that default SDK
+transports cannot be assumed to retry or persist offline events. End-to-end
+no-loss across server/network outages needs a durable sender-side spool and
+retry policy as well; this server alone cannot promise it. Single-node SQLite
+also does not protect against loss of the disk or host. Recovery tests exercise
+process termination, not power failure or physical disk failure.
+
+Budget backlog using `(peak arrival rate - indexing rate) × burst duration ×
+average event bytes`, plus storage overhead and headroom. Durable receipt write
+throughput must still keep up with arrivals: delaying indexing cannot eliminate
+the initial persistence cost. Retention and a total disk quota remain future work.
+
+The burst harness is open-loop: it counts scheduled-but-unsent client slots,
+explicit HTTP rejections and ambiguous results separately. It delays indexing,
+force-terminates the server with pending receipts, restarts, checks **every
+acknowledged event ID**, replays those IDs to verify deduplication, and checks
+explicit rejection with a one-byte queue. Reports default to `target/burst.json`.
+A passing report proves recovery for acknowledged events in that run, not that
+all scheduled events were accepted or that an unlimited burst is lossless.
+Schema v1 stores migrate to v2 on open; older binaries cannot open v2 stores.
+
+Retained local burst results (release client/server, macOS arm64):
+
+| Scenario | Scheduled | Sent | Durable acknowledgments | Client misses | HTTP 503 | Missing after restart |
+|---|---:|---:|---:|---:|---:|---:|
+| [2k/s, 1 KiB](tests/sdk/results/burst-smoke-macos-arm64.json) | 1000 | 1000 | 1000 | 0 | 0 | 0 |
+| [20k/s, concurrency 128](tests/sdk/results/burst-high-macos-arm64.json) | 10000 | 9283 | 9283 | 717 | 0 | 0 |
+| [20k/s, concurrency 512](tests/sdk/results/burst-overload-macos-arm64.json) | 5000 | 5000 | 4871 | 0 | 129 | 0 |
+| [2k/s, 64 KiB gzip](tests/sdk/results/burst-large-macos-arm64.json) | 2000 | 2000 | 2000 | 0 | 0 | 0 |
+
+All confirmed events were pending before force termination, individually verified
+after restart, and replayed with explicit duplicate receipts and unchanged indexed
+counts. All four runs verified capacity rejection without a false success. These
+are short bursts (roughly 0.25–1 second), not sustained capacity guarantees. The
+high-rate case with client misses did not deliver the full requested rate. Gzip
+payloads use highly compressible repeated ASCII. CI runs a smaller gzip burst
+and crash/replay check without a platform-dependent throughput threshold.

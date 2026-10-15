@@ -49,6 +49,7 @@ jobs:
         with:
           node-version: 22
       - run: cargo xtask benchmark --requests 100 --concurrency 1 --overload-concurrency 32
+      - run: cargo xtask burst --events 100 --rate 100 --concurrency 32 --gzip
       - name: Check functional benchmark contract (no speed threshold)
         run: |
           node --input-type=module <<'JS'
@@ -59,12 +60,21 @@ jobs:
           assert.equal(report.phases[0].measurements.acknowledged, 100);
           assert.equal(report.phases[0].measurements.errors, 0);
           assert.equal(report.ready_after_stress, true);
+          const burst = JSON.parse(readFileSync('target/burst.json', 'utf8'));
+          assert.equal(burst.status, 'pass');
+          assert.ok(burst.burst.acknowledged > 0);
+          assert.equal(burst.burst.acknowledged, burst.burst.sent);
+          assert.equal(burst.recovery.missing_acknowledged, 0);
+          assert.equal(burst.replay.indexed_count_unchanged, true);
+          assert.equal(burst.capacity_exhaustion.status, 503);
           JS
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: benchmark-smoke-report
-          path: target/benchmark.json
+          path: |
+            target/benchmark.json
+            target/burst.json
   container:
     runs-on: ubuntu-latest
     steps:
