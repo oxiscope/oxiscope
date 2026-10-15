@@ -227,3 +227,69 @@ ext4, host btrfs, encryption, and flush latency all affect results. The host was
 shared and no fixed IOPS quota or CPU affinity was applied. A minimal init also
 has lower overhead than a general-purpose VM running systemd and background
 services. Keep these conditions attached to any performance claim.
+
+### HTTP and TLS proxy comparisons
+
+The optional lab fixtures `nginx.conf`, `Caddyfile`, `guest-proxy.sh`, and
+`test-certificates.sh` compare direct HTTP with Nginx HTTP/TLS and Caddy HTTP/TLS.
+Install Nginx, Caddy and OpenSSL in the **copied** Ubuntu rootfs while the VM is
+off, keeping `/usr/sbin/policy-rc.d` set to exit 101. Do not mount an image that
+Firecracker is using. The measured packages were Ubuntu Nginx 1.24.0, Caddy
+2.6.2 and OpenSSL 3.0.13; these results do not characterize every newer release.
+
+Copy the proxy configs into `/etc/oxiscope-lab/`, install `guest-proxy.sh` as
+`/usr/local/bin/oxiscope-lab-proxy`, and generate private test certificates with:
+
+```sh
+# Inside the prepared guest (or chroot with the script installed):
+test-certificates.sh /etc/oxiscope-lab/tls
+nginx -t -c /etc/oxiscope-lab/nginx.conf
+caddy validate --config /etc/oxiscope-lab/Caddyfile --adapter caddyfile
+```
+
+The shared RSA-2048 leaf certificate is signed by an isolated seven-day test CA
+and includes `localhost` and `127.0.0.1`. Supply only `ca.crt` explicitly to the
+benchmark client. Never install this CA in global trust or publish its private
+key. Both proxies use the same certificate and HTTP/1.1; HTTP/2 and HTTP/3 are
+separate experiments. Direct TLS is not provided by the current API server.
+
+| Case | Guest port | Active extra process |
+| --- | --- | --- |
+| Direct HTTP | 8080 | None |
+| Nginx HTTP / TLS | 8081 / 8443 | Nginx master and one worker |
+| Caddy HTTP / TLS | 8082 / 8444 | Caddy |
+
+`oxiscope-lab-proxy direct`, `nginx`, or `caddy` stops the previous lab proxy and
+starts only the selected one. The proxy and Oxiscope share the same guest CPU
+and RAM budget. HTTP access logging is disabled. Nginx request/response buffering
+and upstream retries are disabled; Caddy uses its default unbuffered request
+path with zero retry duration. Both forward upstream errors and Retry-After,
+cap request bodies at 1 MiB, use 120-second idle timeouts and retain up to 64
+idle upstream connections. Nginx's request reuse limit is raised to 100,000 to
+avoid its default reconnection threshold during the comparison. Proxy process
+open-file limits are 4,096. These settings reduce confounders without asserting
+that the implementations have identical internal behavior.
+
+For paired runs, preserve the completed ingestion disk image offline and attach
+a **new** 2 GiB data image. Create `/data/oxiscope-proxy-benchmark-only` on this new
+disk. Only then can `oxiscope-lab-proxy reset` stop the server, remove the new
+benchmark database and restart it. Credentials change on every reset; capture
+them privately. Never place this marker on a production or evidence volume.
+
+Use the same fresh database, five-second warmup and 30-second measured load for
+each case, with the same rate, concurrency, payload, SDK event shape and client
+transport. This comparison is a short baseline, not a sustained capacity claim.
+Run `oxiscope-lab-proxy snapshot` before and after each measured phase to capture
+per-process CPU ticks, RSS, I/O counters and guest CPU/memory/disk counters.
+`guest-monitor.sh` adds summed Nginx master/worker RSS and Caddy RSS to its CSV.
+Retain raw counters, phase boundaries, client schedule misses and clock offset;
+report aggregate proxy memory rather than only the worker or server process.
+
+The client can forward all four proxy ports through the host with additional
+SSH `-L` arguments. TLS is then encrypted **inside** SSH, which is useful for a
+controlled same-path comparison but does not represent public TLS ingress.
+Keep certificate validation enabled and pass the isolated CA explicitly.
+
+Configuration semantics: [Nginx proxy module](https://nginx.org/en/docs/http/ngx_http_proxy_module.html),
+[Caddy reverse proxy](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy),
+and [Caddy request body limits](https://caddyserver.com/docs/caddyfile/directives/request_body).
