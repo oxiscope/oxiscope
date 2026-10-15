@@ -80,24 +80,35 @@ impl Inbox {
                 loop {
                     let mut work = Vec::new();
                     let mut closed = false;
-                    match receiver.try_recv() {
+                    let wait = next_index
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_millis(10));
+                    match receiver.recv_timeout(wait) {
                         Ok(first) => {
                             work.push(first);
-                            // A short bounded window amortizes fsync across concurrent SDK requests.
-                            std::thread::sleep(Duration::from_millis(2));
-                            while work.len() < 64 {
-                                match receiver.try_recv() {
-                                    Ok(item) => work.push(item),
-                                    Err(mpsc::TryRecvError::Empty) => break,
-                                    Err(mpsc::TryRecvError::Disconnected) => {
-                                        closed = true;
-                                        break;
+                            // Commit a full backlog immediately; only partial batches wait
+                            // briefly to amortize fsync. No fixed sleep under saturation.
+                            for pass in 0..2 {
+                                if pass == 1 {
+                                    std::thread::sleep(Duration::from_millis(2));
+                                }
+                                while work.len() < 64 {
+                                    match receiver.try_recv() {
+                                        Ok(item) => work.push(item),
+                                        Err(mpsc::TryRecvError::Empty) => break,
+                                        Err(mpsc::TryRecvError::Disconnected) => {
+                                            closed = true;
+                                            break;
+                                        }
                                     }
+                                }
+                                if work.len() == 64 || closed {
+                                    break;
                                 }
                             }
                         }
-                        Err(mpsc::TryRecvError::Empty) => {}
-                        Err(mpsc::TryRecvError::Disconnected) => closed = true,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(mpsc::RecvTimeoutError::Disconnected) => closed = true,
                     }
                     if !work.is_empty() {
                         let batches = work
@@ -134,7 +145,6 @@ impl Inbox {
                             }
                         }
                     }
-                    std::thread::sleep(Duration::from_millis(1));
                 }
             })?;
         Ok(Self(Arc::new(Inner {
