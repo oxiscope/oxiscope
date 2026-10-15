@@ -50,6 +50,8 @@ jobs:
           node-version: 22
       - run: cargo xtask benchmark --requests 100 --concurrency 1 --overload-concurrency 32
       - run: cargo xtask burst --events 100 --rate 100 --concurrency 32 --gzip
+      - run: cargo build --release --locked -p xtask
+      - run: node tests/sdk/capacity-smoke.mjs
       - name: Check functional benchmark contract (no speed threshold)
         run: |
           node --input-type=module <<'JS'
@@ -75,6 +77,7 @@ jobs:
           path: |
             target/benchmark.json
             target/burst.json
+            target/capacity-smoke.json
   container:
     runs-on: ubuntu-latest
     steps:
