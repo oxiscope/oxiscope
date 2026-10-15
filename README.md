@@ -95,10 +95,26 @@ process and temporary data. JSON results: `target/sdk-harness.json`.
 See [SDK selection, compatibility and coverage](docs/sdk-compatibility.md).
 
 ```sh
-cargo test --locked -p oxi-server -p oxi-ingest -p oxi-catalog -p oxi-mcp
-cargo clippy --locked -p oxi-server -p oxi-ingest -p oxi-catalog -p oxi-mcp --all-targets -- -D warnings
+cargo xtask check
 ```
 
 The earlier broad observability plan and Arrow/Parquet RFCs remain as historical
 research in [PLAN.md](PLAN.md) and `docs/rfcs/`. The current POC uses transactional
 SQLite storage and does not implement those older roadmap promises.
+
+## Development loop for humans and agents
+
+`cargo xtask check` runs formatting, Clippy with warnings denied, and tests for
+all active POC crates and Rust tooling. CI runs this same command, then measures
+POC coverage (minimum 90%) and runs the actual SDK harness. Install SDK fixture
+dependencies once with `cargo xtask sdk-harness --install`.
+
+Keep changes small and independently reviewable: implement, run the relevant
+checks, commit, then run the full check and SDK harness before integration.
+The historical analytics workspace is outside this POC validation scope. Use
+Rust for development tooling; Node.js is needed only for JavaScript SDK fixtures.
+
+HTTP errors retain the human-readable `error` string and add stable `code` and
+`retryable` fields, including malformed query parameters, oversized requests,
+unknown routes and overload. A `503` includes `Retry-After: 1`. This describes
+whether a caller may retry; it does not promise that every SDK retries delivery.

@@ -1,4 +1,5 @@
 //! Development tooling only; never linked into the deployed server.
+mod check;
 mod harness;
 mod package;
 
@@ -14,6 +15,9 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Task {
+    /// Run formatting, Clippy and tests for all active POC crates and tooling.
+    Check,
+
     /// Run real Node, Chromium and Rust SDKs against an isolated local server.
     SdkHarness {
         #[arg(long)]
@@ -34,6 +38,7 @@ async fn main() -> Result<()> {
         .unwrap()
         .to_owned();
     match Args::parse().command {
+        Task::Check => check::run(&root),
         Task::SdkHarness {
             install,
             skip_browser,

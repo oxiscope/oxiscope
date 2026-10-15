@@ -11,9 +11,7 @@ jobs:
         with:
           components: rustfmt, clippy, llvm-tools-preview
       - uses: Swatinem/rust-cache@v2
-      - run: cargo fmt --check -p xtask -p oxi-server -p oxi-ingest -p oxi-catalog -p oxi-mcp
-      - run: cargo clippy --locked -p xtask -p oxi-server -p oxi-ingest -p oxi-catalog -p oxi-mcp --all-targets -- -D warnings
-      - run: cargo test --locked -p xtask
+      - run: cargo xtask check
       - run: cargo install cargo-llvm-cov --version 0.8.7 --locked
       - run: cargo llvm-cov --locked -p oxi-server -p oxi-ingest -p oxi-catalog -p oxi-mcp --fail-under-lines 90 --lcov --output-path target/coverage.lcov
       - uses: actions/upload-artifact@v4
