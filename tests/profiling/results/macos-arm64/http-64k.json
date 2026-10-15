@@ -1,0 +1,115 @@
+{
+  "idle_rss_bytes": 5554176,
+  "methodology": {
+    "cpu": "server cumulative CPU delta from ps divided by worker completion wall time; 100% equals one CPU core; null when unavailable or phase duration is less than five CPU timer ticks; ps sampling brackets rather than exactly matches the phase",
+    "elapsed": "start before spawning workers to last worker completion; excludes result collection and final resource sampling",
+    "limitations": [
+      "client and server share host resources",
+      "closed-loop latency excludes queueing before a worker sends",
+      "two phases share a database; stress runs second",
+      "no warmup; first requests include cold-cache effects",
+      "no performance pass/fail thresholds; compare only equivalent hosts and filesystems"
+    ],
+    "load_model": "closed_loop",
+    "profile": "release",
+    "rss": "server process only; ps samples every approximately 100ms; null when unavailable; sampled peak is not a true peak",
+    "storage": "temporary local directory, SQLite WAL FULL",
+    "transport": "HTTP loopback, uncompressed envelopes, keepalive, no retries"
+  },
+  "phases": [
+    {
+      "measurements": {
+        "acknowledged": 6000,
+        "acknowledged_events_per_second": 1491.7201606321562,
+        "completed_requests_per_second": 1491.7201606321562,
+        "concurrency": 8,
+        "cpu_quantization_warning": false,
+        "cpu_timer_resolution_seconds": 0.01,
+        "elapsed_seconds": 4.022202125,
+        "errors": 0,
+        "latency_ms_acknowledged": {
+          "max": 13.358458,
+          "method": "nearest_rank",
+          "p50": 3.872833,
+          "p95": 9.483292,
+          "p99": 10.355082999999999
+        },
+        "latency_ms_all": {
+          "max": 13.358458,
+          "method": "nearest_rank",
+          "p50": 3.872833,
+          "p95": 9.483292,
+          "p99": 10.355082999999999
+        },
+        "outcomes": {
+          "200": 6000
+        },
+        "request_body_bytes": 395088000,
+        "requests": 6000,
+        "sampled_peak_rss_bytes": 23085056,
+        "server_cpu_percent_one_core": 64.39258693395476,
+        "server_cpu_seconds": 2.5900000000000003,
+        "short_phase_warning": false,
+        "storage_bytes_after": 401104416,
+        "storage_bytes_before": 90192,
+        "storage_growth_bytes": 401014224
+      },
+      "name": "baseline"
+    },
+    {
+      "measurements": {
+        "acknowledged": 6000,
+        "acknowledged_events_per_second": 2445.564993176093,
+        "completed_requests_per_second": 2445.564993176093,
+        "concurrency": 64,
+        "cpu_quantization_warning": false,
+        "cpu_timer_resolution_seconds": 0.01,
+        "elapsed_seconds": 2.453420791,
+        "errors": 0,
+        "latency_ms_acknowledged": {
+          "max": 31.134249999999998,
+          "method": "nearest_rank",
+          "p50": 26.033458999999997,
+          "p95": 27.80825,
+          "p99": 29.993125
+        },
+        "latency_ms_all": {
+          "max": 31.134249999999998,
+          "method": "nearest_rank",
+          "p50": 26.033458999999997,
+          "p95": 27.80825,
+          "p99": 29.993125
+        },
+        "outcomes": {
+          "200": 6000
+        },
+        "request_body_bytes": 395088000,
+        "requests": 6000,
+        "sampled_peak_rss_bytes": 63799296,
+        "server_cpu_percent_one_core": 126.35419131409816,
+        "server_cpu_seconds": 3.1,
+        "short_phase_warning": false,
+        "storage_bytes_after": 798113312,
+        "storage_bytes_before": 401104416,
+        "storage_growth_bytes": 397008896
+      },
+      "name": "stress"
+    }
+  ],
+  "platform": {
+    "arch": "aarch64",
+    "logical_cpus": 12,
+    "os": "macos"
+  },
+  "ready_after_stress": true,
+  "schema_version": 1,
+  "settings": {
+    "concurrency": 8,
+    "overload_concurrency": 64,
+    "padding_bytes": 65536,
+    "request_timeout_seconds": 10,
+    "requests_per_phase": 6000
+  },
+  "started_at": "2026-10-15T23:12:48.641126+00:00",
+  "status": "complete"
+}
