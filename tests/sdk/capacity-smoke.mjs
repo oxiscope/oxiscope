@@ -22,7 +22,7 @@ try {
   const configPath = join(directory, 'config.json');
   writeFileSync(configPath, execFileSync(binary, [...args, 'config']), { mode: 0o600 });
   // Exercise multiple small indexing batches through the real HTTP writer.
-  server = spawn(binary, [...args, 'serve', '--index-batch-bytes', '4096'], { stdio: 'ignore' });
+  server = spawn(binary, [...args, 'serve', '--index-batch-bytes', '4096', '--index-catch-up', 'true'], { stdio: 'ignore' });
   const exited = once(server, 'exit');
   for (let attempt = 0; ; attempt++) {
     assert.equal(server.exitCode, null, 'server exited during startup');
@@ -66,6 +66,9 @@ try {
   assert.equal(report.load.rejected, 0);
   assert.equal(report.load.ambiguous, 0);
   assert.equal(report.initial_queue.indexed_events, 0);
+  assert.equal(report.initial_queue.index_batch_bytes, 4096);
+  assert.equal(report.initial_queue.index_catch_up, true);
+  assert.equal(report.initial_queue.index_delay_ms, 10);
   assert.equal(report.final_queue.indexed_events, report.load.acknowledged);
   assert.equal(report.final_queue.pending_events, 0);
   assert.ok(report.queue_after_load);

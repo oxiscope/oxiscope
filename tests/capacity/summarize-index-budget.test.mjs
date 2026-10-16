@@ -40,6 +40,22 @@ test('matrix keeps incomplete attempts and validates measured settings and warmu
     assert.equal(summarizeMatrix(dir).cases[0].initial_indexed_matches_warmup, false);
     write('settings.json', { ...report.settings, rate: 3 });
     assert.throws(() => summarizeMatrix(dir), /settings mismatch/);
+    const settings = { ...report.settings, index_catch_up: true, index_batch_bytes: 262144, index_delay_ms: 10, queue_max_bytes: 67108864 };
+    write('settings.json', settings);
+    assert.throws(() => summarizeMatrix(dir), /effective server settings mismatch/);
+    Object.assign(report.initial_queue, { index_catch_up: true, index_batch_bytes: 262144, index_delay_ms: 10, max_pending_bytes: 67108864 });
+    write('report.json', report);
+    write('warmup.json', report);
+    assert.doesNotThrow(() => summarizeMatrix(dir));
+    settings.index_catch_up = false;
+    write('settings.json', settings);
+    assert.throws(() => summarizeMatrix(dir), /effective server settings mismatch/);
+    for (const field of ['index_batch_bytes', 'index_delay_ms', 'queue_max_bytes']) {
+      const missing = { ...settings };
+      delete missing[field];
+      write('settings.json', missing);
+      assert.throws(() => summarizeMatrix(dir), new RegExp(`invalid ${field}`));
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
