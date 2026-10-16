@@ -1,5 +1,9 @@
 # Allocation and performance baseline
 
+The follow-up [SQLite commit/checkpoint experiment](sqlite-checkpoint-profiling.md)
+adds constrained Linux measurements and per-batch attribution without changing
+the production checkpoint policy.
+
 The first profiling pass measures the existing ingestion architecture before
 changing production behavior. Keep SQLite WAL and `synchronous=FULL`: a faster
 acknowledgment that weakens persistence is a different contract.

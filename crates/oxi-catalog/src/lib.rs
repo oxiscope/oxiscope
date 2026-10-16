@@ -7,7 +7,7 @@ use std::{
     fs::OpenOptions,
     io::{self, Write},
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use uuid::Uuid;
 
@@ -40,6 +40,26 @@ impl Write for ByteCounter {
 pub struct Store {
     conn: Connection,
     directory: PathBuf,
+    diagnostics_enabled: bool,
+    last_write: Option<WriteDiagnostics>,
+}
+
+/// Successful write timing; commit includes SQLite's automatic checkpoint work.
+/// Durations are wall time, not CPU or isolated fsync time.
+#[derive(Clone, Debug, Serialize)]
+pub struct WriteDiagnostics {
+    pub operation: &'static str,
+    pub normalization: Duration,
+    pub precommit: Duration,
+    pub commit: Duration,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CheckpointDiagnostics {
+    pub busy: i64,
+    pub log_pages: i64,
+    pub checkpointed_pages: i64,
+    pub elapsed: Duration,
 }
 
 #[derive(Clone, Serialize)]
@@ -111,6 +131,59 @@ impl Store {
         Ok(Self {
             conn,
             directory: dir.to_path_buf(),
+            diagnostics_enabled: false,
+            last_write: None,
+        })
+    }
+
+    /// Opt in to one overwritten timing sample per enqueue/drain call.
+    /// No diagnostic clock reads occur on the default production write path.
+    pub fn enable_write_diagnostics(&mut self) {
+        self.diagnostics_enabled = true;
+    }
+
+    /// Failed writes clear the previous sample rather than reporting stale timings.
+    pub fn last_write_diagnostics(&self) -> Option<&WriteDiagnostics> {
+        self.last_write.as_ref()
+    }
+
+    pub fn wal_autocheckpoint(&self) -> Result<u32> {
+        Ok(self
+            .conn
+            .query_row("PRAGMA wal_autocheckpoint", [], |r| r.get(0))?)
+    }
+
+    pub fn synchronous_level(&self) -> Result<u32> {
+        Ok(self
+            .conn
+            .query_row("PRAGMA synchronous", [], |r| r.get(0))?)
+    }
+
+    /// Profiling control only: zero transfers checkpoint responsibility to the caller.
+    /// Does not change synchronous=FULL. Server code leaves SQLite's default intact.
+    pub fn set_wal_autocheckpoint(&mut self, pages: u32) -> Result<()> {
+        if pages > i32::MAX as u32 {
+            bail!("WAL checkpoint page count exceeds SQLite's signed range");
+        }
+        self.conn.pragma_update(None, "wal_autocheckpoint", pages)?;
+        Ok(())
+    }
+
+    /// Runs real checkpoint work; this is not a read-only statistics query.
+    /// PASSIVE can return busy=0 while readers prevent checkpointing all log pages.
+    /// Compare checkpointed_pages with log_pages to determine completion.
+    pub fn checkpoint_passive(&self) -> Result<CheckpointDiagnostics> {
+        let start = Instant::now();
+        let (busy, log_pages, checkpointed_pages) =
+            self.conn
+                .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?;
+        Ok(CheckpointDiagnostics {
+            busy,
+            log_pages,
+            checkpointed_pages,
+            elapsed: start.elapsed(),
         })
     }
 
@@ -185,10 +258,13 @@ impl Store {
         batches: Vec<Vec<Value>>,
         max_pending_bytes: u64,
     ) -> Result<Vec<std::result::Result<IngestResult, QueueFull>>> {
+        self.last_write = None;
+        let start = self.diagnostics_enabled.then(Instant::now);
         let batches = batches
             .into_iter()
             .map(normalize)
             .collect::<Result<Vec<_>>>()?;
+        let normalized = start.map(|_| Instant::now());
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_millis() as i64;
@@ -242,7 +318,18 @@ impl Store {
             results.push(Ok(result));
         }
         drop((exists, insert));
+        let commit_started = start.map(|_| Instant::now());
         tx.commit()?;
+        if let (Some(start), Some(normalized), Some(commit_started)) =
+            (start, normalized, commit_started)
+        {
+            self.last_write = Some(WriteDiagnostics {
+                operation: "enqueue",
+                normalization: normalized.duration_since(start),
+                precommit: commit_started.duration_since(normalized),
+                commit: commit_started.elapsed(),
+            });
+        }
         Ok(results)
     }
 
@@ -251,6 +338,8 @@ impl Store {
     /// Payload buffering is capped at 4 MiB per batch, except that a single larger
     /// receipt is always allowed so catalog callers cannot create a stuck queue.
     pub fn drain_pending(&mut self, limit: usize) -> Result<usize> {
+        self.last_write = None;
+        let start = self.diagnostics_enabled.then(Instant::now);
         let tx = self
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -296,7 +385,16 @@ impl Store {
             delete.execute([id])?;
         }
         drop((exists, upsert_issue, insert, delete));
+        let commit_started = start.map(|_| Instant::now());
         tx.commit()?;
+        if let (Some(start), Some(commit_started)) = (start, commit_started) {
+            self.last_write = Some(WriteDiagnostics {
+                operation: "drain",
+                normalization: Duration::ZERO,
+                precommit: commit_started.duration_since(start),
+                commit: commit_started.elapsed(),
+            });
+        }
         Ok(receipts.len())
     }
 
@@ -900,5 +998,94 @@ mod inbox_tests {
                 .unwrap(),
             2
         );
+    }
+
+    #[test]
+    fn diagnostics_are_opt_in_and_failed_writes_clear_samples() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        store.enqueue_batches(vec![vec![event(1)]], 4096).unwrap();
+        assert!(store.last_write_diagnostics().is_none());
+        store.enable_write_diagnostics();
+        store.enqueue_batches(vec![vec![event(2)]], 4096).unwrap();
+        assert_eq!(store.last_write_diagnostics().unwrap().operation, "enqueue");
+        assert!(
+            store
+                .enqueue_batches(vec![vec![json!(null)]], 4096)
+                .is_err()
+        );
+        assert!(store.last_write_diagnostics().is_none());
+        store.drain_pending(1).unwrap();
+        let sample = store.last_write_diagnostics().unwrap();
+        assert_eq!(sample.operation, "drain");
+        assert_eq!(sample.normalization, Duration::ZERO);
+        store
+            .conn
+            .execute("UPDATE inbox SET payload='broken'", [])
+            .unwrap();
+        let before = store.queue_stats().unwrap();
+        assert!(store.drain_pending(64).is_err());
+        assert!(store.last_write_diagnostics().is_none());
+        assert_eq!(store.queue_stats().unwrap(), before);
+    }
+
+    #[test]
+    fn explicit_checkpoint_preserves_full_durability_and_receipts() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        assert_eq!(store.wal_autocheckpoint().unwrap(), 1000);
+        assert!(store.set_wal_autocheckpoint(u32::MAX).is_err());
+        assert_eq!(store.wal_autocheckpoint().unwrap(), 1000);
+        store.set_wal_autocheckpoint(0).unwrap();
+        assert_eq!(store.wal_autocheckpoint().unwrap(), 0);
+        assert_eq!(
+            store
+                .conn
+                .query_row("PRAGMA synchronous", [], |r| r.get::<_, u32>(0))
+                .unwrap(),
+            2
+        );
+        store.enqueue_batches(vec![vec![event(1)]], 4096).unwrap();
+        let before = store.queue_stats().unwrap();
+        let checkpoint = store.checkpoint_passive().unwrap();
+        assert_eq!(checkpoint.busy, 0);
+        assert!(checkpoint.log_pages >= 0);
+        assert_eq!(checkpoint.log_pages, checkpoint.checkpointed_pages);
+        assert_eq!(store.queue_stats().unwrap(), before);
+        drop(store);
+        let mut reopened = Store::open(dir.path()).unwrap();
+        assert_eq!(reopened.wal_autocheckpoint().unwrap(), 1000);
+        assert_eq!(reopened.drain_pending(64).unwrap(), 1);
+        assert!(
+            reopened
+                .event(&Uuid::from_u128(1).simple().to_string())
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn passive_checkpoint_reports_partial_progress_with_a_pinned_reader() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        store.set_wal_autocheckpoint(0).unwrap();
+        store.enqueue_batches(vec![vec![event(1)]], 4096).unwrap();
+        let reader = Connection::open(dir.path().join("oxiscope.sqlite")).unwrap();
+        reader.execute_batch("BEGIN").unwrap();
+        assert_eq!(
+            reader
+                .query_row("SELECT count(*) FROM inbox", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        store.enqueue_batches(vec![vec![event(2)]], 4096).unwrap();
+        let partial = store.checkpoint_passive().unwrap();
+        assert_eq!(partial.busy, 0);
+        assert!(partial.checkpointed_pages < partial.log_pages);
+        reader.execute_batch("ROLLBACK").unwrap();
+        let complete = store.checkpoint_passive().unwrap();
+        assert_eq!(complete.busy, 0);
+        assert_eq!(complete.checkpointed_pages, complete.log_pages);
+        assert_eq!(store.queue_stats().unwrap()["pending_events"], 2);
     }
 }
