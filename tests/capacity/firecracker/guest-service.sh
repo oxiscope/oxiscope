@@ -21,12 +21,12 @@ case "${1:-status}" in
     [ "$state" = Z ] || { echo 'server already running' >&2; exit 1; }
   fi
   [ "$(df -Pk /data | awk 'NR==2 {print $4}')" -ge 262144 ] || { echo 'insufficient data disk' >&2; exit 1; }
-  nohup oxiscope serve --data-dir /data/oxiscope --host 0.0.0.0 --port 8080 --queue-max-bytes 67108864 --index-delay-ms "${2:-10}" >> /data/oxiscope.log 2>&1 < /dev/null &
+  nohup oxiscope serve --data-dir /data/oxiscope --host 0.0.0.0 --port 8080 --queue-max-bytes 67108864 --index-delay-ms "${2:-10}" --index-batch-bytes "${3:-4194304}" >> /data/oxiscope.log 2>&1 < /dev/null &
   echo $! > /data/oxiscope.pid
  ;;
  status)
   oxiscope --data-dir /data/oxiscope queue
   df -Pk /data
  ;;
- *) echo 'usage: oxiscope-lab-service start [index-delay-ms]|stop|kill|status' >&2; exit 2;;
+ *) echo 'usage: oxiscope-lab-service start [index-delay-ms] [index-batch-bytes]|stop|kill|status' >&2; exit 2;;
 esac
