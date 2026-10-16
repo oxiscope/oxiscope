@@ -153,6 +153,12 @@ This is a tuning option, not a memory ceiling. Smaller batches can reduce writer
 blocking while increasing backlog and recovery time at the same indexing delay.
 The environment variables `OXISCOPE_QUEUE_MAX_BYTES`, `OXISCOPE_INDEX_DELAY_MS`
 and `OXISCOPE_INDEX_BATCH_BYTES` work with explicit `serve` or no subcommand.
+`--index-catch-up true` or `OXISCOPE_INDEX_CATCH_UP=true` enables immediate
+subsequent indexing after nonempty batches (default `false`). Incoming receipt
+work is checked between batches; an empty batch restores `--index-delay-ms`,
+and indexing failures retain their retry backoff. Initial startup still waits
+the configured indexing interval. A slow SQLite transaction can still delay
+receipts; this option provides no hard acknowledgment-latency guarantee.
 Increasing the queue budget requires additional disk headroom for SQLite/WAL,
 indexes and retained events. The limit does not cap total filesystem consumption.
 Watch authenticated `/api/v1/queue` pending bytes, oldest receipt time and indexing
