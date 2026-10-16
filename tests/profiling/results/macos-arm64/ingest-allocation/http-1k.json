@@ -1,0 +1,115 @@
+{
+  "idle_rss_bytes": 5390336,
+  "methodology": {
+    "cpu": "server cumulative CPU delta from ps divided by worker completion wall time; 100% equals one CPU core; null when unavailable or phase duration is less than five CPU timer ticks; ps sampling brackets rather than exactly matches the phase",
+    "elapsed": "start before spawning workers to last worker completion; excludes result collection and final resource sampling",
+    "limitations": [
+      "client and server share host resources",
+      "closed-loop latency excludes queueing before a worker sends",
+      "two phases share a database; stress runs second",
+      "no warmup; first requests include cold-cache effects",
+      "no performance pass/fail thresholds; compare only equivalent hosts and filesystems"
+    ],
+    "load_model": "closed_loop",
+    "profile": "release",
+    "rss": "server process only; ps samples every approximately 100ms; null when unavailable; sampled peak is not a true peak",
+    "storage": "temporary local directory, SQLite WAL FULL",
+    "transport": "HTTP loopback, uncompressed envelopes, keepalive, no retries"
+  },
+  "phases": [
+    {
+      "measurements": {
+        "acknowledged": 30000,
+        "acknowledged_events_per_second": 2654.1422706295502,
+        "completed_requests_per_second": 2654.1422706295502,
+        "concurrency": 8,
+        "cpu_quantization_warning": false,
+        "cpu_timer_resolution_seconds": 0.01,
+        "elapsed_seconds": 11.303086625,
+        "errors": 0,
+        "latency_ms_acknowledged": {
+          "max": 22.303209000000003,
+          "method": "nearest_rank",
+          "p50": 2.86975,
+          "p95": 3.58025,
+          "p99": 4.570167
+        },
+        "latency_ms_all": {
+          "max": 22.303209000000003,
+          "method": "nearest_rank",
+          "p50": 2.86975,
+          "p95": 3.58025,
+          "p99": 4.570167
+        },
+        "outcomes": {
+          "200": 30000
+        },
+        "request_body_bytes": 40050000,
+        "requests": 30000,
+        "sampled_peak_rss_bytes": 14942208,
+        "server_cpu_percent_one_core": 32.380535701680515,
+        "server_cpu_seconds": 3.66,
+        "short_phase_warning": false,
+        "storage_bytes_after": 51609656,
+        "storage_bytes_before": 90192,
+        "storage_growth_bytes": 51519464
+      },
+      "name": "baseline"
+    },
+    {
+      "measurements": {
+        "acknowledged": 30000,
+        "acknowledged_events_per_second": 15597.972312888916,
+        "completed_requests_per_second": 15597.972312888916,
+        "concurrency": 64,
+        "cpu_quantization_warning": false,
+        "cpu_timer_resolution_seconds": 0.01,
+        "elapsed_seconds": 1.923326917,
+        "errors": 0,
+        "latency_ms_acknowledged": {
+          "max": 7.812625,
+          "method": "nearest_rank",
+          "p50": 3.6876249999999997,
+          "p95": 5.62275,
+          "p99": 7.375959
+        },
+        "latency_ms_all": {
+          "max": 7.812625,
+          "method": "nearest_rank",
+          "p50": 3.6876249999999997,
+          "p95": 5.62275,
+          "p99": 7.375959
+        },
+        "outcomes": {
+          "200": 30000
+        },
+        "request_body_bytes": 40050000,
+        "requests": 30000,
+        "sampled_peak_rss_bytes": 23085056,
+        "server_cpu_percent_one_core": 168.97803338962993,
+        "server_cpu_seconds": 3.25,
+        "short_phase_warning": false,
+        "storage_bytes_after": 98162208,
+        "storage_bytes_before": 51609656,
+        "storage_growth_bytes": 46552552
+      },
+      "name": "stress"
+    }
+  ],
+  "platform": {
+    "arch": "aarch64",
+    "logical_cpus": 12,
+    "os": "macos"
+  },
+  "ready_after_stress": true,
+  "schema_version": 1,
+  "settings": {
+    "concurrency": 8,
+    "overload_concurrency": 64,
+    "padding_bytes": 1024,
+    "request_timeout_seconds": 10,
+    "requests_per_phase": 30000
+  },
+  "started_at": "2026-10-16T03:31:51.769392+00:00",
+  "status": "complete"
+}
