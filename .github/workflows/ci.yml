@@ -53,7 +53,7 @@ jobs:
       - run: cargo build --release --locked -p xtask
       - run: node tests/sdk/capacity-smoke.mjs
       - run: node xtask/tests/capacity-tls-smoke.mjs
-      - run: node --test tests/capacity/summarize.test.mjs tests/profiling/summarize-sqlite.test.mjs
+      - run: node --test tests/capacity/summarize.test.mjs tests/capacity/summarize-index-budget.test.mjs tests/profiling/summarize-sqlite.test.mjs
       - name: Exercise SQLite checkpoint attribution probe
         run: |
           cargo run --release --locked -p oxi-catalog --example sqlite_latency -- auto 128 1024 > target/sqlite-latency-auto.json
