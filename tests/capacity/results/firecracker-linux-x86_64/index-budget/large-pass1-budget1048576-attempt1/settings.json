@@ -1,0 +1,1 @@
+{"profile":"large","pass":1,"index_batch_bytes":1048576,"index_delay_ms":10,"queue_max_bytes":67108864,"payload_padding_bytes":65536,"rate":300,"seconds":20,"warmup_rate":100,"warmup_seconds":3}

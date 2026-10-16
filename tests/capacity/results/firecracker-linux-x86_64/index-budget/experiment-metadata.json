@@ -1,0 +1,227 @@
+{
+  "schema_version": 1,
+  "server_client_source_commit": "388bf06e8788f85b5f12195ee960e0fc69557c0b",
+  "orchestration_commit": "529f2f6",
+  "runner_sha256": "11521c074062f4a837563e61c274003caa8f97ff1ddf1fc4c199e33f550081a9",
+  "server_binary_sha256": "11e85e9f509adff5410ed26064503adc38c40e2e00bfe910bf6b4df4c0b3caf2",
+  "client_binary_sha256": "64a15b9adcab3c019a682becc7fd85cf11a60b8f6ab25224c7816088820ed05c",
+  "build": "cargo build --release --locked -j2 -p oxi-server -p xtask",
+  "guest": {
+    "vcpus": 1,
+    "memory_mib": 256,
+    "kernel": "6.1.102",
+    "distribution": "Ubuntu 24.04",
+    "architecture": "x86_64",
+    "cpu_model_exposed": "AMD EPYC",
+    "swap_bytes": 0,
+    "clock_ticks_per_second": 100,
+    "minimal_init": true
+  },
+  "host": {
+    "cpu_model": "AMD Ryzen 7 8745HS",
+    "logical_cpus": 16,
+    "shared": true,
+    "cpu_affinity_applied": false,
+    "host_page_cache": "Outside the guest memory budget",
+    "generator": "Release Rust xtask on the same physical Linux host, outside the guest",
+    "transport": "Direct HTTP/1.1 over a host-only tap, no SSH tunnel or proxy in the HTTP path",
+    "compile_during_measurements": false
+  },
+  "sqlite": {
+    "version": "3.53.2",
+    "version_evidence": "Bundled libsqlite3-sys 0.38.2 sqlite3.h and unchanged dependency lockfile",
+    "synchronous": "FULL",
+    "wal_autocheckpoint_pages": 1000,
+    "checkpoint_policy": "Unchanged default",
+    "index_delay_ms": 10,
+    "index_batch_byte_budgets": [
+      4194304,
+      1048576,
+      262144
+    ],
+    "queue_max_logical_bytes": 67108864
+  },
+  "storage": {
+    "data_image_logical_bytes": 2147483648,
+    "guest_filesystem": "ext4",
+    "host_filesystem": "btrfs on encrypted NVMe",
+    "host_image_nocow": true,
+    "host_image_compression": false,
+    "firecracker_version": "1.15.1",
+    "firecracker_block_cache_type": "Writeback",
+    "iops_quota": "none",
+    "fresh_database_and_server_per_attempt": true,
+    "drop_caches_between_attempts": false
+  },
+  "collection": {
+    "guest_memory_interval_seconds": 2,
+    "monitor": "Original lab monitor; continuous across server restarts, PID distinguishes attempts",
+    "monitor_stderr_observed": "empty",
+    "disk_guard_free_threshold_bytes": 268435456,
+    "disk_guard_triggered": false,
+    "oom_observed": false,
+    "guest_cpu_and_disk": "Before measured load through completed queue drain and sampled readback",
+    "host_driver": "/usr/bin/time -v, includes load, drain and sampled readback",
+    "host_cpu_and_pressure": "Before/after measured load through completed drain and sampled readback"
+  },
+  "matrix": {
+    "measured_attempts": 12,
+    "warmup_attempts": 12,
+    "repeats": 2,
+    "order_per_profile": [
+      [
+        4194304,
+        1048576,
+        262144
+      ],
+      [
+        262144,
+        1048576,
+        4194304
+      ]
+    ],
+    "profiles": [
+      {
+        "name": "small",
+        "payload_padding_bytes": 1024,
+        "rate": 5000,
+        "seconds": 20,
+        "warmup_rate": 1000,
+        "warmup_seconds": 3
+      },
+      {
+        "name": "large",
+        "payload_padding_bytes": 65536,
+        "rate": 300,
+        "seconds": 20,
+        "warmup_rate": 100,
+        "warmup_seconds": 3
+      }
+    ],
+    "concurrency": 128,
+    "drain_timeout_seconds": 120,
+    "payload": "Deterministic pseudorandom printable ASCII padding, uncompressed, synthetic events grouped into one issue"
+  },
+  "validation": {
+    "all_attempt_exit_statuses_zero": true,
+    "warmups_drained": true,
+    "all_measured_initial_counts_match_warmup_final": true,
+    "all_unambiguous_ack_counts_match_indexed_delta": true,
+    "readback_scope": "Only first up to 100 acknowledged completions, not full payload verification",
+    "existing_output_rerun_refused": true,
+    "refusal_exit_status": 1,
+    "all_original_artifact_hashes_unchanged_after_refusal": true,
+    "failed_or_overwritten_attempts": 0
+  },
+  "publication": {
+    "raw_measurement_fields": "Unmodified",
+    "sanitization": [
+      "Removed /usr/bin/time command line containing private temporary credential path",
+      "Replaced report-output paths in driver stdout with report basename"
+    ],
+    "private_credentials": "Never copied into artifact directory; removed by runner EXIT trap"
+  },
+  "chronology": [
+    {
+      "attempt": "small-pass1-budget4194304-attempt1",
+      "warmup_started_at": "2026-10-16T13:58:57.353695580+00:00",
+      "measurement_started_at": "2026-10-16T13:59:00.775924145+00:00",
+      "measurement_finished_at": "2026-10-16T13:59:20.797111277+00:00",
+      "warmup_acknowledged": 3000
+    },
+    {
+      "attempt": "small-pass1-budget1048576-attempt1",
+      "warmup_started_at": "2026-10-16T13:59:21.621131580+00:00",
+      "measurement_started_at": "2026-10-16T13:59:25.039886818+00:00",
+      "measurement_finished_at": "2026-10-16T13:59:45.209609672+00:00",
+      "warmup_acknowledged": 3000
+    },
+    {
+      "attempt": "small-pass1-budget262144-attempt1",
+      "warmup_started_at": "2026-10-16T13:59:46.163349705+00:00",
+      "measurement_started_at": "2026-10-16T13:59:49.579729153+00:00",
+      "measurement_finished_at": "2026-10-16T14:00:09.735726168+00:00",
+      "warmup_acknowledged": 2885
+    },
+    {
+      "attempt": "small-pass2-budget262144-attempt1",
+      "warmup_started_at": "2026-10-16T14:00:10.574281495+00:00",
+      "measurement_started_at": "2026-10-16T14:00:13.824037307+00:00",
+      "measurement_finished_at": "2026-10-16T14:00:34.102489394+00:00",
+      "warmup_acknowledged": 2741
+    },
+    {
+      "attempt": "small-pass2-budget1048576-attempt1",
+      "warmup_started_at": "2026-10-16T14:00:34.907338542+00:00",
+      "measurement_started_at": "2026-10-16T14:00:38.323062205+00:00",
+      "measurement_finished_at": "2026-10-16T14:00:58.612174049+00:00",
+      "warmup_acknowledged": 3000
+    },
+    {
+      "attempt": "small-pass2-budget4194304-attempt1",
+      "warmup_started_at": "2026-10-16T14:00:59.431060341+00:00",
+      "measurement_started_at": "2026-10-16T14:01:02.851394359+00:00",
+      "measurement_finished_at": "2026-10-16T14:01:22.874513034+00:00",
+      "warmup_acknowledged": 3000
+    },
+    {
+      "attempt": "large-pass1-budget4194304-attempt1",
+      "warmup_started_at": "2026-10-16T14:01:23.680711142+00:00",
+      "measurement_started_at": "2026-10-16T14:01:27.198562680+00:00",
+      "measurement_finished_at": "2026-10-16T14:01:47.487823190+00:00",
+      "warmup_acknowledged": 300
+    },
+    {
+      "attempt": "large-pass1-budget1048576-attempt1",
+      "warmup_started_at": "2026-10-16T14:01:48.298809273+00:00",
+      "measurement_started_at": "2026-10-16T14:01:51.722760243+00:00",
+      "measurement_finished_at": "2026-10-16T14:02:12.008390023+00:00",
+      "warmup_acknowledged": 300
+    },
+    {
+      "attempt": "large-pass1-budget262144-attempt1",
+      "warmup_started_at": "2026-10-16T14:02:12.849829297+00:00",
+      "measurement_started_at": "2026-10-16T14:02:16.022058442+00:00",
+      "measurement_finished_at": "2026-10-16T14:02:41.096485940+00:00",
+      "warmup_acknowledged": 300
+    },
+    {
+      "attempt": "large-pass2-budget262144-attempt1",
+      "warmup_started_at": "2026-10-16T14:02:41.936768981+00:00",
+      "measurement_started_at": "2026-10-16T14:02:45.108250904+00:00",
+      "measurement_finished_at": "2026-10-16T14:03:10.199045327+00:00",
+      "warmup_acknowledged": 300
+    },
+    {
+      "attempt": "large-pass2-budget1048576-attempt1",
+      "warmup_started_at": "2026-10-16T14:03:11.038428875+00:00",
+      "measurement_started_at": "2026-10-16T14:03:14.462820116+00:00",
+      "measurement_finished_at": "2026-10-16T14:03:35.264251677+00:00",
+      "warmup_acknowledged": 300
+    },
+    {
+      "attempt": "large-pass2-budget4194304-attempt1",
+      "warmup_started_at": "2026-10-16T14:03:36.106729641+00:00",
+      "measurement_started_at": "2026-10-16T14:03:39.276371709+00:00",
+      "measurement_finished_at": "2026-10-16T14:04:00.081384711+00:00",
+      "warmup_acknowledged": 300
+    }
+  ],
+  "limitations": [
+    "Exploratory 20-second runs, not a sustainable capacity ceiling or production recommendation.",
+    "The load driver shares host CPU/storage with the VMM; these results are not directly comparable with earlier Mac/SSH-path runs.",
+    "Payload sizes are padding bytes, not exact serialized event sizes; 256 KiB can hold only 3 of the large events.",
+    "ACK p99 excludes client scheduling delay; queue/recovery/rejection must be considered together.",
+    "Two-second RSS sampling can miss peaks; summed RSS is not whole-host memory consumption.",
+    "Device write deltas include the measured load, drain and sampled readback, but exclude previous warmup.",
+    "All measured attempts retained without retries or replacement."
+  ],
+  "cleanup": {
+    "vm_stopped": true,
+    "tap_removed": true,
+    "no_lab_mounts_remaining": true,
+    "prior_labs_preserved": true,
+    "existing_runner_services": "Unchanged and inactive",
+    "private_images_and_raw_artifacts": "Retained for review"
+  }
+}

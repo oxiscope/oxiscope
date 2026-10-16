@@ -1,0 +1,2164 @@
+{
+  "schema_version": 1,
+  "methodology": {
+    "comparison": "Each attempt retained separately; missing/failed reports remain visible. No pooled latency percentiles.",
+    "resources": "Guest snapshot bracket includes HTTP load, drain, sampled readback and collection overhead. Memory is sampled by guest epoch and stable server PID; transients may be missed.",
+    "disk": "Guest block-layer bytes, not physical host writes. Host cache and VMM memory are outside the guest memory limit.",
+    "verification": "Count reconciliation requires exclusive use; event readback samples only the first up to 100 ACK completions.",
+    "recovery": "drain_seconds starts after outstanding HTTP tasks and the after-load queue query complete; it is not time from the final scheduled send."
+  },
+  "cases": [
+    {
+      "name": "large-pass1-budget1048576-attempt1",
+      "settings": {
+        "profile": "large",
+        "pass": 1,
+        "index_batch_bytes": 1048576,
+        "index_delay_ms": 10,
+        "queue_max_bytes": 67108864,
+        "payload_padding_bytes": 65536,
+        "rate": 300,
+        "seconds": 20,
+        "warmup_rate": 100,
+        "warmup_seconds": 3
+      },
+      "attempt_status": "started\nwarmup_exit_status=0\nmeasurement_exit_status=0\naccounting_exit_status=0\ncompleted",
+      "parse_errors": [],
+      "report_status": "completed",
+      "warmup": {
+        "status": "completed",
+        "initial_queue": {
+          "indexed_events": 0,
+          "indexing_errors_since_start": 0,
+          "max_pending_bytes": 67108864,
+          "oldest_received_at": null,
+          "pending_bytes": 0,
+          "pending_events": 0,
+          "worker_alive": true
+        },
+        "final_queue": {
+          "indexed_events": 300,
+          "indexing_errors_since_start": 0,
+          "max_pending_bytes": 67108864,
+          "oldest_received_at": null,
+          "pending_bytes": 0,
+          "pending_events": 0,
+          "worker_alive": true
+        },
+        "drained": true,
+        "drain_seconds": 0.252323477,
+        "reconciliation": {
+          "indexed_delta": 300,
+          "acknowledged_matches_indexed_delta": true,
+          "assumption": "Exclusive client, no concurrent deletion or other indexing; count equality is not full-ID or payload verification."
+        },
+        "observed_queue_peak": {
+          "pending_events": 1,
+          "pending_bytes": 65667,
+          "scope": "Initial, after-load, final and successful periodic observations; transients may be missed."
+        },
+        "load": {
+          "acknowledged": 300,
+          "acknowledged_latency_ms": {
+            "max": 12.766931,
+            "p50": 4.7,
+            "p95": 9.1,
+            "p99": 11.2,
+            "resolution_ms": 0.1
+          },
+          "acknowledged_per_second": 99.96251302466979,
+          "all_response_latency_ms": {
+            "max": 12.766931,
+            "p50": 4.7,
+            "p95": 9.1,
+            "p99": 11.2,
+            "resolution_ms": 0.1
+          },
+          "ambiguous": 0,
+          "client_schedule_misses": 0,
+          "elapsed_seconds": 3.001125031,
+          "outcomes": {
+            "200_acknowledged": 300
+          },
+          "rejected": 0,
+          "scheduled": 300,
+          "sent": 300
+        }
+      },
+      "initial_queue": {
+        "indexed_events": 300,
+        "indexing_errors_since_start": 0,
+        "max_pending_bytes": 67108864,
+        "oldest_received_at": null,
+        "pending_bytes": 0,
+        "pending_events": 0,
+        "worker_alive": true
+      },
+      "final_queue": {
+        "indexed_events": 6019,
+        "indexing_errors_since_start": 0,
+        "max_pending_bytes": 67108864,
+        "oldest_received_at": null,
+        "pending_bytes": 0,
+        "pending_events": 0,
+        "worker_alive": true
+      },
+      "drained": true,
+      "drain_seconds": 0.252408877,
+      "reconciliation": {
+        "indexed_delta": 5719,
+        "acknowledged_matches_indexed_delta": true,
+        "assumption": "Exclusive client, no concurrent deletion or other indexing; count equality is not full-ID or payload verification."
+      },
+      "observed_queue_peak": {
+        "pending_events": 1006,
+        "pending_bytes": 66061002,
+        "scope": "Initial, after-load, final and successful periodic observations; transients may be missed."
+      },
+      "load": {
+        "acknowledged": 5719,
+        "acknowledged_latency_ms": {
+          "max": 613.530176,
+          "p50": 10,
+          "p95": 292.4,
+          "p99": 467.1,
+          "resolution_ms": 0.1
+        },
+        "acknowledged_per_second": 285.9283456599304,
+        "all_response_latency_ms": {
+          "max": 613.530176,
+          "p50": 10.8,
+          "p95": 287.5,
+          "p99": 462.1,
+          "resolution_ms": 0.1
+        },
+        "ambiguous": 0,
+        "client_schedule_misses": 47,
+        "elapsed_seconds": 20.001514669,
+        "outcomes": {
+          "503": 234,
+          "200_acknowledged": 5719
+        },
+        "rejected": 234,
+        "scheduled": 6000,
+        "sent": 5953
+      },
+      "verification": {
+        "sampled": 100,
+        "scope": "first up to 100 acknowledged completions; no crash injected",
+        "verified": 100
+      },
+      "initial_indexed_matches_warmup": true,
+      "resources": {
+        "snapshot_start_epoch": 1792159310,
+        "snapshot_end_epoch": 1792159331,
+        "snapshot_seconds": 21,
+        "guest_cpu_percent": {
+          "busy_excluding_iowait_and_steal": 23.231309583542398,
+          "iowait": 56.84897139989965,
+          "steal": 0,
+          "idle": 19.919719016557952
+        },
+        "process_cpu": {
+          "oxiscope": {
+            "matched_processes": 1,
+            "complete_pid_set": true,
+            "percent_of_one_core": 18.523809523809526
+          }
+        },
+        "data_device_io": {
+          "read_bytes": 100950016,
+          "written_bytes": 1476972544
+        },
+        "sampled_memory": {
+          "validation": {
+            "stable_server_identity": true,
+            "server_pid": 2427,
+            "excluded_boundary_samples": 1,
+            "excluded_identity_samples": 0,
+            "unexpected_proxy_names": [],
+            "unexpected_proxy_samples": 0
+          },
+          "samples": 10,
+          "peak_server_rss_mib": 45.9609375,
+          "peak_nginx_rss_mib": 0,
+          "peak_caddy_rss_mib": 0,
+          "peak_summed_process_rss_mib": 45.9609375,
+          "min_guest_available_mib": 164.84765625
+        }
+      }
+    },
+    {
+      "name": "large-pass1-budget262144-attempt1",
+      "settings": {
+        "profile": "large",
+        "pass": 1,
+        "index_batch_bytes": 262144,
+        "index_delay_ms": 10,
+        "queue_max_bytes": 67108864,
+        "payload_padding_bytes": 65536,
+        "rate": 300,
+        "seconds": 20,
+        "warmup_rate": 100,
+        "warmup_seconds": 3
+      },
+      "attempt_status": "started\nwarmup_exit_status=0\nmeasurement_exit_status=0\naccounting_exit_status=0\ncompleted",
+      "parse_errors": [],
+      "report_status": "completed",
+      "warmup": {
+        "status": "completed",
+        "initial_queue": {
+          "indexed_events": 0,
+          "indexing_errors_since_start": 0,
+          "max_pending_bytes": 67108864,
+          "oldest_received_at": null,
+          "pending_bytes": 0,
+          "pending_events": 0,
+          "worker_alive": true
+        },
+        "final_queue": {
+          "indexed_events": 300,
+          "indexing_errors_since_start": 0,
+          "max_pending_bytes": 67108864,
+          "oldest_received_at": null,
+          "pending_bytes": 0,
+          "pending_events": 0,
+          "worker_alive": true
+        },
+        "drained": true,
+        "drain_seconds": 0.000174615,
+        "reconciliation": {
+          "indexed_delta": 300,
+          "acknowledged_matches_indexed_delta": true,
+          "assumption": "Exclusive client, no concurrent deletion or other indexing; count equality is not full-ID or payload verification."
+        },
+        "observed_queue_peak": {
+          "pending_events": 1,
+          "pending_bytes": 65667,
+          "scope": "Initial, after-load, final and successful periodic observations; transients may be missed."
+        },
+        "load": {
+          "acknowledged": 300,
+          "acknowledged_latency_ms": {
+            "max": 14.364105,
+            "p50": 4.8,
+            "p95": 8.6,
+            "p99": 13,
+            "resolution_ms": 0.1
+          },
+          "acknowledged_per_second": 99.96544867539978,
+          "all_response_latency_ms": {
+            "max": 14.364105,
+            "p50": 4.8,
+            "p95": 8.6,
+            "p99": 13,
+            "resolution_ms": 0.1
+          },
+          "ambiguous": 0,
+          "client_schedule_misses": 0,
+          "elapsed_seconds": 3.001036898,
+          "outcomes": {
+            "200_acknowledged": 300
+          },
+          "rejected": 0,
+          "scheduled": 300,
+          "sent": 300
+        }
+      },
+      "initial_queue": {
+        "indexed_events": 300,
+        "indexing_errors_since_start": 0,
+        "max_pending_bytes": 67108864,
+        "oldest_received_at": null,
+        "pending_bytes": 0,
+        "pending_events": 0,
+        "worker_alive": true
+      },
+      "final_queue": {
+        "indexed_events": 4049,
+        "indexing_errors_since_start": 0,
+        "max_pending_bytes": 67108864,
+        "oldest_received_at": null,
+        "pending_bytes": 0,
+        "pending_events": 0,
+        "worker_alive": true
+      },
+      "drained": true,
+      "drain_seconds": 5.034625422,
+      "reconciliation": {
+        "indexed_delta": 3749,
+        "acknowledged_matches_indexed_delta": true,
+        "assumption": "Exclusive client, no concurrent deletion or other indexing; count equality is not full-ID or payload verification."
+      },
+      "observed_queue_peak": {
+        "pending_events": 1021,
+        "pending_bytes": 67046007,
+        "scope": "Initial, after-load, final and successful periodic observations; transients may be missed."
+      },
+      "load": {
+        "acknowledged": 3749,
+        "acknowledged_latency_ms": {
+          "max": 452.71960900000005,
+          "p50": 6.7,
+          "p95": 252.7,
+          "p99": 382,
+          "resolution_ms": 0.1
+        },
+        "acknowledged_per_second": 187.4344351633524,
+        "all_response_latency_ms": {
+          "max": 452.71960900000005,
+          "p50": 7.5,
+          "p95": 189.3,
+          "p99": 357.2,
+          "resolution_ms": 0.1
+        },
+        "ambiguous": 0,
+        "client_schedule_misses": 8,
+        "elapsed_seconds": 20.00166083,
+        "outcomes": {
+          "503": 2243,
+          "200_acknowledged": 3749
+        },
+        "rejected": 2243,
+        "scheduled": 6000,
+        "sent": 5992
+      },
+      "verification": {
+        "sampled": 100,
+        "scope": "first up to 100 acknowledged completions; no crash injected",
+        "verified": 100
+      },
+      "initial_indexed_matches_warmup": true,
+      "resources": {
+        "snapshot_start_epoch": 1792159335,
+        "snapshot_end_epoch": 1792159360,
+        "snapshot_seconds": 25,
+        "guest_cpu_percent": {
+          "busy_excluding_iowait_and_steal": 16.186161449752884,
+          "iowait": 49.05271828665568,
+          "steal": 0.04118616144975289,
+          "idle": 34.71993410214168
+        },
+        "process_cpu": {
+          "oxiscope": {
+            "matched_processes": 1,
+            "complete_pid_set": true,
+            "percent_of_one_core": 14.279999999999998
+          }
+        },
+        "data_device_io": {
+          "read_bytes": 183554048,
+          "written_bytes": 1170862080
+        },
+        "sampled_memory": {
+          "validation": {
+            "stable_server_identity": true,
+            "server_pid": 2697,
+            "excluded_boundary_samples": 0,
+            "excluded_identity_samples": 0,
+            "unexpected_proxy_names": [],
+            "unexpected_proxy_samples": 0
+          },
+          "samples": 12,
+          "peak_server_rss_mib": 41.64453125,
+          "peak_nginx_rss_mib": 0,
+          "peak_caddy_rss_mib": 0,
+          "peak_summed_process_rss_mib": 41.64453125,
+          "min_guest_available_mib": 169.2578125
+        }
+      }
+    },
+    {
+      "name": "large-pass1-budget4194304-attempt1",
+      "settings": {
+        "profile": "large",
+        "pass": 1,
+        "index_batch_bytes": 4194304,
+        "index_delay_ms": 10,
+        "queue_max_bytes": 67108864,
+        "payload_padding_bytes": 65536,
+        "rate": 300,
+        "seconds": 20,
+        "warmup_rate": 100,
+        "warmup_seconds": 3
+      },
+      "attempt_status": "started\nwarmup_exit_status=0\nmeasurement_exit_status=0\naccounting_exit_status=0\ncompleted",
+      "parse_errors": [],
+      "report_status": "completed",
+      "warmup": {
+        "status": "completed",
+        "initial_queue": {
+          "indexed_events": 0,
+          "indexing_errors_since_start": 0,
+          "max_pending_bytes": 67108864,
+          "oldest_received_at": null,
+          "pending_bytes": 0,
+          "pending_events": 0,
+          "worker_alive": true
+        },
+        "final_queue": {
+          "indexed_events": 300,
+          "indexing_errors_since_start": 0,
+          "max_pending_bytes": 67108864,
+          "oldest_received_at": null,
+          "pending_bytes": 0,
+          "pending_events": 0,
+          "worker_alive": true
+        },
+        "drained": true,
+        "drain_seconds": 0.252378549,
+        "reconciliation": {
+          "indexed_delta": 300,
+          "acknowledged_matches_indexed_delta": true,
+          "assumption": "Exclusive client, no concurrent deletion or other indexing; count equality is not full-ID or payload verification."
+        },
+        "observed_queue_peak": {
+          "pending_events": 2,
+          "pending_bytes": 131334,
+          "scope": "Initial, after-load, final and successful periodic observations; transients may be missed."
+        },
+        "load": {
+          "acknowledged": 300,
+          "acknowledged_latency_ms": {
+            "max": 141.973674,
+            "p50": 4.8,
+            "p95": 85.4,
+            "p99": 122.5,
+            "resolution_ms": 0.1
+          },
+          "acknowledged_per_second": 96.96032042484848,
+          "all_response_latency_ms": {
+            "max": 141.973674,
+            "p50": 4.8,
+            "p95": 85.4,
+            "p99": 122.5,
+            "resolution_ms": 0.1
+          },
+          "ambiguous": 0,
+          "client_schedule_misses": 0,
+          "elapsed_seconds": 3.094049181,
+          "outcomes": {
+            "200_acknowledged": 300
+          },
+          "rejected": 0,
+          "scheduled": 300,
+          "sent": 300
+        }
+      },
+      "initial_queue": {
+        "indexed_events": 300,
+        "indexing_errors_since_start": 0,
+        "max_pending_bytes": 67108864,
+        "oldest_received_at": null,
+        "pending_bytes": 0,
+        "pending_events": 0,
+        "worker_alive": true
+      },
+      "final_queue": {
+        "indexed_events": 5831,
+        "indexing_errors_since_start": 0,
+        "max_pending_bytes": 67108864,
+        "oldest_received_at": null,
+        "pending_bytes": 0,
+        "pending_events": 0,
+        "worker_alive": true
+      },
+      "drained": true,
+      "drain_seconds": 0.252048085,
+      "reconciliation": {
+        "indexed_delta": 5531,
+        "acknowledged_matches_indexed_delta": true,
+        "assumption": "Exclusive client, no concurrent deletion or other indexing; count equality is not full-ID or payload verification."
+      },
+      "observed_queue_peak": {
+        "pending_events": 71,
+        "pending_bytes": 4662357,
+        "scope": "Initial, after-load, final and successful periodic observations; transients may be missed."
+      },
+      "load": {
+        "acknowledged": 5531,
+        "acknowledged_latency_ms": {
+          "max": 684.355998,
+          "p50": 7.9,
+          "p95": 545.8,
+          "p99": 624.7,
+          "resolution_ms": 0.1
+        },
+        "acknowledged_per_second": 276.49391996861067,
+        "all_response_latency_ms": {
+          "max": 684.355998,
+          "p50": 7.9,
+          "p95": 545.8,
+          "p99": 624.7,
+          "resolution_ms": 0.1
+        },
+        "ambiguous": 0,
+        "client_schedule_misses": 469,
+        "elapsed_seconds": 20.004056511,
+        "outcomes": {
+          "200_acknowledged": 5531
+        },
+        "rejected": 0,
+        "scheduled": 6000,
+        "sent": 5531
+      },
+      "verification": {
+        "sampled": 100,
+        "scope": "first up to 100 acknowledged completions; no crash injected",
+        "verified": 100
+      },
+      "initial_indexed_matches_warmup": true,
+      "resources": {
+        "snapshot_start_epoch": 1792159286,
+        "snapshot_end_epoch": 1792159306,
+        "snapshot_seconds": 20,
+        "guest_cpu_percent": {
+          "busy_excluding_iowait_and_steal": 21.24248496993988,
+          "iowait": 56.1122244488978,
+          "steal": 0.0501002004008016,
+          "idle": 22.595190380761522
+        },
+        "process_cpu": {
+          "oxiscope": {
+            "matched_processes": 1,
+            "complete_pid_set": true,
+            "percent_of_one_core": 17.8
+          }
+        },
+        "data_device_io": {
+          "read_bytes": 6500352,
+          "written_bytes": 1353646080
+        },
+        "sampled_memory": {
+          "validation": {
+            "stable_server_identity": true,
+            "server_pid": 2155,
+            "excluded_boundary_samples": 2,
+            "excluded_identity_samples": 0,
+            "unexpected_proxy_names": [],
+            "unexpected_proxy_samples": 0
+          },
+          "samples": 9,
+          "peak_server_rss_mib": 51.3828125,
+          "peak_nginx_rss_mib": 0,
+          "peak_caddy_rss_mib": 0,
+          "peak_summed_process_rss_mib": 51.3828125,
+          "min_guest_available_mib": 158.2265625
+        }
+      }
+    },
+    {
+      "name": "large-pass2-budget1048576-attempt1",
+      "settings": {
+        "profile": "large",
+        "pass": 2,
+        "index_batch_bytes": 1048576,
+        "index_delay_ms": 10,
+        "queue_max_bytes": 67108864,
+        "payload_padding_bytes": 65536,
+        "rate": 300,
+        "seconds": 20,
+        "warmup_rate": 100,
+        "warmup_seconds": 3
+      },
+      "attempt_status": "started\nwarmup_exit_status=0\nmeasurement_exit_status=0\naccounting_exit_status=0\ncompleted",
+      "parse_errors": [],
+      "report_status": "completed",
+      "warmup": {
+        "status": "completed",
+        "initial_queue": {
+          "indexed_events": 0,
+          "indexing_errors_since_start": 0,
+          "max_pending_bytes": 67108864,
+          "oldest_received_at": null,
+          "pending_bytes": 0,
+          "pending_events": 0,
+          "worker_alive": true
+        },
+        "final_queue": {
+          "indexed_events": 300,
+          "indexing_errors_since_start": 0,
+          "max_pending_bytes": 67108864,
+          "oldest_received_at": null,
+          "pending_bytes": 0,
+          "pending_events": 0,
+          "worker_alive": true
+        },
+        "drained": true,
+        "drain_seconds": 0.252635128,
+        "reconciliation": {
+          "indexed_delta": 300,
+          "acknowledged_matches_indexed_delta": true,
+          "assumption": "Exclusive client, no concurrent deletion or other indexing; count equality is not full-ID or payload verification."
+        },
+        "observed_queue_peak": {
+          "pending_events": 1,
+          "pending_bytes": 65667,
+          "scope": "Initial, after-load, final and successful periodic observations; transients may be missed."
+        },
+        "load": {
+          "acknowledged": 300,
+          "acknowledged_latency_ms": {
+            "max": 15.258951,
+            "p50": 4.7,
+            "p95": 9.1,
+            "p99": 12.5,
+            "resolution_ms": 0.1
+          },
+          "acknowledged_per_second": 99.9828634704431,
+          "all_response_latency_ms": {
+            "max": 15.258951,
+            "p50": 4.7,
+            "p95": 9.1,
+            "p99": 12.5,
+            "resolution_ms": 0.1
+          },
+          "ambiguous": 0,
+          "client_schedule_misses": 0,
+          "elapsed_seconds": 3.000514184,
+          "outcomes": {
+            "200_acknowledged": 300
+          },
+          "rejected": 0,
+          "scheduled": 300,
+          "sent": 300
+        }
+      },
+      "initial_queue": {
+        "indexed_events": 300,
+        "indexing_errors_since_start": 0,
+        "max_pending_bytes": 67108864,
+        "oldest_received_at": null,
+        "pending_bytes": 0,
+        "pending_events": 0,
+        "worker_alive": true
+      },
+      "final_queue": {
+        "indexed_events": 5935,
+        "indexing_errors_since_start": 0,
+        "max_pending_bytes": 67108864,
+        "oldest_received_at": null,
+        "pending_bytes": 0,
+        "pending_events": 0,
+        "worker_alive": true
+      },
+      "drained": true,
+      "drain_seconds": 0.755131125,
+      "reconciliation": {
+        "indexed_delta": 5635,
+        "acknowledged_matches_indexed_delta": true,
+        "assumption": "Exclusive client, no concurrent deletion or other indexing; count equality is not full-ID or payload verification."
+      },
+      "observed_queue_peak": {
+        "pending_events": 1006,
+        "pending_bytes": 66061002,
+        "scope": "Initial, after-load, final and successful periodic observations; transients may be missed."
+      },
+      "load": {
+        "acknowledged": 5635,
+        "acknowledged_latency_ms": {
+          "max": 542.9178300000001,
+          "p50": 9.1,
+          "p95": 329.5,
+          "p99": 418.8,
+          "resolution_ms": 0.1
+        },
+        "acknowledged_per_second": 281.6460355060331,
+        "all_response_latency_ms": {
+          "max": 542.9178300000001,
+          "p50": 9.9,
+          "p95": 323.6,
+          "p99": 416.4,
+          "resolution_ms": 0.1
+        },
+        "ambiguous": 0,
+        "client_schedule_misses": 36,
+        "elapsed_seconds": 20.007382635,
+        "outcomes": {
+          "503": 329,
+          "200_acknowledged": 5635
+        },
+        "rejected": 329,
+        "scheduled": 6000,
+        "sent": 5964
+      },
+      "verification": {
+        "sampled": 100,
+        "scope": "first up to 100 acknowledged completions; no crash injected",
+        "verified": 100
+      },
+      "initial_indexed_matches_warmup": true,
+      "resources": {
+        "snapshot_start_epoch": 1792159393,
+        "snapshot_end_epoch": 1792159414,
+        "snapshot_seconds": 21,
+        "guest_cpu_percent": {
+          "busy_excluding_iowait_and_steal": 23.503861003861005,
+          "iowait": 55.839768339768334,
+          "steal": 0.04826254826254826,
+          "idle": 20.60810810810811
+        },
+        "process_cpu": {
+          "oxiscope": {
+            "matched_processes": 1,
+            "complete_pid_set": true,
+            "percent_of_one_core": 18.047619047619047
+          }
+        },
+        "data_device_io": {
+          "read_bytes": 123084800,
+          "written_bytes": 1442131968
+        },
+        "sampled_memory": {
+          "validation": {
+            "stable_server_identity": true,
+            "server_pid": 3325,
+            "excluded_boundary_samples": 2,
+            "excluded_identity_samples": 0,
+            "unexpected_proxy_names": [],
+            "unexpected_proxy_samples": 0
+          },
+          "samples": 9,
+          "peak_server_rss_mib": 47.4296875,
+          "peak_nginx_rss_mib": 0,
+          "peak_caddy_rss_mib": 0,
+          "peak_summed_process_rss_mib": 47.4296875,
+          "min_guest_available_mib": 162.89453125
+        }
+      }
+    },
+    {
+      "name": "large-pass2-budget262144-attempt1",
+      "settings": {
+        "profile": "large",
+        "pass": 2,
+        "index_batch_bytes": 262144,
+        "index_delay_ms": 10,
+        "queue_max_bytes": 67108864,
+        "payload_padding_bytes": 65536,
+        "rate": 300,
+        "seconds": 20,
+        "warmup_rate": 100,
+        "warmup_seconds": 3
+      },
+      "attempt_status": "started\nwarmup_exit_status=0\nmeasurement_exit_status=0\naccounting_exit_status=0\ncompleted",
+      "parse_errors": [],
+      "report_status": "completed",
+      "warmup": {
+        "status": "completed",
+        "initial_queue": {
+          "indexed_events": 0,
+          "indexing_errors_since_start": 0,
+          "max_pending_bytes": 67108864,
+          "oldest_received_at": null,
+          "pending_bytes": 0,
+          "pending_events": 0,
+          "worker_alive": true
+        },
+        "final_queue": {
+          "indexed_events": 300,
+          "indexing_errors_since_start": 0,
+          "max_pending_bytes": 67108864,
+          "oldest_received_at": null,
+          "pending_bytes": 0,
+          "pending_events": 0,
+          "worker_alive": true
+        },
+        "drained": true,
+        "drain_seconds": 0.000204872,
+        "reconciliation": {
+          "indexed_delta": 300,
+          "acknowledged_matches_indexed_delta": true,
+          "assumption": "Exclusive client, no concurrent deletion or other indexing; count equality is not full-ID or payload verification."
+        },
+        "observed_queue_peak": {
+          "pending_events": 1,
+          "pending_bytes": 65667,
+          "scope": "Initial, after-load, final and successful periodic observations; transients may be missed."
+        },
+        "load": {
+          "acknowledged": 300,
+          "acknowledged_latency_ms": {
+            "max": 16.211515,
+            "p50": 4.7,
+            "p95": 9.5,
+            "p99": 11.9,
+            "resolution_ms": 0.1
+          },
+          "acknowledged_per_second": 99.97348806402479,
+          "all_response_latency_ms": {
+            "max": 16.211515,
+            "p50": 4.7,
+            "p95": 9.5,
+            "p99": 11.9,
+            "resolution_ms": 0.1
+          },
+          "ambiguous": 0,
+          "client_schedule_misses": 0,
+          "elapsed_seconds": 3.000795569,
+          "outcomes": {
+            "200_acknowledged": 300
+          },
+          "rejected": 0,
+          "scheduled": 300,
+          "sent": 300
+        }
+      },
+      "initial_queue": {
+        "indexed_events": 300,
+        "indexing_errors_since_start": 0,
+        "max_pending_bytes": 67108864,
+        "oldest_received_at": null,
+        "pending_bytes": 0,
+        "pending_events": 0,
+        "worker_alive": true
+      },
+      "final_queue": {
+        "indexed_events": 4038,
+        "indexing_errors_since_start": 0,
+        "max_pending_bytes": 67108864,
+        "oldest_received_at": null,
+        "pending_bytes": 0,
+        "pending_events": 0,
+        "worker_alive": true
+      },
+      "drained": true,
+      "drain_seconds": 5.03532791,
+      "reconciliation": {
+        "indexed_delta": 3738,
+        "acknowledged_matches_indexed_delta": true,
+        "assumption": "Exclusive client, no concurrent deletion or other indexing; count equality is not full-ID or payload verification."
+      },
+      "observed_queue_peak": {
+        "pending_events": 1021,
+        "pending_bytes": 67046007,
+        "scope": "Initial, after-load, final and successful periodic observations; transients may be missed."
+      },
+      "load": {
+        "acknowledged": 3738,
+        "acknowledged_latency_ms": {
+          "max": 258.13244299999997,
+          "p50": 6.3,
+          "p95": 137,
+          "p99": 213.5,
+          "resolution_ms": 0.1
+        },
+        "acknowledged_per_second": 186.75669531266163,
+        "all_response_latency_ms": {
+          "max": 258.13244299999997,
+          "p50": 7.5,
+          "p95": 138.1,
+          "p99": 199.7,
+          "resolution_ms": 0.1
+        },
+        "ambiguous": 0,
+        "client_schedule_misses": 0,
+        "elapsed_seconds": 20.015346672,
+        "outcomes": {
+          "503": 2262,
+          "200_acknowledged": 3738
+        },
+        "rejected": 2262,
+        "scheduled": 6000,
+        "sent": 6000
+      },
+      "verification": {
+        "sampled": 100,
+        "scope": "first up to 100 acknowledged completions; no crash injected",
+        "verified": 100
+      },
+      "initial_indexed_matches_warmup": true,
+      "resources": {
+        "snapshot_start_epoch": 1792159364,
+        "snapshot_end_epoch": 1792159389,
+        "snapshot_seconds": 25,
+        "guest_cpu_percent": {
+          "busy_excluding_iowait_and_steal": 15.912828947368421,
+          "iowait": 49.46546052631579,
+          "steal": 0.041118421052631575,
+          "idle": 34.58059210526316
+        },
+        "process_cpu": {
+          "oxiscope": {
+            "matched_processes": 1,
+            "complete_pid_set": true,
+            "percent_of_one_core": 14.16
+          }
+        },
+        "data_device_io": {
+          "read_bytes": 130207744,
+          "written_bytes": 1174421504
+        },
+        "sampled_memory": {
+          "validation": {
+            "stable_server_identity": true,
+            "server_pid": 3002,
+            "excluded_boundary_samples": 1,
+            "excluded_identity_samples": 0,
+            "unexpected_proxy_names": [],
+            "unexpected_proxy_samples": 0
+          },
+          "samples": 12,
+          "peak_server_rss_mib": 35.3359375,
+          "peak_nginx_rss_mib": 0,
+          "peak_caddy_rss_mib": 0,
+          "peak_summed_process_rss_mib": 35.3359375,
+          "min_guest_available_mib": 176.07421875
+        }
+      }
+    },
+    {
+      "name": "large-pass2-budget4194304-attempt1",
+      "settings": {
+        "profile": "large",
+        "pass": 2,
+        "index_batch_bytes": 4194304,
+        "index_delay_ms": 10,
+        "queue_max_bytes": 67108864,
+        "payload_padding_bytes": 65536,
+        "rate": 300,
+        "seconds": 20,
+        "warmup_rate": 100,
+        "warmup_seconds": 3
+      },
+      "attempt_status": "started\nwarmup_exit_status=0\nmeasurement_exit_status=0\naccounting_exit_status=0\ncompleted",
+      "parse_errors": [],
+      "report_status": "completed",
+      "warmup": {
+        "status": "completed",
+        "initial_queue": {
+          "indexed_events": 0,
+          "indexing_errors_since_start": 0,
+          "max_pending_bytes": 67108864,
+          "oldest_received_at": null,
+          "pending_bytes": 0,
+          "pending_events": 0,
+          "worker_alive": true
+        },
+        "final_queue": {
+          "indexed_events": 300,
+          "indexing_errors_since_start": 0,
+          "max_pending_bytes": 67108864,
+          "oldest_received_at": null,
+          "pending_bytes": 0,
+          "pending_events": 0,
+          "worker_alive": true
+        },
+        "drained": true,
+        "drain_seconds": 0.000169516,
+        "reconciliation": {
+          "indexed_delta": 300,
+          "acknowledged_matches_indexed_delta": true,
+          "assumption": "Exclusive client, no concurrent deletion or other indexing; count equality is not full-ID or payload verification."
+        },
+        "observed_queue_peak": {
+          "pending_events": 1,
+          "pending_bytes": 65667,
+          "scope": "Initial, after-load, final and successful periodic observations; transients may be missed."
+        },
+        "load": {
+          "acknowledged": 300,
+          "acknowledged_latency_ms": {
+            "max": 13.979659999999999,
+            "p50": 4.7,
+            "p95": 8.9,
+            "p99": 11.6,
+            "resolution_ms": 0.1
+          },
+          "acknowledged_per_second": 99.97741976648767,
+          "all_response_latency_ms": {
+            "max": 13.979659999999999,
+            "p50": 4.7,
+            "p95": 8.9,
+            "p99": 11.6,
+            "resolution_ms": 0.1
+          },
+          "ambiguous": 0,
+          "client_schedule_misses": 0,
+          "elapsed_seconds": 3.00067756,
+          "outcomes": {
+            "200_acknowledged": 300
+          },
+          "rejected": 0,
+          "scheduled": 300,
+          "sent": 300
+        }
+      },
+      "initial_queue": {
+        "indexed_events": 300,
+        "indexing_errors_since_start": 0,
+        "max_pending_bytes": 67108864,
+        "oldest_received_at": null,
+        "pending_bytes": 0,
+        "pending_events": 0,
+        "worker_alive": true
+      },
+      "final_queue": {
+        "indexed_events": 6110,
+        "indexing_errors_since_start": 0,
+        "max_pending_bytes": 67108864,
+        "oldest_received_at": null,
+        "pending_bytes": 0,
+        "pending_events": 0,
+        "worker_alive": true
+      },
+      "drained": true,
+      "drain_seconds": 0.25223924,
+      "reconciliation": {
+        "indexed_delta": 5810,
+        "acknowledged_matches_indexed_delta": true,
+        "assumption": "Exclusive client, no concurrent deletion or other indexing; count equality is not full-ID or payload verification."
+      },
+      "observed_queue_peak": {
+        "pending_events": 73,
+        "pending_bytes": 4793691,
+        "scope": "Initial, after-load, final and successful periodic observations; transients may be missed."
+      },
+      "load": {
+        "acknowledged": 5810,
+        "acknowledged_latency_ms": {
+          "max": 647.3429619999999,
+          "p50": 8.2,
+          "p95": 486.8,
+          "p99": 580.7,
+          "resolution_ms": 0.1
+        },
+        "acknowledged_per_second": 283.14930269721845,
+        "all_response_latency_ms": {
+          "max": 647.3429619999999,
+          "p50": 8.2,
+          "p95": 486.8,
+          "p99": 580.7,
+          "resolution_ms": 0.1
+        },
+        "ambiguous": 0,
+        "client_schedule_misses": 190,
+        "elapsed_seconds": 20.519209988,
+        "outcomes": {
+          "200_acknowledged": 5810
+        },
+        "rejected": 0,
+        "scheduled": 6000,
+        "sent": 5810
+      },
+      "verification": {
+        "sampled": 100,
+        "scope": "first up to 100 acknowledged completions; no crash injected",
+        "verified": 100
+      },
+      "initial_indexed_matches_warmup": true,
+      "resources": {
+        "snapshot_start_epoch": 1792159418,
+        "snapshot_end_epoch": 1792159439,
+        "snapshot_seconds": 21,
+        "guest_cpu_percent": {
+          "busy_excluding_iowait_and_steal": 20.14851485148515,
+          "iowait": 57.37623762376237,
+          "steal": 0.04950495049504951,
+          "idle": 22.425742574257427
+        },
+        "process_cpu": {
+          "oxiscope": {
+            "matched_processes": 1,
+            "complete_pid_set": true,
+            "percent_of_one_core": 17.285714285714285
+          }
+        },
+        "data_device_io": {
+          "read_bytes": 11300864,
+          "written_bytes": 1376845824
+        },
+        "sampled_memory": {
+          "validation": {
+            "stable_server_identity": true,
+            "server_pid": 3595,
+            "excluded_boundary_samples": 1,
+            "excluded_identity_samples": 0,
+            "unexpected_proxy_names": [],
+            "unexpected_proxy_samples": 0
+          },
+          "samples": 10,
+          "peak_server_rss_mib": 53.109375,
+          "peak_nginx_rss_mib": 0,
+          "peak_caddy_rss_mib": 0,
+          "peak_summed_process_rss_mib": 53.109375,
+          "min_guest_available_mib": 157.05859375
+        }
+      }
+    },
+    {
+      "name": "small-pass1-budget1048576-attempt1",
+      "settings": {
+        "profile": "small",
+        "pass": 1,
+        "index_batch_bytes": 1048576,
+        "index_delay_ms": 10,
+        "queue_max_bytes": 67108864,
+        "payload_padding_bytes": 1024,
+        "rate": 5000,
+        "seconds": 20,
+        "warmup_rate": 1000,
+        "warmup_seconds": 3
+      },
+      "attempt_status": "started\nwarmup_exit_status=0\nmeasurement_exit_status=0\naccounting_exit_status=0\ncompleted",
+      "parse_errors": [],
+      "report_status": "completed",
+      "warmup": {
+        "status": "completed",
+        "initial_queue": {
+          "indexed_events": 0,
+          "indexing_errors_since_start": 0,
+          "max_pending_bytes": 67108864,
+          "oldest_received_at": null,
+          "pending_bytes": 0,
+          "pending_events": 0,
+          "worker_alive": true
+        },
+        "final_queue": {
+          "indexed_events": 3000,
+          "indexing_errors_since_start": 0,
+          "max_pending_bytes": 67108864,
+          "oldest_received_at": null,
+          "pending_bytes": 0,
+          "pending_events": 0,
+          "worker_alive": true
+        },
+        "drained": true,
+        "drain_seconds": 0.252211549,
+        "reconciliation": {
+          "indexed_delta": 3000,
+          "acknowledged_matches_indexed_delta": true,
+          "assumption": "Exclusive client, no concurrent deletion or other indexing; count equality is not full-ID or payload verification."
+        },
+        "observed_queue_peak": {
+          "pending_events": 11,
+          "pending_bytes": 12705,
+          "scope": "Initial, after-load, final and successful periodic observations; transients may be missed."
+        },
+        "load": {
+          "acknowledged": 3000,
+          "acknowledged_latency_ms": {
+            "max": 14.805126,
+            "p50": 5.4,
+            "p95": 8.8,
+            "p99": 12,
+            "resolution_ms": 0.1
+          },
+          "acknowledged_per_second": 997.2621189057012,
+          "all_response_latency_ms": {
+            "max": 14.805126,
+            "p50": 5.4,
+            "p95": 8.8,
+            "p99": 12,
+            "resolution_ms": 0.1
+          },
+          "ambiguous": 0,
+          "client_schedule_misses": 0,
+          "elapsed_seconds": 3.008236193,
+          "outcomes": {
+            "200_acknowledged": 3000
+          },
+          "rejected": 0,
+          "scheduled": 3000,
+          "sent": 3000
+        }
+      },
+      "initial_queue": {
+        "indexed_events": 3000,
+        "indexing_errors_since_start": 0,
+        "max_pending_bytes": 67108864,
+        "oldest_received_at": null,
+        "pending_bytes": 0,
+        "pending_events": 0,
+        "worker_alive": true
+      },
+      "final_queue": {
+        "indexed_events": 85106,
+        "indexing_errors_since_start": 0,
+        "max_pending_bytes": 67108864,
+        "oldest_received_at": null,
+        "pending_bytes": 0,
+        "pending_events": 0,
+        "worker_alive": true
+      },
+      "drained": true,
+      "drain_seconds": 0.001327722,
+      "reconciliation": {
+        "indexed_delta": 82106,
+        "acknowledged_matches_indexed_delta": true,
+        "assumption": "Exclusive client, no concurrent deletion or other indexing; count equality is not full-ID or payload verification."
+      },
+      "observed_queue_peak": {
+        "pending_events": 127,
+        "pending_bytes": 146685,
+        "scope": "Initial, after-load, final and successful periodic observations; transients may be missed."
+      },
+      "load": {
+        "acknowledged": 82106,
+        "acknowledged_latency_ms": {
+          "max": 227.155847,
+          "p50": 7,
+          "p95": 65.6,
+          "p99": 145.3,
+          "resolution_ms": 0.1
+        },
+        "acknowledged_per_second": 4076.706764336338,
+        "all_response_latency_ms": {
+          "max": 227.155847,
+          "p50": 7,
+          "p95": 65.6,
+          "p99": 145.3,
+          "resolution_ms": 0.1
+        },
+        "ambiguous": 0,
+        "client_schedule_misses": 17894,
+        "elapsed_seconds": 20.140276146,
+        "outcomes": {
+          "200_acknowledged": 82106
+        },
+        "rejected": 0,
+        "scheduled": 100000,
+        "sent": 82106
+      },
+      "verification": {
+        "sampled": 100,
+        "scope": "first up to 100 acknowledged completions; no crash injected",
+        "verified": 100
+      },
+      "initial_indexed_matches_warmup": true,
+      "resources": {
+        "snapshot_start_epoch": 1792159164,
+        "snapshot_end_epoch": 1792159184,
+        "snapshot_seconds": 20,
+        "guest_cpu_percent": {
+          "busy_excluding_iowait_and_steal": 37.71186440677966,
+          "iowait": 51.006355932203384,
+          "steal": 0.05296610169491525,
+          "idle": 11.228813559322035
+        },
+        "process_cpu": {
+          "oxiscope": {
+            "matched_processes": 1,
+            "complete_pid_set": true,
+            "percent_of_one_core": 36.8
+          }
+        },
+        "data_device_io": {
+          "read_bytes": 237568,
+          "written_bytes": 588787712
+        },
+        "sampled_memory": {
+          "validation": {
+            "stable_server_identity": true,
+            "server_pid": 804,
+            "excluded_boundary_samples": 1,
+            "excluded_identity_samples": 0,
+            "unexpected_proxy_names": [],
+            "unexpected_proxy_samples": 0
+          },
+          "samples": 9,
+          "peak_server_rss_mib": 22.3359375,
+          "peak_nginx_rss_mib": 0,
+          "peak_caddy_rss_mib": 0,
+          "peak_summed_process_rss_mib": 22.3359375,
+          "min_guest_available_mib": 190.0859375
+        }
+      }
+    },
+    {
+      "name": "small-pass1-budget262144-attempt1",
+      "settings": {
+        "profile": "small",
+        "pass": 1,
+        "index_batch_bytes": 262144,
+        "index_delay_ms": 10,
+        "queue_max_bytes": 67108864,
+        "payload_padding_bytes": 1024,
+        "rate": 5000,
+        "seconds": 20,
+        "warmup_rate": 1000,
+        "warmup_seconds": 3
+      },
+      "attempt_status": "started\nwarmup_exit_status=0\nmeasurement_exit_status=0\naccounting_exit_status=0\ncompleted",
+      "parse_errors": [],
+      "report_status": "completed",
+      "warmup": {
+        "status": "completed",
+        "initial_queue": {
+          "indexed_events": 0,
+          "indexing_errors_since_start": 0,
+          "max_pending_bytes": 67108864,
+          "oldest_received_at": null,
+          "pending_bytes": 0,
+          "pending_events": 0,
+          "worker_alive": true
+        },
+        "final_queue": {
+          "indexed_events": 2885,
+          "indexing_errors_since_start": 0,
+          "max_pending_bytes": 67108864,
+          "oldest_received_at": null,
+          "pending_bytes": 0,
+          "pending_events": 0,
+          "worker_alive": true
+        },
+        "drained": true,
+        "drain_seconds": 0.252614471,
+        "reconciliation": {
+          "indexed_delta": 2885,
+          "acknowledged_matches_indexed_delta": true,
+          "assumption": "Exclusive client, no concurrent deletion or other indexing; count equality is not full-ID or payload verification."
+        },
+        "observed_queue_peak": {
+          "pending_events": 53,
+          "pending_bytes": 61215,
+          "scope": "Initial, after-load, final and successful periodic observations; transients may be missed."
+        },
+        "load": {
+          "acknowledged": 2885,
+          "acknowledged_latency_ms": {
+            "max": 200.553755,
+            "p50": 64,
+            "p95": 132.5,
+            "p99": 169.7,
+            "resolution_ms": 0.1
+          },
+          "acknowledged_per_second": 960.6198040176772,
+          "all_response_latency_ms": {
+            "max": 200.553755,
+            "p50": 64,
+            "p95": 132.5,
+            "p99": 169.7,
+            "resolution_ms": 0.1
+          },
+          "ambiguous": 0,
+          "client_schedule_misses": 115,
+          "elapsed_seconds": 3.003269335,
+          "outcomes": {
+            "200_acknowledged": 2885
+          },
+          "rejected": 0,
+          "scheduled": 3000,
+          "sent": 2885
+        }
+      },
+      "initial_queue": {
+        "indexed_events": 2885,
+        "indexing_errors_since_start": 0,
+        "max_pending_bytes": 67108864,
+        "oldest_received_at": null,
+        "pending_bytes": 0,
+        "pending_events": 0,
+        "worker_alive": true
+      },
+      "final_queue": {
+        "indexed_events": 101693,
+        "indexing_errors_since_start": 0,
+        "max_pending_bytes": 67108864,
+        "oldest_received_at": null,
+        "pending_bytes": 0,
+        "pending_events": 0,
+        "worker_alive": true
+      },
+      "drained": true,
+      "drain_seconds": 0.001355184,
+      "reconciliation": {
+        "indexed_delta": 98808,
+        "acknowledged_matches_indexed_delta": true,
+        "assumption": "Exclusive client, no concurrent deletion or other indexing; count equality is not full-ID or payload verification."
+      },
+      "observed_queue_peak": {
+        "pending_events": 83,
+        "pending_bytes": 95865,
+        "scope": "Initial, after-load, final and successful periodic observations; transients may be missed."
+      },
+      "load": {
+        "acknowledged": 98808,
+        "acknowledged_latency_ms": {
+          "max": 154.90778699999998,
+          "p50": 6.7,
+          "p95": 12.7,
+          "p99": 17.3,
+          "resolution_ms": 0.1
+        },
+        "acknowledged_per_second": 4909.792578181606,
+        "all_response_latency_ms": {
+          "max": 154.90778699999998,
+          "p50": 6.7,
+          "p95": 12.7,
+          "p99": 17.3,
+          "resolution_ms": 0.1
+        },
+        "ambiguous": 0,
+        "client_schedule_misses": 1192,
+        "elapsed_seconds": 20.124679083,
+        "outcomes": {
+          "200_acknowledged": 98808
+        },
+        "rejected": 0,
+        "scheduled": 100000,
+        "sent": 98808
+      },
+      "verification": {
+        "sampled": 100,
+        "scope": "first up to 100 acknowledged completions; no crash injected",
+        "verified": 100
+      },
+      "initial_indexed_matches_warmup": true,
+      "resources": {
+        "snapshot_start_epoch": 1792159188,
+        "snapshot_end_epoch": 1792159209,
+        "snapshot_seconds": 21,
+        "guest_cpu_percent": {
+          "busy_excluding_iowait_and_steal": 49.64139344262295,
+          "iowait": 36.62909836065574,
+          "steal": 0.05122950819672131,
+          "idle": 13.678278688524589
+        },
+        "process_cpu": {
+          "oxiscope": {
+            "matched_processes": 1,
+            "complete_pid_set": true,
+            "percent_of_one_core": 43.047619047619044
+          }
+        },
+        "data_device_io": {
+          "read_bytes": 1662976,
+          "written_bytes": 715804672
+        },
+        "sampled_memory": {
+          "validation": {
+            "stable_server_identity": true,
+            "server_pid": 1066,
+            "excluded_boundary_samples": 1,
+            "excluded_identity_samples": 0,
+            "unexpected_proxy_names": [],
+            "unexpected_proxy_samples": 0
+          },
+          "samples": 10,
+          "peak_server_rss_mib": 21.87109375,
+          "peak_nginx_rss_mib": 0,
+          "peak_caddy_rss_mib": 0,
+          "peak_summed_process_rss_mib": 21.87109375,
+          "min_guest_available_mib": 188.671875
+        }
+      }
+    },
+    {
+      "name": "small-pass1-budget4194304-attempt1",
+      "settings": {
+        "profile": "small",
+        "pass": 1,
+        "index_batch_bytes": 4194304,
+        "index_delay_ms": 10,
+        "queue_max_bytes": 67108864,
+        "payload_padding_bytes": 1024,
+        "rate": 5000,
+        "seconds": 20,
+        "warmup_rate": 1000,
+        "warmup_seconds": 3
+      },
+      "attempt_status": "started\nwarmup_exit_status=0\nmeasurement_exit_status=0\naccounting_exit_status=0\ncompleted",
+      "parse_errors": [],
+      "report_status": "completed",
+      "warmup": {
+        "status": "completed",
+        "initial_queue": {
+          "indexed_events": 0,
+          "indexing_errors_since_start": 0,
+          "max_pending_bytes": 67108864,
+          "oldest_received_at": null,
+          "pending_bytes": 0,
+          "pending_events": 0,
+          "worker_alive": true
+        },
+        "final_queue": {
+          "indexed_events": 3000,
+          "indexing_errors_since_start": 0,
+          "max_pending_bytes": 67108864,
+          "oldest_received_at": null,
+          "pending_bytes": 0,
+          "pending_events": 0,
+          "worker_alive": true
+        },
+        "drained": true,
+        "drain_seconds": 0.251447576,
+        "reconciliation": {
+          "indexed_delta": 3000,
+          "acknowledged_matches_indexed_delta": true,
+          "assumption": "Exclusive client, no concurrent deletion or other indexing; count equality is not full-ID or payload verification."
+        },
+        "observed_queue_peak": {
+          "pending_events": 1,
+          "pending_bytes": 1155,
+          "scope": "Initial, after-load, final and successful periodic observations; transients may be missed."
+        },
+        "load": {
+          "acknowledged": 3000,
+          "acknowledged_latency_ms": {
+            "max": 14.026016,
+            "p50": 5.5,
+            "p95": 8.6,
+            "p99": 10.8,
+            "resolution_ms": 0.1
+          },
+          "acknowledged_per_second": 997.0917724563587,
+          "all_response_latency_ms": {
+            "max": 14.026016,
+            "p50": 5.5,
+            "p95": 8.6,
+            "p99": 10.8,
+            "resolution_ms": 0.1
+          },
+          "ambiguous": 0,
+          "client_schedule_misses": 0,
+          "elapsed_seconds": 3.00875013,
+          "outcomes": {
+            "200_acknowledged": 3000
+          },
+          "rejected": 0,
+          "scheduled": 3000,
+          "sent": 3000
+        }
+      },
+      "initial_queue": {
+        "indexed_events": 3000,
+        "indexing_errors_since_start": 0,
+        "max_pending_bytes": 67108864,
+        "oldest_received_at": null,
+        "pending_bytes": 0,
+        "pending_events": 0,
+        "worker_alive": true
+      },
+      "final_queue": {
+        "indexed_events": 80462,
+        "indexing_errors_since_start": 0,
+        "max_pending_bytes": 67108864,
+        "oldest_received_at": null,
+        "pending_bytes": 0,
+        "pending_events": 0,
+        "worker_alive": true
+      },
+      "drained": true,
+      "drain_seconds": 0.00101537,
+      "reconciliation": {
+        "indexed_delta": 77462,
+        "acknowledged_matches_indexed_delta": true,
+        "assumption": "Exclusive client, no concurrent deletion or other indexing; count equality is not full-ID or payload verification."
+      },
+      "observed_queue_peak": {
+        "pending_events": 87,
+        "pending_bytes": 100485,
+        "scope": "Initial, after-load, final and successful periodic observations; transients may be missed."
+      },
+      "load": {
+        "acknowledged": 77462,
+        "acknowledged_latency_ms": {
+          "max": 273.04872600000004,
+          "p50": 7.3,
+          "p95": 108.7,
+          "p99": 169,
+          "resolution_ms": 0.1
+        },
+        "acknowledged_per_second": 3872.01098393953,
+        "all_response_latency_ms": {
+          "max": 273.04872600000004,
+          "p50": 7.3,
+          "p95": 108.7,
+          "p99": 169,
+          "resolution_ms": 0.1
+        },
+        "ambiguous": 0,
+        "client_schedule_misses": 22538,
+        "elapsed_seconds": 20.005625067,
+        "outcomes": {
+          "200_acknowledged": 77462
+        },
+        "rejected": 0,
+        "scheduled": 100000,
+        "sent": 77462
+      },
+      "verification": {
+        "sampled": 100,
+        "scope": "first up to 100 acknowledged completions; no crash injected",
+        "verified": 100
+      },
+      "initial_indexed_matches_warmup": true,
+      "resources": {
+        "snapshot_start_epoch": 1792159139,
+        "snapshot_end_epoch": 1792159160,
+        "snapshot_seconds": 21,
+        "guest_cpu_percent": {
+          "busy_excluding_iowait_and_steal": 31.359278059785673,
+          "iowait": 58.03722504230119,
+          "steal": 0.1128031584884377,
+          "idle": 10.490693739424705
+        },
+        "process_cpu": {
+          "oxiscope": {
+            "matched_processes": 1,
+            "complete_pid_set": true,
+            "percent_of_one_core": 32.76190476190476
+          }
+        },
+        "data_device_io": {
+          "read_bytes": 8192,
+          "written_bytes": 549687296
+        },
+        "sampled_memory": {
+          "validation": {
+            "stable_server_identity": true,
+            "server_pid": 541,
+            "excluded_boundary_samples": 1,
+            "excluded_identity_samples": 0,
+            "unexpected_proxy_names": [],
+            "unexpected_proxy_samples": 0
+          },
+          "samples": 10,
+          "peak_server_rss_mib": 23.9375,
+          "peak_nginx_rss_mib": 0,
+          "peak_caddy_rss_mib": 0,
+          "peak_summed_process_rss_mib": 23.9375,
+          "min_guest_available_mib": 189.2578125
+        }
+      }
+    },
+    {
+      "name": "small-pass2-budget1048576-attempt1",
+      "settings": {
+        "profile": "small",
+        "pass": 2,
+        "index_batch_bytes": 1048576,
+        "index_delay_ms": 10,
+        "queue_max_bytes": 67108864,
+        "payload_padding_bytes": 1024,
+        "rate": 5000,
+        "seconds": 20,
+        "warmup_rate": 1000,
+        "warmup_seconds": 3
+      },
+      "attempt_status": "started\nwarmup_exit_status=0\nmeasurement_exit_status=0\naccounting_exit_status=0\ncompleted",
+      "parse_errors": [],
+      "report_status": "completed",
+      "warmup": {
+        "status": "completed",
+        "initial_queue": {
+          "indexed_events": 0,
+          "indexing_errors_since_start": 0,
+          "max_pending_bytes": 67108864,
+          "oldest_received_at": null,
+          "pending_bytes": 0,
+          "pending_events": 0,
+          "worker_alive": true
+        },
+        "final_queue": {
+          "indexed_events": 3000,
+          "indexing_errors_since_start": 0,
+          "max_pending_bytes": 67108864,
+          "oldest_received_at": null,
+          "pending_bytes": 0,
+          "pending_events": 0,
+          "worker_alive": true
+        },
+        "drained": true,
+        "drain_seconds": 0.252547594,
+        "reconciliation": {
+          "indexed_delta": 3000,
+          "acknowledged_matches_indexed_delta": true,
+          "assumption": "Exclusive client, no concurrent deletion or other indexing; count equality is not full-ID or payload verification."
+        },
+        "observed_queue_peak": {
+          "pending_events": 10,
+          "pending_bytes": 11550,
+          "scope": "Initial, after-load, final and successful periodic observations; transients may be missed."
+        },
+        "load": {
+          "acknowledged": 3000,
+          "acknowledged_latency_ms": {
+            "max": 13.903476999999999,
+            "p50": 5,
+            "p95": 8.1,
+            "p99": 10.6,
+            "resolution_ms": 0.1
+          },
+          "acknowledged_per_second": 999.1537171346382,
+          "all_response_latency_ms": {
+            "max": 13.903476999999999,
+            "p50": 5,
+            "p95": 8.1,
+            "p99": 10.6,
+            "resolution_ms": 0.1
+          },
+          "ambiguous": 0,
+          "client_schedule_misses": 0,
+          "elapsed_seconds": 3.002540999,
+          "outcomes": {
+            "200_acknowledged": 3000
+          },
+          "rejected": 0,
+          "scheduled": 3000,
+          "sent": 3000
+        }
+      },
+      "initial_queue": {
+        "indexed_events": 3000,
+        "indexing_errors_since_start": 0,
+        "max_pending_bytes": 67108864,
+        "oldest_received_at": null,
+        "pending_bytes": 0,
+        "pending_events": 0,
+        "worker_alive": true
+      },
+      "final_queue": {
+        "indexed_events": 75530,
+        "indexing_errors_since_start": 0,
+        "max_pending_bytes": 67108864,
+        "oldest_received_at": null,
+        "pending_bytes": 0,
+        "pending_events": 0,
+        "worker_alive": true
+      },
+      "drained": true,
+      "drain_seconds": 0.254088033,
+      "reconciliation": {
+        "indexed_delta": 72530,
+        "acknowledged_matches_indexed_delta": true,
+        "assumption": "Exclusive client, no concurrent deletion or other indexing; count equality is not full-ID or payload verification."
+      },
+      "observed_queue_peak": {
+        "pending_events": 80,
+        "pending_bytes": 92400,
+        "scope": "Initial, after-load, final and successful periodic observations; transients may be missed."
+      },
+      "load": {
+        "acknowledged": 72530,
+        "acknowledged_latency_ms": {
+          "max": 223.93750500000002,
+          "p50": 7.1,
+          "p95": 115.4,
+          "p99": 171.8,
+          "resolution_ms": 0.1
+        },
+        "acknowledged_per_second": 3622.9671119873565,
+        "all_response_latency_ms": {
+          "max": 223.93750500000002,
+          "p50": 7.1,
+          "p95": 115.4,
+          "p99": 171.8,
+          "resolution_ms": 0.1
+        },
+        "ambiguous": 0,
+        "client_schedule_misses": 27470,
+        "elapsed_seconds": 20.019502733,
+        "outcomes": {
+          "200_acknowledged": 72530
+        },
+        "rejected": 0,
+        "scheduled": 100000,
+        "sent": 72530
+      },
+      "verification": {
+        "sampled": 100,
+        "scope": "first up to 100 acknowledged completions; no crash injected",
+        "verified": 100
+      },
+      "initial_indexed_matches_warmup": true,
+      "resources": {
+        "snapshot_start_epoch": 1792159237,
+        "snapshot_end_epoch": 1792159257,
+        "snapshot_seconds": 20,
+        "guest_cpu_percent": {
+          "busy_excluding_iowait_and_steal": 33.87922210849539,
+          "iowait": 55.62947799385876,
+          "steal": 0,
+          "idle": 10.491299897645854
+        },
+        "process_cpu": {
+          "oxiscope": {
+            "matched_processes": 1,
+            "complete_pid_set": true,
+            "percent_of_one_core": 32.2
+          }
+        },
+        "data_device_io": {
+          "read_bytes": 274432,
+          "written_bytes": 520929280
+        },
+        "sampled_memory": {
+          "validation": {
+            "stable_server_identity": true,
+            "server_pid": 1612,
+            "excluded_boundary_samples": 1,
+            "excluded_identity_samples": 0,
+            "unexpected_proxy_names": [],
+            "unexpected_proxy_samples": 0
+          },
+          "samples": 9,
+          "peak_server_rss_mib": 22.39453125,
+          "peak_nginx_rss_mib": 0,
+          "peak_caddy_rss_mib": 0,
+          "peak_summed_process_rss_mib": 22.39453125,
+          "min_guest_available_mib": 189.234375
+        }
+      }
+    },
+    {
+      "name": "small-pass2-budget262144-attempt1",
+      "settings": {
+        "profile": "small",
+        "pass": 2,
+        "index_batch_bytes": 262144,
+        "index_delay_ms": 10,
+        "queue_max_bytes": 67108864,
+        "payload_padding_bytes": 1024,
+        "rate": 5000,
+        "seconds": 20,
+        "warmup_rate": 1000,
+        "warmup_seconds": 3
+      },
+      "attempt_status": "started\nwarmup_exit_status=0\nmeasurement_exit_status=0\naccounting_exit_status=0\ncompleted",
+      "parse_errors": [],
+      "report_status": "completed",
+      "warmup": {
+        "status": "completed",
+        "initial_queue": {
+          "indexed_events": 0,
+          "indexing_errors_since_start": 0,
+          "max_pending_bytes": 67108864,
+          "oldest_received_at": null,
+          "pending_bytes": 0,
+          "pending_events": 0,
+          "worker_alive": true
+        },
+        "final_queue": {
+          "indexed_events": 2741,
+          "indexing_errors_since_start": 0,
+          "max_pending_bytes": 67108864,
+          "oldest_received_at": null,
+          "pending_bytes": 0,
+          "pending_events": 0,
+          "worker_alive": true
+        },
+        "drained": true,
+        "drain_seconds": 0.000434689,
+        "reconciliation": {
+          "indexed_delta": 2741,
+          "acknowledged_matches_indexed_delta": true,
+          "assumption": "Exclusive client, no concurrent deletion or other indexing; count equality is not full-ID or payload verification."
+        },
+        "observed_queue_peak": {
+          "pending_events": 64,
+          "pending_bytes": 73920,
+          "scope": "Initial, after-load, final and successful periodic observations; transients may be missed."
+        },
+        "load": {
+          "acknowledged": 2741,
+          "acknowledged_latency_ms": {
+            "max": 211.359485,
+            "p50": 84.9,
+            "p95": 166.8,
+            "p99": 192.2,
+            "resolution_ms": 0.1
+          },
+          "acknowledged_per_second": 891.5424952126803,
+          "all_response_latency_ms": {
+            "max": 211.359485,
+            "p50": 84.9,
+            "p95": 166.8,
+            "p99": 192.2,
+            "resolution_ms": 0.1
+          },
+          "ambiguous": 0,
+          "client_schedule_misses": 259,
+          "elapsed_seconds": 3.074446832,
+          "outcomes": {
+            "200_acknowledged": 2741
+          },
+          "rejected": 0,
+          "scheduled": 3000,
+          "sent": 2741
+        }
+      },
+      "initial_queue": {
+        "indexed_events": 2741,
+        "indexing_errors_since_start": 0,
+        "max_pending_bytes": 67108864,
+        "oldest_received_at": null,
+        "pending_bytes": 0,
+        "pending_events": 0,
+        "worker_alive": true
+      },
+      "final_queue": {
+        "indexed_events": 91155,
+        "indexing_errors_since_start": 0,
+        "max_pending_bytes": 67108864,
+        "oldest_received_at": null,
+        "pending_bytes": 0,
+        "pending_events": 0,
+        "worker_alive": true
+      },
+      "drained": true,
+      "drain_seconds": 0.254891879,
+      "reconciliation": {
+        "indexed_delta": 88414,
+        "acknowledged_matches_indexed_delta": true,
+        "assumption": "Exclusive client, no concurrent deletion or other indexing; count equality is not full-ID or payload verification."
+      },
+      "observed_queue_peak": {
+        "pending_events": 60,
+        "pending_bytes": 69300,
+        "scope": "Initial, after-load, final and successful periodic observations; transients may be missed."
+      },
+      "load": {
+        "acknowledged": 88414,
+        "acknowledged_latency_ms": {
+          "max": 197.342176,
+          "p50": 6.9,
+          "p95": 16.3,
+          "p99": 111.6,
+          "resolution_ms": 0.1
+        },
+        "acknowledged_per_second": 4419.3030379809,
+        "all_response_latency_ms": {
+          "max": 197.342176,
+          "p50": 6.9,
+          "p95": 16.3,
+          "p99": 111.6,
+          "resolution_ms": 0.1
+        },
+        "ambiguous": 0,
+        "client_schedule_misses": 11586,
+        "elapsed_seconds": 20.006322092,
+        "outcomes": {
+          "200_acknowledged": 88414
+        },
+        "rejected": 0,
+        "scheduled": 100000,
+        "sent": 88414
+      },
+      "verification": {
+        "sampled": 100,
+        "scope": "first up to 100 acknowledged completions; no crash injected",
+        "verified": 100
+      },
+      "initial_indexed_matches_warmup": true,
+      "resources": {
+        "snapshot_start_epoch": 1792159212,
+        "snapshot_end_epoch": 1792159233,
+        "snapshot_seconds": 21,
+        "guest_cpu_percent": {
+          "busy_excluding_iowait_and_steal": 41.37566137566138,
+          "iowait": 45.18518518518518,
+          "steal": 0.052910052910052914,
+          "idle": 13.386243386243384
+        },
+        "process_cpu": {
+          "oxiscope": {
+            "matched_processes": 1,
+            "complete_pid_set": true,
+            "percent_of_one_core": 38.42857142857143
+          }
+        },
+        "data_device_io": {
+          "read_bytes": 512000,
+          "written_bytes": 640290816
+        },
+        "sampled_memory": {
+          "validation": {
+            "stable_server_identity": true,
+            "server_pid": 1337,
+            "excluded_boundary_samples": 1,
+            "excluded_identity_samples": 0,
+            "unexpected_proxy_names": [],
+            "unexpected_proxy_samples": 0
+          },
+          "samples": 10,
+          "peak_server_rss_mib": 21.99609375,
+          "peak_nginx_rss_mib": 0,
+          "peak_caddy_rss_mib": 0,
+          "peak_summed_process_rss_mib": 21.99609375,
+          "min_guest_available_mib": 188.92578125
+        }
+      }
+    },
+    {
+      "name": "small-pass2-budget4194304-attempt1",
+      "settings": {
+        "profile": "small",
+        "pass": 2,
+        "index_batch_bytes": 4194304,
+        "index_delay_ms": 10,
+        "queue_max_bytes": 67108864,
+        "payload_padding_bytes": 1024,
+        "rate": 5000,
+        "seconds": 20,
+        "warmup_rate": 1000,
+        "warmup_seconds": 3
+      },
+      "attempt_status": "started\nwarmup_exit_status=0\nmeasurement_exit_status=0\naccounting_exit_status=0\ncompleted",
+      "parse_errors": [],
+      "report_status": "completed",
+      "warmup": {
+        "status": "completed",
+        "initial_queue": {
+          "indexed_events": 0,
+          "indexing_errors_since_start": 0,
+          "max_pending_bytes": 67108864,
+          "oldest_received_at": null,
+          "pending_bytes": 0,
+          "pending_events": 0,
+          "worker_alive": true
+        },
+        "final_queue": {
+          "indexed_events": 3000,
+          "indexing_errors_since_start": 0,
+          "max_pending_bytes": 67108864,
+          "oldest_received_at": null,
+          "pending_bytes": 0,
+          "pending_events": 0,
+          "worker_alive": true
+        },
+        "drained": true,
+        "drain_seconds": 0.252226778,
+        "reconciliation": {
+          "indexed_delta": 3000,
+          "acknowledged_matches_indexed_delta": true,
+          "assumption": "Exclusive client, no concurrent deletion or other indexing; count equality is not full-ID or payload verification."
+        },
+        "observed_queue_peak": {
+          "pending_events": 10,
+          "pending_bytes": 11550,
+          "scope": "Initial, after-load, final and successful periodic observations; transients may be missed."
+        },
+        "load": {
+          "acknowledged": 3000,
+          "acknowledged_latency_ms": {
+            "max": 13.936518999999999,
+            "p50": 5.1,
+            "p95": 8.2,
+            "p99": 10.7,
+            "resolution_ms": 0.1
+          },
+          "acknowledged_per_second": 997.8222901038805,
+          "all_response_latency_ms": {
+            "max": 13.936518999999999,
+            "p50": 5.1,
+            "p95": 8.2,
+            "p99": 10.7,
+            "resolution_ms": 0.1
+          },
+          "ambiguous": 0,
+          "client_schedule_misses": 0,
+          "elapsed_seconds": 3.006547388,
+          "outcomes": {
+            "200_acknowledged": 3000
+          },
+          "rejected": 0,
+          "scheduled": 3000,
+          "sent": 3000
+        }
+      },
+      "initial_queue": {
+        "indexed_events": 3000,
+        "indexing_errors_since_start": 0,
+        "max_pending_bytes": 67108864,
+        "oldest_received_at": null,
+        "pending_bytes": 0,
+        "pending_events": 0,
+        "worker_alive": true
+      },
+      "final_queue": {
+        "indexed_events": 102978,
+        "indexing_errors_since_start": 0,
+        "max_pending_bytes": 67108864,
+        "oldest_received_at": null,
+        "pending_bytes": 0,
+        "pending_events": 0,
+        "worker_alive": true
+      },
+      "drained": true,
+      "drain_seconds": 0.001431325,
+      "reconciliation": {
+        "indexed_delta": 99978,
+        "acknowledged_matches_indexed_delta": true,
+        "assumption": "Exclusive client, no concurrent deletion or other indexing; count equality is not full-ID or payload verification."
+      },
+      "observed_queue_peak": {
+        "pending_events": 80,
+        "pending_bytes": 92400,
+        "scope": "Initial, after-load, final and successful periodic observations; transients may be missed."
+      },
+      "load": {
+        "acknowledged": 99978,
+        "acknowledged_latency_ms": {
+          "max": 33.204564999999995,
+          "p50": 6.8,
+          "p95": 12.6,
+          "p99": 16.9,
+          "resolution_ms": 0.1
+        },
+        "acknowledged_per_second": 4997.5999301014235,
+        "all_response_latency_ms": {
+          "max": 33.204564999999995,
+          "p50": 6.8,
+          "p95": 12.6,
+          "p99": 16.9,
+          "resolution_ms": 0.1
+        },
+        "ambiguous": 0,
+        "client_schedule_misses": 22,
+        "elapsed_seconds": 20.005202777,
+        "outcomes": {
+          "200_acknowledged": 99978
+        },
+        "rejected": 0,
+        "scheduled": 100000,
+        "sent": 99978
+      },
+      "verification": {
+        "sampled": 100,
+        "scope": "first up to 100 acknowledged completions; no crash injected",
+        "verified": 100
+      },
+      "initial_indexed_matches_warmup": true,
+      "resources": {
+        "snapshot_start_epoch": 1792159261,
+        "snapshot_end_epoch": 1792159282,
+        "snapshot_seconds": 21,
+        "guest_cpu_percent": {
+          "busy_excluding_iowait_and_steal": 46.895787139689574,
+          "iowait": 38.58093126385809,
+          "steal": 0.11086474501108648,
+          "idle": 14.412416851441243
+        },
+        "process_cpu": {
+          "oxiscope": {
+            "matched_processes": 1,
+            "complete_pid_set": true,
+            "percent_of_one_core": 43.57142857142857
+          }
+        },
+        "data_device_io": {
+          "read_bytes": 1159168,
+          "written_bytes": 719421440
+        },
+        "sampled_memory": {
+          "validation": {
+            "stable_server_identity": true,
+            "server_pid": 1893,
+            "excluded_boundary_samples": 1,
+            "excluded_identity_samples": 0,
+            "unexpected_proxy_names": [],
+            "unexpected_proxy_samples": 0
+          },
+          "samples": 10,
+          "peak_server_rss_mib": 22.0703125,
+          "peak_nginx_rss_mib": 0,
+          "peak_caddy_rss_mib": 0,
+          "peak_summed_process_rss_mib": 22.0703125,
+          "min_guest_available_mib": 190.19140625
+        }
+      }
+    }
+  ]
+}

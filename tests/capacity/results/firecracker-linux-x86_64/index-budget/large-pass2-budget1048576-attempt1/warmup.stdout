@@ -1,0 +1,2 @@
+Report: warmup.json
+{"acknowledged":300,"acknowledged_latency_ms":{"max":15.258951,"p50":4.7,"p95":9.1,"p99":12.5,"resolution_ms":0.1},"acknowledged_per_second":99.9828634704431,"all_response_latency_ms":{"max":15.258951,"p50":4.7,"p95":9.1,"p99":12.5,"resolution_ms":0.1},"ambiguous":0,"client_schedule_misses":0,"elapsed_seconds":3.000514184,"outcomes":{"200_acknowledged":300},"rejected":0,"scheduled":300,"sent":300}
