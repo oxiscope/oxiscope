@@ -53,7 +53,43 @@ jobs:
       - run: cargo build --release --locked -p xtask
       - run: node tests/sdk/capacity-smoke.mjs
       - run: node xtask/tests/capacity-tls-smoke.mjs
-      - run: node --test tests/capacity/summarize.test.mjs
+      - run: node --test tests/capacity/summarize.test.mjs tests/profiling/summarize-sqlite.test.mjs
+      - name: Exercise SQLite checkpoint attribution probe
+        run: |
+          cargo run --release --locked -p oxi-catalog --example sqlite_latency -- auto 128 1024 > target/sqlite-latency-auto.json
+          cargo run --release --locked -p oxi-catalog --example sqlite_latency -- manual 128 65536 > target/sqlite-latency-manual.json
+          node --input-type=module <<'JS'
+          import { readFileSync } from 'node:fs';
+          import assert from 'node:assert/strict';
+          for (const mode of ['auto', 'manual']) {
+            const report = JSON.parse(readFileSync(`target/sqlite-latency-${mode}.json`, 'utf8'));
+            assert.equal(report.mode, mode);
+            assert.equal(report.synchronous, 2);
+            assert.equal(report.wal_autocheckpoint_pages, mode === 'auto' ? 1000 : 0);
+            assert.equal(report.verified_events, 128);
+            assert.equal(report.final_queue.pending_events, 0);
+            assert.equal(report.final_queue.indexed_events, 128);
+            assert.equal(report.samples.reduce((n, sample) => n + sample.events, 0), 128);
+            assert.equal(report.final_checkpoint.busy, 0);
+            assert.equal(report.final_checkpoint.log_pages, report.final_checkpoint.checkpointed_pages);
+          }
+          JS
+          node tests/profiling/summarize-sqlite.mjs target/sqlite-latency-auto.json target/sqlite-latency-manual.json > target/sqlite-latency-summary.json
+          probe_output="target/sqlite-probe-run-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          bash tests/profiling/run-sqlite-probe.sh target/release/examples/sqlite_latency manual 65 65536 target "$probe_output"
+          node --input-type=module - "$probe_output/report.json" <<'JS'
+          import { readFileSync } from 'node:fs';
+          import assert from 'node:assert/strict';
+          const report = JSON.parse(readFileSync(process.argv[2], 'utf8'));
+          assert.equal(report.verified_events, 65);
+          assert.deepEqual(report.samples.map(sample => sample.events), [64, 1]);
+          JS
+          sha256sum "$probe_output/report.json" > target/sqlite-probe-report.sha256
+          if bash tests/profiling/run-sqlite-probe.sh target/release/examples/sqlite_latency manual 65 65536 target "$probe_output"; then
+            echo 'existing output directory was unexpectedly accepted' >&2
+            exit 1
+          fi
+          sha256sum -c target/sqlite-probe-report.sha256
       - name: Check functional benchmark contract (no speed threshold)
         run: |
           node --input-type=module <<'JS'
@@ -80,6 +116,10 @@ jobs:
             target/benchmark.json
             target/burst.json
             target/capacity-smoke.json
+            target/sqlite-latency-auto.json
+            target/sqlite-latency-manual.json
+            target/sqlite-latency-summary.json
+            target/sqlite-probe-run-*/
   container:
     runs-on: ubuntu-latest
     steps:
