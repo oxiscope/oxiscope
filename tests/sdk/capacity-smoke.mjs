@@ -58,6 +58,9 @@ try {
 
   assert.equal(report.load.scheduled, 100);
   assert.equal(report.load.sent + report.load.client_schedule_misses, 100);
+  const reasons = report.load.client_schedule_miss_reasons;
+  assert.deepEqual(Object.keys(reasons).sort(), ['concurrency_exhausted_only', 'scheduler_late_and_concurrency_exhausted', 'scheduler_late_only']);
+  assert.equal(Object.values(reasons).reduce((sum, count) => sum + count, 0), report.load.client_schedule_misses);
   assert.equal(report.load.sent, report.load.acknowledged + report.load.rejected + report.load.ambiguous);
   assert.ok(report.load.acknowledged > 0);
   assert.equal(report.load.rejected, 0);
