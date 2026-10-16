@@ -1,0 +1,207 @@
+{
+  "client_platform": {
+    "arch": "x86_64",
+    "family": "unix",
+    "os": "linux"
+  },
+  "client_profile": "release",
+  "drain_seconds": 0.251657928,
+  "drained": true,
+  "final_queue": {
+    "index_batch_bytes": 4194304,
+    "index_catch_up": false,
+    "index_delay_ms": 10,
+    "indexed_events": 300,
+    "indexing_errors_since_start": 0,
+    "max_pending_bytes": 67108864,
+    "oldest_received_at": null,
+    "pending_bytes": 0,
+    "pending_events": 0,
+    "worker_alive": true
+  },
+  "finished_at": "2026-10-16T19:27:09.050944303+00:00",
+  "initial_queue": {
+    "index_batch_bytes": 4194304,
+    "index_catch_up": false,
+    "index_delay_ms": 10,
+    "indexed_events": 0,
+    "indexing_errors_since_start": 0,
+    "max_pending_bytes": 67108864,
+    "oldest_received_at": null,
+    "pending_bytes": 0,
+    "pending_events": 0,
+    "worker_alive": true
+  },
+  "load": {
+    "acknowledged": 300,
+    "acknowledged_latency_ms": {
+      "max": 14.41895,
+      "p50": 4.8,
+      "p95": 8.4,
+      "p99": 13.1,
+      "resolution_ms": 0.1
+    },
+    "acknowledged_per_second": 99.97337845562011,
+    "all_response_latency_ms": {
+      "max": 14.41895,
+      "p50": 4.8,
+      "p95": 8.4,
+      "p99": 13.1,
+      "resolution_ms": 0.1
+    },
+    "ambiguous": 0,
+    "client_schedule_miss_reasons": {
+      "concurrency_exhausted_only": 0,
+      "scheduler_late_and_concurrency_exhausted": 0,
+      "scheduler_late_only": 0
+    },
+    "client_schedule_misses": 0,
+    "elapsed_seconds": 3.000798859,
+    "outcomes": {
+      "200_acknowledged": 300
+    },
+    "rejected": 0,
+    "scheduled": 300,
+    "sent": 300
+  },
+  "load_finished_at": "2026-10-16T19:27:08.775255726+00:00",
+  "load_profile": "constant",
+  "methodology": {
+    "automatic_retries": false,
+    "histogram_storage_bytes": 19200064,
+    "latency": "request task start to response, excluding schedule lag; histogram overflow quantiles are null",
+    "limitations": [
+      "Only first up to 100 acknowledged completions checked after drain; no crash injected",
+      "Queue samples include all server clients and existing data",
+      "Queue drain is not proof of zero loss",
+      "Target CPU, memory and disk resources must be collected separately"
+    ],
+    "load_model": "open_loop",
+    "payload": "synthetic printable ASCII padding, uncompressed, one issue; random is deterministic xorshift per ID, not SDK data",
+    "phase_accounting": "Outcomes belong to scheduled phase, including late completions. Phase elapsed_seconds and rate denominator use scheduled duration; aggregate elapsed_seconds includes final in-flight completion. No phase-boundary drain or wait.",
+    "schedule_miss": "no available slot or scheduler over 10ms late; mutually exclusive reasons include both conditions; no deferred sends"
+  },
+  "phases": [
+    {
+      "end_offset_seconds": 3,
+      "index": 0,
+      "load": {
+        "acknowledged": 300,
+        "acknowledged_latency_ms": {
+          "max": 14.41895,
+          "p50": 4.8,
+          "p95": 8.4,
+          "p99": 13.1,
+          "resolution_ms": 0.1
+        },
+        "acknowledged_per_second": 100.0,
+        "all_response_latency_ms": {
+          "max": 14.41895,
+          "p50": 4.8,
+          "p95": 8.4,
+          "p99": 13.1,
+          "resolution_ms": 0.1
+        },
+        "ambiguous": 0,
+        "client_schedule_miss_reasons": {
+          "concurrency_exhausted_only": 0,
+          "scheduler_late_and_concurrency_exhausted": 0,
+          "scheduler_late_only": 0
+        },
+        "client_schedule_misses": 0,
+        "elapsed_seconds": 3.0,
+        "outcomes": {
+          "200_acknowledged": 300
+        },
+        "rejected": 0,
+        "scheduled": 300,
+        "sent": 300
+      },
+      "rate": 100,
+      "seconds": 3,
+      "start_offset_seconds": 0
+    }
+  ],
+  "queue_after_load": {
+    "index_batch_bytes": 4194304,
+    "index_catch_up": false,
+    "index_delay_ms": 10,
+    "indexed_events": 299,
+    "indexing_errors_since_start": 0,
+    "max_pending_bytes": 67108864,
+    "oldest_received_at": 1792178827879,
+    "pending_bytes": 65667,
+    "pending_events": 1,
+    "worker_alive": true
+  },
+  "queue_samples": [
+    {
+      "queue": {
+        "index_batch_bytes": 4194304,
+        "index_catch_up": false,
+        "index_delay_ms": 10,
+        "indexed_events": 100,
+        "indexing_errors_since_start": 0,
+        "max_pending_bytes": 67108864,
+        "oldest_received_at": null,
+        "pending_bytes": 0,
+        "pending_events": 0,
+        "worker_alive": true
+      },
+      "seconds": 1.00138743
+    },
+    {
+      "queue": {
+        "index_batch_bytes": 4194304,
+        "index_catch_up": false,
+        "index_delay_ms": 10,
+        "indexed_events": 199,
+        "indexing_errors_since_start": 0,
+        "max_pending_bytes": 67108864,
+        "oldest_received_at": 1792178826877,
+        "pending_bytes": 65667,
+        "pending_events": 1,
+        "worker_alive": true
+      },
+      "seconds": 2.002874326
+    },
+    {
+      "queue": {
+        "index_batch_bytes": 4194304,
+        "index_catch_up": false,
+        "index_delay_ms": 10,
+        "indexed_events": 299,
+        "indexing_errors_since_start": 0,
+        "max_pending_bytes": 67108864,
+        "oldest_received_at": 1792178827879,
+        "pending_bytes": 65667,
+        "pending_events": 1,
+        "worker_alive": true
+      },
+      "seconds": 3.005247322
+    }
+  ],
+  "run_id": "17a67dd728b20cad",
+  "schema_version": 1,
+  "settings": {
+    "base_url": "http://172.30.247.2:8080",
+    "certificate_validation": true,
+    "concurrency": 128,
+    "custom_ca": false,
+    "drain_timeout_secs": 120,
+    "http_version": "HTTP/1.1",
+    "payload_padding_bytes": 65536,
+    "payload_pattern": "Random",
+    "rate": 100,
+    "seconds": 3,
+    "timeout_secs": 10,
+    "tls_backend": "rustls"
+  },
+  "started_at": "2026-10-16T19:27:05.774456245+00:00",
+  "status": "completed",
+  "verification": {
+    "sampled": 100,
+    "scope": "first up to 100 acknowledged completions; no crash injected",
+    "verified": 100
+  }
+}

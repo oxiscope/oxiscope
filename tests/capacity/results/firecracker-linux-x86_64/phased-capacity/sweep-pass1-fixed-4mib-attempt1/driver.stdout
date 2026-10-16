@@ -1,0 +1,2 @@
+Report: report.json
+{"acknowledged":12000,"acknowledged_latency_ms":{"max":26.694084,"p50":5.6,"p95":14.3,"p99":18.4,"resolution_ms":0.1},"acknowledged_per_second":199.99078803098809,"all_response_latency_ms":{"max":26.694084,"p50":5.6,"p95":14.3,"p99":18.4,"resolution_ms":0.1},"ambiguous":0,"client_schedule_miss_reasons":{"concurrency_exhausted_only":0,"scheduler_late_and_concurrency_exhausted":0,"scheduler_late_only":0},"client_schedule_misses":0,"elapsed_seconds":60.002763718,"outcomes":{"200_acknowledged":12000},"rejected":0,"scheduled":12000,"sent":12000}

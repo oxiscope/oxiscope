@@ -1,0 +1,9 @@
+{
+  "initial_indexed": 300,
+  "final_indexed": 11003,
+  "acknowledged": 10703,
+  "ambiguous": 0,
+  "pending": 0,
+  "indexed_delta": 10703,
+  "ack_matches_indexed_delta": true
+}

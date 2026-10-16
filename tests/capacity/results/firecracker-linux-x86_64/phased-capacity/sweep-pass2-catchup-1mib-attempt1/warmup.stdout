@@ -1,0 +1,2 @@
+Report: warmup.json
+{"acknowledged":300,"acknowledged_latency_ms":{"max":14.858223,"p50":4.7,"p95":8.1,"p99":11.8,"resolution_ms":0.1},"acknowledged_per_second":99.97971101726355,"all_response_latency_ms":{"max":14.858223,"p50":4.7,"p95":8.1,"p99":11.8,"resolution_ms":0.1},"ambiguous":0,"client_schedule_miss_reasons":{"concurrency_exhausted_only":0,"scheduler_late_and_concurrency_exhausted":0,"scheduler_late_only":0},"client_schedule_misses":0,"elapsed_seconds":3.000608793,"outcomes":{"200_acknowledged":300},"rejected":0,"scheduled":300,"sent":300}

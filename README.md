@@ -255,7 +255,7 @@ For phase-level Rust allocation counts, SQLite native memory, and measured
 optimization candidates, see [allocation and performance profiling](docs/performance-profiling.md).
 
 The Rust capacity client measures an existing server with normal indexing. It
-uses fixed-rate arrivals, bounded concurrency, unique event IDs and random ASCII
+uses fixed-rate or phased arrivals, bounded concurrency, unique event IDs and random ASCII
 padding. It records client scheduling misses separately from rejection and
 ambiguous delivery, samples queue depth, waits for drain, and reads back the first
 100 acknowledged completions. It does not inject a crash or verify every event ID.
@@ -269,6 +269,25 @@ target/release/xtask capacity --base-url http://127.0.0.1:18080 \
 # For a private test CA, use an HTTPS base URL and --ca-cert root.pem.
 # Public HTTPS uses normal certificate validation. HTTP/1.1 is forced for comparison.
 ```
+
+To model a burst followed by recovery while requests continue, replace `--rate`
+and `--seconds` with repeated `--phase RATE:SECONDS` arguments:
+
+```sh
+target/release/xtask capacity --base-url http://127.0.0.1:18080 \
+  --config target/private-config.json --phase 100:20 --phase 600:10 --phase 100:30 \
+  --concurrency 128 --payload-bytes 65536 --report target/phased-capacity.json
+```
+
+Up to eight phases share one continuous schedule and one final drain. Responses
+remain attributed to their scheduled phase, including late completions. Phase
+ACK/s divides that phase's acknowledged count by its scheduled duration; it is
+not completion throughput within that time window. Aggregate elapsed time still
+includes outstanding responses after the schedule ends. Histogram storage is
+allocated before timing and reported separately; three phases use about 38.4 MB
+on the client, outside the measured server's memory budget. These counters do not
+describe all client memory. See the [phased-load experiment](docs/phased-capacity.md)
+for methods, individual outcomes and recovery limitations.
 
 [Linux x86_64 Firecracker reports](tests/capacity/results/firecracker-linux-x86_64/environment.json) retain the
 initial 2026-10-15 experiments on one Firecracker vCPU, SQLite WAL FULL and normal
