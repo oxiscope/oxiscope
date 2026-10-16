@@ -42,6 +42,9 @@ pub struct Options {
     pub rate: usize,
     #[arg(long, default_value_t = 60)]
     pub seconds: usize,
+    /// Repeat RATE:SECONDS for a continuous profile (maximum eight phases).
+    #[arg(long = "phase", conflicts_with_all = ["rate", "seconds"])]
+    pub phases: Vec<Phase>,
     #[arg(long, default_value_t = 128)]
     pub concurrency: usize,
     #[arg(long, default_value_t = 1024)]
@@ -55,16 +58,92 @@ pub struct Options {
     #[arg(long)]
     pub report: Option<PathBuf>,
 }
-impl Options {
-    fn validate(&self) -> Result<usize> {
+
+#[derive(Clone, Debug)]
+pub struct Phase {
+    rate: usize,
+    seconds: usize,
+}
+impl std::str::FromStr for Phase {
+    type Err = anyhow::Error;
+    fn from_str(value: &str) -> Result<Self> {
+        let (rate, seconds) = value
+            .split_once(':')
+            .context("phase must be RATE:SECONDS")?;
+        let phase = Self {
+            rate: rate.parse()?,
+            seconds: seconds.parse()?,
+        };
+        phase.validate()?;
+        Ok(phase)
+    }
+}
+impl Phase {
+    fn validate(&self) -> Result<()> {
         ensure!(
             (1..=100_000).contains(&self.rate),
-            "rate must be 1..=100000"
+            "phase rate must be 1..=100000"
         );
         ensure!(
             (1..=3600).contains(&self.seconds),
-            "seconds must be 1..=3600"
+            "phase seconds must be 1..=3600"
         );
+        Ok(())
+    }
+}
+
+struct Schedule {
+    phases: Vec<Phase>,
+    events: usize,
+    seconds: usize,
+}
+impl Schedule {
+    fn due(&self, event: usize) -> (usize, Duration) {
+        let mut first = 0;
+        let mut start = 0;
+        for (index, phase) in self.phases.iter().enumerate() {
+            let end = first + phase.rate * phase.seconds;
+            if event < end {
+                return (
+                    index,
+                    Duration::from_secs(start)
+                        + Duration::from_secs_f64((event - first) as f64 / phase.rate as f64),
+                );
+            }
+            first = end;
+            start += phase.seconds as u64;
+        }
+        unreachable!("event must be inside validated schedule")
+    }
+}
+impl Options {
+    fn validate(&self) -> Result<Schedule> {
+        let phases = if self.phases.is_empty() {
+            vec![Phase {
+                rate: self.rate,
+                seconds: self.seconds,
+            }]
+        } else {
+            self.phases.clone()
+        };
+        ensure!(phases.len() <= 8, "at most eight phases per run");
+        let mut events = 0usize;
+        let mut seconds = 0usize;
+        for phase in &phases {
+            phase.validate()?;
+            events = events
+                .checked_add(
+                    phase
+                        .rate
+                        .checked_mul(phase.seconds)
+                        .context("schedule overflow")?,
+                )
+                .context("schedule overflow")?;
+            seconds = seconds
+                .checked_add(phase.seconds)
+                .context("duration overflow")?;
+        }
+        ensure!(seconds <= 3600, "total duration must be <=3600 seconds");
         ensure!(
             (1..=1024).contains(&self.concurrency),
             "concurrency must be 1..=1024"
@@ -78,18 +157,19 @@ impl Options {
             (1..=600).contains(&self.drain_timeout_secs),
             "drain-timeout-secs must be 1..=600"
         );
-        let events = self
-            .rate
-            .checked_mul(self.seconds)
-            .context("schedule overflow")?;
         ensure!(
             events <= 10_000_000,
             "at most 10000000 scheduled events per run"
         );
-        Ok(events)
+        Ok(Schedule {
+            phases,
+            events,
+            seconds,
+        })
     }
 }
 // Fixed 0.1ms histogram: memory does not grow with the number of requests.
+const HISTOGRAM_BINS: usize = 600_002;
 struct Latencies {
     bins: Vec<u64>,
     count: u64,
@@ -98,7 +178,7 @@ struct Latencies {
 impl Default for Latencies {
     fn default() -> Self {
         Self {
-            bins: vec![0; 600_002],
+            bins: vec![0; HISTOGRAM_BINS],
             count: 0,
             max: 0.0,
         }
@@ -157,7 +237,7 @@ impl Results {
         self.missed += 1;
         true
     }
-    fn record(&mut self, outcome: Outcome, ms: f64) {
+    fn record(&mut self, outcome: &Outcome, ms: f64) {
         self.all.record(ms);
         let key = match outcome {
             Outcome::Ack => {
@@ -171,7 +251,7 @@ impl Results {
             }
             Outcome::Ambiguous(s) => {
                 self.ambiguous += 1;
-                s.to_owned()
+                (*s).to_owned()
             }
         };
         *self.outcomes.entry(key).or_default() += 1;
@@ -179,6 +259,19 @@ impl Results {
     fn report(&self, scheduled: usize, seconds: f64) -> Value {
         json!({"scheduled":scheduled,"sent":self.ack+self.rejected+self.ambiguous,"acknowledged":self.ack,"rejected":self.rejected,"ambiguous":self.ambiguous,"client_schedule_misses":self.missed,"client_schedule_miss_reasons":{"scheduler_late_only":self.late_only,"concurrency_exhausted_only":self.slots_only,"scheduler_late_and_concurrency_exhausted":self.late_and_slots},"outcomes":self.outcomes,"elapsed_seconds":seconds,"acknowledged_per_second":self.ack as f64/seconds,"all_response_latency_ms":self.all.report(),"acknowledged_latency_ms":self.acknowledged.report()})
     }
+}
+
+fn record_completion(
+    aggregate: &mut Results,
+    phases: &mut [Results],
+    verification_ids: &mut Vec<String>,
+    (outcome, ms, id, phase): (Outcome, f64, String, usize),
+) {
+    if outcome == Outcome::Ack && verification_ids.len() < 100 {
+        verification_ids.push(id);
+    }
+    phases[phase].record(&outcome, ms);
+    aggregate.record(&outcome, ms);
 }
 async fn queue(client: &reqwest::Client, base: &str, token: &str) -> Result<Value> {
     let value: Value = client
@@ -259,7 +352,10 @@ fn capacity_client(options: &Options) -> Result<reqwest::Client> {
     builder.build().context("build capacity HTTP client")
 }
 pub async fn run(root: &Path, options: Options) -> Result<()> {
-    let scheduled = options.validate()?;
+    let schedule = options.validate()?;
+    let scheduled = schedule.events;
+    let mut phase_results: Vec<Results> =
+        schedule.phases.iter().map(|_| Results::default()).collect();
     let config: Value = match &options.config {
         Some(path) => serde_json::from_slice(&std::fs::read(path).context("read config file")?)
             .context("invalid config JSON")?,
@@ -317,20 +413,22 @@ pub async fn run(root: &Path, options: Options) -> Result<()> {
 
     let mut verification_ids = Vec::new();
     for i in 0..scheduled {
-        let due = began + Duration::from_secs_f64(i as f64 / options.rate as f64);
+        let (phase, offset) = schedule.due(i);
+        let due = began + offset;
         sleep_until(due).await;
         while let Some(result) = tasks.try_join_next() {
-            let (outcome, ms, id) = result?;
-            if outcome == Outcome::Ack && verification_ids.len() < 100 {
-                verification_ids.push(id);
-            }
-            results.record(outcome, ms);
+            record_completion(
+                &mut results,
+                &mut phase_results,
+                &mut verification_ids,
+                result?,
+            );
         }
         let permit = slots.clone().try_acquire_owned();
-        if results.record_miss(
-            Instant::now().saturating_duration_since(due) > Duration::from_millis(10),
-            permit.is_err(),
-        ) {
+        let late = Instant::now().saturating_duration_since(due) > Duration::from_millis(10);
+        let exhausted = permit.is_err();
+        if results.record_miss(late, exhausted) {
+            phase_results[phase].record_miss(late, exhausted);
             continue;
         }
         let permit = permit.unwrap();
@@ -342,17 +440,18 @@ pub async fn run(root: &Path, options: Options) -> Result<()> {
             let _permit = permit;
             let start = Instant::now();
             let outcome = send(&client, &endpoint, &id, body, false).await;
-            (outcome, start.elapsed().as_secs_f64() * 1000.0, id)
+            (outcome, start.elapsed().as_secs_f64() * 1000.0, id, phase)
         });
     }
     // Include the entire offered-load window, even at one request per second.
-    sleep_until(began + Duration::from_secs(options.seconds as u64)).await;
+    sleep_until(began + Duration::from_secs(schedule.seconds as u64)).await;
     while let Some(result) = tasks.join_next().await {
-        let (outcome, ms, id) = result?;
-        if outcome == Outcome::Ack && verification_ids.len() < 100 {
-            verification_ids.push(id);
-        }
-        results.record(outcome, ms);
+        record_completion(
+            &mut results,
+            &mut phase_results,
+            &mut verification_ids,
+            result?,
+        );
     }
     let load_seconds = began.elapsed().as_secs_f64();
     let load_finished_at = chrono::Utc::now();
@@ -387,7 +486,12 @@ pub async fn run(root: &Path, options: Options) -> Result<()> {
             verified += 1;
         }
     }
-    let report = json!({"schema_version":1,"started_at":started_at.to_rfc3339(),"load_finished_at":load_finished_at.to_rfc3339(),"finished_at":chrono::Utc::now().to_rfc3339(),"client_platform":{"os":std::env::consts::OS,"arch":std::env::consts::ARCH,"family":std::env::consts::FAMILY},"status":if !drained {"drain_timeout"} else if verified != verification_ids.len() {"verification_failed"} else {"completed"},"run_id":run_id,"client_profile":if cfg!(debug_assertions) {"debug"} else {"release"},"settings":{"base_url":base,"rate":options.rate,"seconds":options.seconds,"concurrency":options.concurrency,"payload_padding_bytes":options.payload_bytes,"payload_pattern":format!("{:?}",options.payload_pattern),"timeout_secs":options.timeout_secs,"http_version":"HTTP/1.1","tls_backend":"rustls","custom_ca":options.ca_cert.is_some(),"certificate_validation":true,"drain_timeout_secs":options.drain_timeout_secs},"methodology":{"load_model":"open_loop","schedule_miss":"no available slot or scheduler over 10ms late; mutually exclusive reasons include both conditions; no deferred sends","payload":"synthetic printable ASCII padding, uncompressed, one issue; random is deterministic xorshift per ID, not SDK data","latency":"request task start to response, excluding schedule lag; histogram overflow quantiles are null","automatic_retries":false,"limitations":["Only first up to 100 acknowledged completions checked after drain; no crash injected","Queue samples include all server clients and existing data","Queue drain is not proof of zero loss","Target CPU, memory and disk resources must be collected separately"]},"load":results.report(scheduled,load_seconds),"verification":{"scope":"first up to 100 acknowledged completions; no crash injected","sampled":verification_ids.len(),"verified":verified},"queue_after_load":after_load,"initial_queue":initial,"queue_samples":samples,"final_queue":final_queue,"drained":drained,"drain_seconds":drain_seconds});
+    let mut offset = 0usize;
+    let phases: Vec<Value> = schedule.phases.iter().zip(&phase_results).enumerate().map(|(index,(phase,result))| {
+        let start = offset; offset += phase.seconds;
+        json!({"index":index,"rate":phase.rate,"seconds":phase.seconds,"start_offset_seconds":start,"end_offset_seconds":offset,"load":result.report(phase.rate*phase.seconds, phase.seconds as f64)})
+    }).collect();
+    let report = json!({"schema_version":1,"load_profile":if options.phases.is_empty(){"constant"}else{"phased"},"phases":phases,"started_at":started_at.to_rfc3339(),"load_finished_at":load_finished_at.to_rfc3339(),"finished_at":chrono::Utc::now().to_rfc3339(),"client_platform":{"os":std::env::consts::OS,"arch":std::env::consts::ARCH,"family":std::env::consts::FAMILY},"status":if !drained {"drain_timeout"} else if verified != verification_ids.len() {"verification_failed"} else {"completed"},"run_id":run_id,"client_profile":if cfg!(debug_assertions) {"debug"} else {"release"},"settings":{"base_url":base,"rate":if options.phases.is_empty(){Some(options.rate)}else{None},"seconds":schedule.seconds,"concurrency":options.concurrency,"payload_padding_bytes":options.payload_bytes,"payload_pattern":format!("{:?}",options.payload_pattern),"timeout_secs":options.timeout_secs,"http_version":"HTTP/1.1","tls_backend":"rustls","custom_ca":options.ca_cert.is_some(),"certificate_validation":true,"drain_timeout_secs":options.drain_timeout_secs},"methodology":{"load_model":"open_loop","histogram_storage_bytes":(schedule.phases.len()+1)*2*HISTOGRAM_BINS*std::mem::size_of::<u64>(),"phase_accounting":"Outcomes belong to scheduled phase, including late completions. Phase elapsed_seconds and rate denominator use scheduled duration; aggregate elapsed_seconds includes final in-flight completion. No phase-boundary drain or wait.","schedule_miss":"no available slot or scheduler over 10ms late; mutually exclusive reasons include both conditions; no deferred sends","payload":"synthetic printable ASCII padding, uncompressed, one issue; random is deterministic xorshift per ID, not SDK data","latency":"request task start to response, excluding schedule lag; histogram overflow quantiles are null","automatic_retries":false,"limitations":["Only first up to 100 acknowledged completions checked after drain; no crash injected","Queue samples include all server clients and existing data","Queue drain is not proof of zero loss","Target CPU, memory and disk resources must be collected separately"]},"load":results.report(scheduled,load_seconds),"verification":{"scope":"first up to 100 acknowledged completions; no crash injected","sampled":verification_ids.len(),"verified":verified},"queue_after_load":after_load,"initial_queue":initial,"queue_samples":samples,"final_queue":final_queue,"drained":drained,"drain_seconds":drain_seconds});
     let path = options
         .report
         .unwrap_or_else(|| root.join("target/capacity.json"));
@@ -415,6 +519,7 @@ mod tests {
             read_token: None,
             rate: 1000,
             seconds: 60,
+            phases: Vec::new(),
             concurrency: 128,
             payload_bytes: 1024,
             payload_pattern: PayloadPattern::Random,
@@ -426,7 +531,7 @@ mod tests {
     #[test]
     fn validates_work_bounds() {
         let mut o = options();
-        assert_eq!(o.validate().unwrap(), 60000);
+        assert_eq!(o.validate().unwrap().events, 60000);
         o.rate = 0;
         assert!(o.validate().is_err());
         o.rate = 100000;
@@ -437,11 +542,95 @@ mod tests {
         assert!(o.validate().is_err());
     }
     #[test]
+    fn phase_parser_and_combined_bounds_are_strict() {
+        for invalid in ["", "1", "0:1", "1:0", "100001:1", "1:3601", "1:1:1", "a:1"] {
+            assert!(invalid.parse::<Phase>().is_err(), "{invalid}");
+        }
+        let mut o = options();
+        o.phases = vec!["100:2".parse().unwrap(), "200:3".parse().unwrap()];
+        let schedule = o.validate().unwrap();
+        assert_eq!((schedule.events, schedule.seconds), (800, 5));
+        o.phases = vec!["1:1".parse().unwrap(); 9];
+        assert!(o.validate().is_err());
+        o.phases = vec!["1:1801".parse().unwrap(); 2];
+        assert!(o.validate().is_err());
+        o.phases = vec!["100000:51".parse().unwrap(); 2];
+        assert!(o.validate().is_err());
+        o.phases = vec!["1:450".parse().unwrap(); 8];
+        assert_eq!(o.validate().unwrap().seconds, 3600);
+    }
+
+    #[test]
+    fn phases_conflict_with_explicit_constant_flags_but_not_defaults() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            options: Options,
+        }
+        assert!(
+            Cli::try_parse_from([
+                "test",
+                "--base-url",
+                "http://localhost",
+                "--phase",
+                "1:1",
+                "--phase",
+                "2:1"
+            ])
+            .is_ok()
+        );
+        for flag in ["--rate", "--seconds"] {
+            assert!(
+                Cli::try_parse_from([
+                    "test",
+                    "--base-url",
+                    "http://localhost",
+                    "--phase",
+                    "1:1",
+                    flag,
+                    "1"
+                ])
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn schedule_boundaries_do_not_insert_a_gap_or_reset_global_event_ids() {
+        let mut o = options();
+        o.phases = vec![
+            "2:1".parse().unwrap(),
+            "4:1".parse().unwrap(),
+            "1:2".parse().unwrap(),
+        ];
+        let s = o.validate().unwrap();
+        let actual: Vec<_> = (0..s.events)
+            .map(|id| {
+                let (phase, due) = s.due(id);
+                (id, phase, due.as_secs_f64())
+            })
+            .collect();
+        assert_eq!(
+            actual,
+            vec![
+                (0, 0, 0.0),
+                (1, 0, 0.5),
+                (2, 1, 1.0),
+                (3, 1, 1.25),
+                (4, 1, 1.5),
+                (5, 1, 1.75),
+                (6, 2, 2.0),
+                (7, 2, 3.0)
+            ]
+        );
+    }
+    #[test]
     fn accounts_for_every_scheduled_event() {
         let mut r = Results::default();
-        r.record(Outcome::Ack, 1.0);
-        r.record(Outcome::Rejected(503), 2.0);
-        r.record(Outcome::Ambiguous("timeout"), 3.0);
+        r.record(&Outcome::Ack, 1.0);
+        r.record(&Outcome::Rejected(503), 2.0);
+        r.record(&Outcome::Ambiguous("timeout"), 3.0);
         r.record_miss(false, true);
         let report = r.report(4, 1.0);
         assert_eq!(report["sent"], 3);
@@ -450,6 +639,44 @@ mod tests {
         assert_eq!(report["ambiguous"], 1);
         assert_eq!(report["client_schedule_misses"], 1);
         assert_eq!(report["acknowledged_latency_ms"]["max"], 1.0);
+    }
+
+    #[tokio::test]
+    async fn late_completion_remains_attributed_to_its_scheduled_phase() {
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let mut tasks = JoinSet::new();
+        tasks.spawn(async {
+            wait.await.unwrap();
+            (Outcome::Ack, 1500.0, "first".to_owned(), 0)
+        });
+        tasks.spawn(async { (Outcome::Rejected(503), 10.0, "second".to_owned(), 1) });
+        let mut aggregate = Results::default();
+        let mut phases = vec![Results::default(), Results::default()];
+        let mut ids = Vec::new();
+        record_completion(
+            &mut aggregate,
+            &mut phases,
+            &mut ids,
+            tasks.join_next().await.unwrap().unwrap(),
+        );
+        assert_eq!(phases[1].rejected, 1);
+        assert_eq!(phases[0].ack, 0);
+        release.send(()).unwrap();
+        record_completion(
+            &mut aggregate,
+            &mut phases,
+            &mut ids,
+            tasks.join_next().await.unwrap().unwrap(),
+        );
+        assert_eq!(phases[0].ack, 1);
+        assert_eq!(phases[1].ack, 0);
+        assert_eq!(aggregate.ack, 1);
+        assert_eq!(aggregate.rejected, 1);
+        assert_eq!(ids, vec!["first"]);
+        assert_eq!(
+            phases[0].report(1, 1.0)["acknowledged_latency_ms"]["max"],
+            1500.0
+        );
     }
     #[test]
     fn missed_send_reasons_are_exclusive_and_exhaustive() {
