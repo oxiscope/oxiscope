@@ -133,9 +133,9 @@ that increasing load improves latency generally.
 2. Evaluate retaining serialized payloads across queue admission/persistence to
    avoid the remaining second JSON traversal; preserve normalized IDs,
    whole-envelope rejection, and duplicate semantics.
-3. Measure prepared-statement reuse and commit/index batch sizes with FULL sync,
-   holding database state, issue cardinality, and deployment target constant.
-   Include ACK p99 and queue recovery, not just average throughput.
+3. Prepared-statement reuse is measured below. Next, isolate commit/index batch
+   sizes with FULL sync, holding database state, issue cardinality, and deployment
+   target constant. Include ACK p99 and queue recovery, not just average throughput.
 4. Reduce fingerprint temporary trees only with grouping-identity regression tests.
 5. Stress many-small-field JSON and compressed envelopes under constrained memory.
    Evaluate admission by bytes before decode; observed low RSS on padded events
@@ -200,3 +200,99 @@ for counting prebuilt fixtures. `cargo xtask check` runs these tests, including
 the profiling example, without unstable speed thresholds. The profiler now emits
 39 rows, retaining the old `serialize_size_only` phase alongside
 `serialized_size_counted` so future comparisons can exercise both algorithms.
+
+## SQLite statement reuse
+
+SQLite remains the default and only implemented storage backend. This iteration
+changes SQL execution overhead, not the storage architecture: eight fixed SQL
+statements in inbox enqueue/index drain are cached per connection and reused
+within event loops. Statements are returned before commit; rusqlite clears their
+bindings on cache return, so queued payload parameters are not retained between
+calls. The default statement cache is bounded at 16 entries. WAL FULL, transaction
+boundaries, capacity checks, deduplication, and group sizes remain unchanged.
+
+The baseline is `a57b5a0`; the SQL candidate is `da7ec27`. Both use release builds
+on the same macOS arm64 target described above. The phase probe processes 256
+events per phase, with a fresh database for each size/group combination. Three
+timing runs per version alternate baseline/candidate, candidate/baseline,
+baseline/candidate. The first catalog call is cold; later calls benefit from the
+cache. No builds or other benchmark processes run concurrently with measurements.
+
+| Phase, group 64 | Event size | Baseline mean/event, median of runs | Candidate mean/event, median of runs |
+| --- | ---: | ---: | ---: |
+| Durable enqueue | 1 KiB | 12.08 µs | 9.21 µs |
+| Index drain | 1 KiB | 24.60 µs | 14.80 µs |
+| Durable enqueue | 10 KiB | 34.40 µs | 32.61 µs |
+| Index drain | 10 KiB | 72.80 µs | 55.00 µs |
+| Durable enqueue | 64 KiB | 254.20 µs | 254.83 µs |
+| Index drain | 64 KiB | 207.26 µs | 194.17 µs |
+
+Small-event indexing benefits most in this fixture (approximately 40% lower
+time/event). Large-event enqueue does not show an improvement. Storage-dependent
+phases vary: 10 KiB baseline drain spans 55.17–79.04 µs/event and candidate spans
+52.74–75.61 µs/event. These are exploratory observations, not confidence intervals
+or sustainable EPS promises.
+
+The cost is retained native SQLite memory. After fresh enqueue the candidate
+retains 7,584 additional bytes; after drain it retains 25,632 additional bytes
+in each size/group-64 case. Rust-requested allocation bytes/event increase slightly
+(about 5 during enqueue and 13 during drain), rather than decrease. Statement
+reuse primarily avoids SQL preparation work; it is not an allocation-reduction
+claim. These measurements include SQLite page caches and do not represent process
+RSS or a universal cache-size budget.
+
+[Raw phase and HTTP reports](../tests/profiling/results/macos-arm64/sqlite-statements/)
+retain every run. HTTP uses the same simple padded workload as earlier tests:
+30,000 requests per phase at 1 KiB padding, 6,000 at 64 KiB. Each invocation starts
+a fresh database, then runs concurrency 8 followed by 64 on that database. Three
+baseline/candidate pairs alternate order as above. After observing a 115 ms
+candidate p99 at 64 KiB, two additional pairs were run for that size in reverse
+orders. No samples were excluded. All 480,000 submitted requests received ACKs
+without request errors; this is not full-payload readback or crash verification.
+The phase probe separately verifies every indexed payload.
+
+| Padding / concurrency | Runs/version | Baseline ACK/s | Candidate ACK/s | Baseline ACK p99 | Candidate ACK p99 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 KiB / 8 | 3 | 2,660 | 2,762 | 4.51 ms | 4.36 ms |
+| 1 KiB / 64 | 3 | 15,584 | 19,215 | 7.34 ms | 5.70 ms |
+| 64 KiB / 8 | 5 | 1,420 | 1,428 | 11.67 ms | 10.61 ms |
+| 64 KiB / 64 | 5 | 2,308 | 2,395 | 46.17 ms | 41.74 ms |
+
+Each cell is the median of per-run results, not a pooled percentile. The small
+event stress improvement is consistent across these short runs: baseline
+15,503–15,597 ACK/s versus candidate 18,996–19,292. Large-event behavior is noisy:
+baseline stress p99 spans 36.14–65.16 ms and candidate spans 31.92–115.34 ms;
+candidate stress throughput spans 1,833–2,620 ACK/s. The outlier's cause is not
+established. We make no large-event tail-latency improvement or sustainable
+capacity claim. Follow up with longer constrained Linux runs and sync/checkpoint
+profiling before attributing this variability to storage or scheduling.
+
+Median sampled RSS at concurrency 64 was 21.84 → 21.97 MiB for 1 KiB, and
+63.55 → 63.98 MiB for 64 KiB. These samples are not hard memory bounds. HTTP
+reports record the baseline executable hash
+`f6ca5f046c5f65082343b918f83359a44a1ebc8f05f17bfa882163d34373b67b`
+and candidate hash
+`765a4dd4368e55fe13f659fa31b760b2546aa516bc048bea1c62898d7ff340b4`.
+
+### Benchmark preserved binaries
+
+`cargo xtask benchmark --server-binary PATH` skips rebuilding and runs a preserved
+executable. It records SHA-256 and byte size without putting local paths into the
+report. Supplied binaries are labeled `supplied_binary_unknown` because build
+flags cannot be inferred; record the actual build profile in experiment metadata.
+Keep each executable unchanged throughout the run. Relative paths resolve from
+the caller's working directory.
+
+```sh
+cargo build --release --locked -p oxi-server -p xtask
+cp target/release/oxiscope target/candidate-server
+target/release/xtask benchmark --server-binary target/candidate-server \
+  --requests 30000 --concurrency 8 --overload-concurrency 64 \
+  --payload-bytes 1024 --report target/candidate-http.json
+```
+
+This supports automated baseline/candidate comparisons without switching source
+or compiling during timed runs. Without the option, the command still builds the
+release server and now records its hash too. Regression tests verify content
+identity and path-free metadata, and SQL tests exercise warmed-cache rollback,
+schema invalidation, retries, parameter rebinding, and cache eviction.
