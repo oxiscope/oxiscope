@@ -8,6 +8,8 @@ The [indexing byte-budget experiment](sqlite-index-budget.md) compares real HTTP
 ACK latency, backlog, recovery and memory on a constrained Linux guest.
 The [catch-up scheduling follow-up](sqlite-index-catch-up.md) measures the
 throughput and latency tradeoff of skipping delays while indexing makes progress.
+The [continuous phased-load experiment](phased-capacity.md) adds rate sweeps and
+burst/recovery observations, with explicit per-phase accounting.
 
 The first profiling pass measures the existing ingestion architecture before
 changing production behavior. Keep SQLite WAL and `synchronous=FULL`: a faster

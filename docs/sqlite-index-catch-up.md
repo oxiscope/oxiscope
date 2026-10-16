@@ -55,6 +55,10 @@ The affected row falls outside all six measured resource windows.
 
 ## Next experiment
 
+The follow-up [continuous phased-load experiment](phased-capacity.md) compares
+the middle-sized candidate with the default during rate sweeps and bursts.
+It retains the default and identifies repeatability as the next investigation.
+
 Keep fixed 4 MiB as the default. The next useful comparison is a middle-sized
 catch-up budget with a rate sweep below saturation, followed by a defined burst
 and recovery window. Assess acceptance, ACK tails and indexing lag together;
