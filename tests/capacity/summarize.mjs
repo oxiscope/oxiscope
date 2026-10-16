@@ -77,6 +77,47 @@ export function resources(before, after, rows, hz = 100) {
   const diskDelta = before.disk && after.disk ? Object.fromEntries(Object.keys(before.disk).map((k) => [k.replace('sectors', 'bytes'), (after.disk[k] - before.disk[k]) * 512])) : null;
   return { snapshot_start_epoch: before.epoch, snapshot_end_epoch: after.epoch, snapshot_seconds: seconds, guest_cpu_percent: { busy_excluding_iowait_and_steal: percent(total - delta[3] - delta[4] - delta[7]), iowait: percent(delta[4]), steal: percent(delta[7]), idle: percent(delta[3]) }, process_cpu: processCpu, data_device_io: diskDelta, sampled_memory: { validation: sampleValidation, samples: samples.length, peak_server_rss_mib: peak('rss_kib'), peak_nginx_rss_mib: peak('nginx_rss_kib'), peak_caddy_rss_mib: peak('caddy_rss_kib'), peak_summed_process_rss_mib: sums.length ? Math.max(...sums) : null, min_guest_available_mib: available.length ? Math.min(...available) / 1024 : null } };
 }
+// Count reconciliation assumes an exclusive target; sampled reads do not establish
+// that every acknowledged ID survived. Keep that distinction in machine output.
+export function capacityReport(report) {
+  const count = (value, name) => {
+    if (!Number.isSafeInteger(value) || value < 0) throw new Error(`invalid ${name}`);
+    return value;
+  };
+  const load = report.load;
+  for (const name of ['scheduled', 'sent', 'acknowledged', 'rejected', 'ambiguous', 'client_schedule_misses']) count(load?.[name], name);
+  if (load.scheduled !== load.sent + load.client_schedule_misses
+    || load.sent !== load.acknowledged + load.rejected + load.ambiguous) throw new Error('inconsistent load accounting');
+  const queues = [report.initial_queue, report.queue_after_load, report.final_queue,
+    ...(report.queue_samples ?? []).filter((s) => s.queue).map((s) => s.queue)].filter(Boolean);
+  for (const queue of queues) {
+    for (const name of ['pending_events', 'pending_bytes', 'indexed_events']) count(queue[name], name);
+  }
+  if (typeof report.drain_seconds !== 'number' || !Number.isFinite(report.drain_seconds) || report.drain_seconds < 0) throw new Error('invalid drain duration');
+  const initial = report.initial_queue;
+  const final = report.final_queue;
+  const delta = initial && final ? final.indexed_events - initial.indexed_events : null;
+  const comparable = initial?.pending_events === 0 && final?.pending_events === 0 && load.ambiguous === 0;
+  if (report.status === 'completed' && (!report.drained || final?.pending_events !== 0)) throw new Error('completed report has not drained');
+  const verification = report.verification;
+  count(verification?.sampled, 'sampled');
+  count(verification?.verified, 'verified');
+  if (verification.verified > verification.sampled || verification.sampled > load.acknowledged) throw new Error('inconsistent verification accounting');
+  if (report.status === 'completed' && verification.verified !== verification.sampled) throw new Error('completed report failed sampled verification');
+  return {
+    initial_queue: initial, final_queue: final, drained: report.drained, drain_seconds: report.drain_seconds,
+    reconciliation: {
+      indexed_delta: delta,
+      acknowledged_matches_indexed_delta: comparable ? delta === load.acknowledged : null,
+      assumption: 'Exclusive client, no concurrent deletion or other indexing; count equality is not full-ID or payload verification.',
+    },
+    observed_queue_peak: {
+      pending_events: queues.length ? Math.max(...queues.map((q) => q.pending_events)) : null,
+      pending_bytes: queues.length ? Math.max(...queues.map((q) => q.pending_bytes)) : null,
+      scope: 'Initial, after-load, final and successful periodic observations; transients may be missed.',
+    },
+  };
+}
 export function summarize(directory, metricsPath = join(directory, 'metrics.csv')) {
   const rows = existsSync(metricsPath) ? metrics(readFileSync(metricsPath, 'utf8')) : [];
   const cases = [];
@@ -90,7 +131,7 @@ export function summarize(directory, metricsPath = join(directory, 'metrics.csv'
     const after = snapshot(readFileSync(join(directory, file), 'utf8'));
     const queueSamples = (report.queue_samples ?? []).filter((s) => s.queue);
     const queueSummary = { samples: queueSamples.length, failed_samples: (report.queue_samples ?? []).length - queueSamples.length, max_pending_events: queueSamples.length ? Math.max(...queueSamples.map((s) => s.queue.pending_events)) : null, max_pending_bytes: queueSamples.length ? Math.max(...queueSamples.map((s) => s.queue.pending_bytes)) : null };
-    cases.push({ queue_samples_summary: queueSummary, name, report_status: report.status, settings: { rate: report.settings.rate, seconds: report.settings.seconds, payload_padding_bytes: report.settings.payload_padding_bytes }, load: report.load, queue_after_load: report.queue_after_load, verification: report.verification, resources: resources(before, after, rows) });
+    cases.push({ ...capacityReport(report), queue_samples_summary: queueSummary, name, report_status: report.status, settings: { rate: report.settings.rate, seconds: report.settings.seconds, payload_padding_bytes: report.settings.payload_padding_bytes }, load: report.load, queue_after_load: report.queue_after_load, verification: report.verification, resources: resources(before, after, rows) });
   }
   return { schema_version: 1, methodology: { clock_ticks_per_second: 100, resource_window: 'Guest snapshot bracket, including load, drain, verification and snapshot overhead; not exact request-load interval.', process_cpu: 'Matched PID and starttime only; 100% is one core; snapshot epoch timestamps have one-second precision.', guest_cpu: 'Counter proportions exclude duplicate guest fields; iowait and steal reported separately.', memory: 'Guest-epoch samples strictly inside snapshot bracket, excluding ambiguous whole-second boundaries, matched to the same Oxiscope PID/starttime in both snapshots. Unexpected proxy RSS is retained and flagged. Sampled peaks can miss transients. Summed RSS double-counts shared pages; excludes VMM and host cache.', disk: 'Guest vdb block-layer sectors multiplied by 512; includes filesystem and WAL writes, not physical host device writes.', comparison: 'Exploratory runs; client schedule misses and rejected requests remain in outcomes. Completion is not a lossless capacity verdict.' }, cases };
 }

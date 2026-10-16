@@ -1,6 +1,53 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { processStat, resources, metrics, snapshot } from './summarize.mjs';
+import { processStat, resources, metrics, snapshot, capacityReport } from './summarize.mjs';
+
+function report() {
+  return {
+    status: 'completed', drained: true, drain_seconds: 1.25,
+    load: { scheduled: 12, sent: 11, acknowledged: 10, rejected: 1, ambiguous: 0, client_schedule_misses: 1 },
+    initial_queue: { pending_events: 0, pending_bytes: 0, indexed_events: 5 },
+    queue_after_load: { pending_events: 4, pending_bytes: 4096, indexed_events: 11 },
+    final_queue: { pending_events: 0, pending_bytes: 0, indexed_events: 15 },
+    queue_samples: [{ error: 'queue_sample_failed' }, { queue: { pending_events: 2, pending_bytes: 2048, indexed_events: 13 } }],
+    verification: { sampled: 3, verified: 3 },
+  };
+}
+test('capacity summary reconciles indexed deltas after warmup and retains recovery observations', () => {
+  const r = report();
+  const result = capacityReport(r);
+  assert.equal(result.drain_seconds, 1.25);
+  assert.equal(result.reconciliation.indexed_delta, 10);
+  assert.equal(result.reconciliation.acknowledged_matches_indexed_delta, true);
+  assert.equal(result.observed_queue_peak.pending_events, 4);
+  assert.equal(result.observed_queue_peak.pending_bytes, 4096);
+  r.final_queue.indexed_events--;
+  assert.equal(capacityReport(r).reconciliation.acknowledged_matches_indexed_delta, false);
+  r.initial_queue.pending_events = 1;
+  assert.equal(capacityReport(r).reconciliation.acknowledged_matches_indexed_delta, null);
+  r.initial_queue.pending_events = 0;
+  r.load.rejected = 0; r.load.ambiguous = 1;
+  assert.equal(capacityReport(r).reconciliation.acknowledged_matches_indexed_delta, null);
+});
+test('capacity summary rejects misleading completion and broken accounting, retains failed runs', () => {
+  for (const mutate of [
+    (r) => r.load.sent++,
+    (r) => r.load.acknowledged--,
+    (r) => r.load.rejected = -1,
+    (r) => r.drained = false,
+    (r) => r.final_queue.pending_events = 1,
+    (r) => r.verification.verified = 2,
+    (r) => r.verification.sampled = 11,
+    (r) => r.drain_seconds = Infinity,
+    (r) => r.queue_samples[1].queue.pending_bytes = -1,
+  ]) {
+    const r = report(); mutate(r);
+    assert.throws(() => capacityReport(r));
+  }
+  const failed = report();
+  failed.status = 'drain_timeout'; failed.drained = false; failed.final_queue = null;
+  assert.equal(capacityReport(failed).reconciliation.acknowledged_matches_indexed_delta, null);
+});
 
 test('process stat parses spaces and parentheses without shifting CPU fields', () => {
   const fields = Array(20).fill('0'); fields[0] = 'S'; fields[11] = '150'; fields[12] = '50'; fields[19] = '987';
