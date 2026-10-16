@@ -1,0 +1,1535 @@
+{
+  "schema_version": 1,
+  "notes": [
+    "Nearest-rank percentiles of batch wall times, not HTTP latency. Stage percentiles must not be added.",
+    "Cycle totals include explicit manual checkpoints; final checkpoint is in timed_work_ms but outside cycle distribution.",
+    "Slow-cycle records preserve same-batch correlation. Commit includes automatic checkpoint work.",
+    "Do not combine traced and untraced runs or different platforms when making timing comparisons."
+  ],
+  "runs": [
+    {
+      "source": "untraced-1024-pair1-auto.json",
+      "mode": "auto",
+      "events": 4096,
+      "json_bytes_per_event": 1024,
+      "wal_autocheckpoint_pages": 1000,
+      "timed_work_ms": 291.62210600000003,
+      "final_checkpoint_ms": 3.669176,
+      "enqueue": {
+        "count": 64,
+        "mean_ms": 1.9795159374999998,
+        "p50_ms": 2.083759,
+        "p95_ms": 2.883966,
+        "p99_ms": 6.224117000000001,
+        "max_ms": 6.224117000000001
+      },
+      "enqueue_commit": {
+        "count": 64,
+        "mean_ms": 1.7325866718750005,
+        "p50_ms": 1.876982,
+        "p95_ms": 2.673643,
+        "p99_ms": 5.933683,
+        "max_ms": 5.933683
+      },
+      "drain": {
+        "count": 64,
+        "mean_ms": 2.5197485937499993,
+        "p50_ms": 2.434846,
+        "p95_ms": 3.534824,
+        "p99_ms": 9.216897000000001,
+        "max_ms": 9.216897000000001
+      },
+      "drain_commit": {
+        "count": 64,
+        "mean_ms": 2.085548140625,
+        "p50_ms": 1.9844239999999997,
+        "p95_ms": 2.9728419999999995,
+        "p99_ms": 8.758659,
+        "max_ms": 8.758659
+      },
+      "checkpoint": {
+        "count": 64,
+        "mean_ms": 0,
+        "p50_ms": 0,
+        "p95_ms": 0,
+        "p99_ms": 0,
+        "max_ms": 0
+      },
+      "cycle": {
+        "count": 64,
+        "mean_ms": 4.499264531249999,
+        "p50_ms": 3.7875869999999994,
+        "p95_ms": 9.125235,
+        "p99_ms": 11.55915,
+        "max_ms": 11.55915
+      },
+      "slowest_enqueue_cycles": [
+        {
+          "index": 59,
+          "events": 64,
+          "enqueue_ms": 6.224117000000001,
+          "drain_ms": 3.534824,
+          "enqueue_precommit_ms": 0.278752,
+          "enqueue_commit_ms": 5.933683,
+          "drain_commit_ms": 2.9728419999999995,
+          "checkpoint_ms": 0,
+          "cycle_ms": 9.758941
+        },
+        {
+          "index": 15,
+          "events": 64,
+          "enqueue_ms": 3.879509,
+          "drain_ms": 1.7512370000000002,
+          "enqueue_precommit_ms": 0.351508,
+          "enqueue_commit_ms": 3.5138049999999996,
+          "drain_commit_ms": 1.280597,
+          "checkpoint_ms": 0,
+          "cycle_ms": 5.630746
+        },
+        {
+          "index": 30,
+          "events": 64,
+          "enqueue_ms": 3.215567,
+          "drain_ms": 2.927128,
+          "enqueue_precommit_ms": 0.354163,
+          "enqueue_commit_ms": 2.84829,
+          "drain_commit_ms": 2.2743860000000002,
+          "checkpoint_ms": 0,
+          "cycle_ms": 6.142695
+        }
+      ],
+      "slowest_cycles": [
+        {
+          "index": 14,
+          "events": 64,
+          "enqueue_ms": 2.342253,
+          "drain_ms": 9.216897000000001,
+          "enqueue_precommit_ms": 0.24217299999999997,
+          "enqueue_commit_ms": 2.090762,
+          "drain_commit_ms": 8.758659,
+          "checkpoint_ms": 0,
+          "cycle_ms": 11.55915
+        },
+        {
+          "index": 29,
+          "events": 64,
+          "enqueue_ms": 1.4025249999999998,
+          "drain_ms": 9.114545,
+          "enqueue_precommit_ms": 0.359493,
+          "enqueue_commit_ms": 1.0316109999999998,
+          "drain_commit_ms": 8.679120999999999,
+          "checkpoint_ms": 0,
+          "cycle_ms": 10.51707
+        },
+        {
+          "index": 59,
+          "events": 64,
+          "enqueue_ms": 6.224117000000001,
+          "drain_ms": 3.534824,
+          "enqueue_precommit_ms": 0.278752,
+          "enqueue_commit_ms": 5.933683,
+          "drain_commit_ms": 2.9728419999999995,
+          "checkpoint_ms": 0,
+          "cycle_ms": 9.758941
+        }
+      ]
+    },
+    {
+      "source": "untraced-1024-pair1-manual.json",
+      "mode": "manual",
+      "events": 4096,
+      "json_bytes_per_event": 1024,
+      "wal_autocheckpoint_pages": 0,
+      "timed_work_ms": 513.591222,
+      "final_checkpoint_ms": 0.008326,
+      "enqueue": {
+        "count": 64,
+        "mean_ms": 3.616049468749999,
+        "p50_ms": 3.871855,
+        "p95_ms": 4.136621,
+        "p99_ms": 4.192305,
+        "max_ms": 4.192305
+      },
+      "enqueue_commit": {
+        "count": 64,
+        "mean_ms": 3.3794083593749984,
+        "p50_ms": 3.628279,
+        "p95_ms": 3.880932,
+        "p99_ms": 3.9702490000000004,
+        "max_ms": 3.9702490000000004
+      },
+      "drain": {
+        "count": 64,
+        "mean_ms": 2.02684290625,
+        "p50_ms": 1.7596129999999999,
+        "p95_ms": 2.767218,
+        "p99_ms": 2.9483970000000004,
+        "max_ms": 2.9483970000000004
+      },
+      "drain_commit": {
+        "count": 64,
+        "mean_ms": 1.5831841406250002,
+        "p50_ms": 1.2957349999999999,
+        "p95_ms": 2.3160540000000003,
+        "p99_ms": 2.3686819999999997,
+        "max_ms": 2.3686819999999997
+      },
+      "checkpoint": {
+        "count": 64,
+        "mean_ms": 2.3818403750000003,
+        "p50_ms": 2.365907,
+        "p95_ms": 2.5868,
+        "p99_ms": 2.667431,
+        "max_ms": 2.667431
+      },
+      "cycle": {
+        "count": 64,
+        "mean_ms": 8.02473275,
+        "p50_ms": 7.997957000000001,
+        "p95_ms": 8.904292,
+        "p99_ms": 9.196477999999999,
+        "max_ms": 9.196477999999999
+      },
+      "slowest_enqueue_cycles": [
+        {
+          "index": 21,
+          "events": 64,
+          "enqueue_ms": 4.192305,
+          "drain_ms": 1.800308,
+          "enqueue_precommit_ms": 0.30143400000000004,
+          "enqueue_commit_ms": 3.8780569999999996,
+          "drain_commit_ms": 1.359634,
+          "checkpoint_ms": 2.45309,
+          "cycle_ms": 8.445703
+        },
+        {
+          "index": 58,
+          "events": 64,
+          "enqueue_ms": 4.190621999999999,
+          "drain_ms": 2.635962,
+          "enqueue_precommit_ms": 0.21161600000000003,
+          "enqueue_commit_ms": 3.9702490000000004,
+          "drain_commit_ms": 2.235002,
+          "checkpoint_ms": 2.306636,
+          "cycle_ms": 9.13322
+        },
+        {
+          "index": 14,
+          "events": 64,
+          "enqueue_ms": 4.154192999999999,
+          "drain_ms": 1.572633,
+          "enqueue_precommit_ms": 0.196858,
+          "enqueue_commit_ms": 3.948559,
+          "drain_commit_ms": 1.156244,
+          "checkpoint_ms": 2.237216,
+          "cycle_ms": 7.964041999999999
+        }
+      ],
+      "slowest_cycles": [
+        {
+          "index": 16,
+          "events": 64,
+          "enqueue_ms": 3.97077,
+          "drain_ms": 2.9052459999999996,
+          "enqueue_precommit_ms": 0.20424199999999998,
+          "enqueue_commit_ms": 3.75685,
+          "drain_commit_ms": 2.3160540000000003,
+          "checkpoint_ms": 2.320462,
+          "cycle_ms": 9.196477999999999
+        },
+        {
+          "index": 58,
+          "events": 64,
+          "enqueue_ms": 4.190621999999999,
+          "drain_ms": 2.635962,
+          "enqueue_precommit_ms": 0.21161600000000003,
+          "enqueue_commit_ms": 3.9702490000000004,
+          "drain_commit_ms": 2.235002,
+          "checkpoint_ms": 2.306636,
+          "cycle_ms": 9.13322
+        },
+        {
+          "index": 39,
+          "events": 64,
+          "enqueue_ms": 4.097928,
+          "drain_ms": 2.5925819999999997,
+          "enqueue_precommit_ms": 0.29395,
+          "enqueue_commit_ms": 3.781176,
+          "drain_commit_ms": 2.19131,
+          "checkpoint_ms": 2.297519,
+          "cycle_ms": 8.988029
+        }
+      ]
+    },
+    {
+      "source": "untraced-1024-pair2-auto.json",
+      "mode": "auto",
+      "events": 4096,
+      "json_bytes_per_event": 1024,
+      "wal_autocheckpoint_pages": 1000,
+      "timed_work_ms": 306.78432599999996,
+      "final_checkpoint_ms": 3.576442,
+      "enqueue": {
+        "count": 64,
+        "mean_ms": 1.8843048437499998,
+        "p50_ms": 1.34694,
+        "p95_ms": 3.2649690000000002,
+        "p99_ms": 7.614017,
+        "max_ms": 7.614017
+      },
+      "enqueue_commit": {
+        "count": 64,
+        "mean_ms": 1.6498970625,
+        "p50_ms": 1.1192039999999999,
+        "p95_ms": 2.945963,
+        "p99_ms": 7.332390999999999,
+        "max_ms": 7.332390999999999
+      },
+      "drain": {
+        "count": 64,
+        "mean_ms": 2.8533183437500003,
+        "p50_ms": 2.6304119999999998,
+        "p95_ms": 4.752914,
+        "p99_ms": 8.555099,
+        "max_ms": 8.555099
+      },
+      "drain_commit": {
+        "count": 64,
+        "mean_ms": 2.416850875,
+        "p50_ms": 2.225044,
+        "p95_ms": 4.089563,
+        "p99_ms": 8.144971,
+        "max_ms": 8.144971
+      },
+      "checkpoint": {
+        "count": 64,
+        "mean_ms": 0,
+        "p50_ms": 0,
+        "p95_ms": 0,
+        "p99_ms": 0,
+        "max_ms": 0
+      },
+      "cycle": {
+        "count": 64,
+        "mean_ms": 4.737623187499999,
+        "p50_ms": 3.907632,
+        "p95_ms": 9.620182,
+        "p99_ms": 12.366931,
+        "max_ms": 12.366931
+      },
+      "slowest_enqueue_cycles": [
+        {
+          "index": 59,
+          "events": 64,
+          "enqueue_ms": 7.614017,
+          "drain_ms": 4.752914,
+          "enqueue_precommit_ms": 0.269404,
+          "enqueue_commit_ms": 7.332390999999999,
+          "drain_commit_ms": 4.089563,
+          "checkpoint_ms": 0,
+          "cycle_ms": 12.366931
+        },
+        {
+          "index": 45,
+          "events": 64,
+          "enqueue_ms": 4.103739000000001,
+          "drain_ms": 1.7664250000000001,
+          "enqueue_precommit_ms": 0.29104499999999994,
+          "enqueue_commit_ms": 3.796714,
+          "drain_commit_ms": 1.314079,
+          "checkpoint_ms": 0,
+          "cycle_ms": 5.870164000000001
+        },
+        {
+          "index": 30,
+          "events": 64,
+          "enqueue_ms": 3.2730740000000003,
+          "drain_ms": 2.73604,
+          "enqueue_precommit_ms": 0.242333,
+          "enqueue_commit_ms": 3.020442,
+          "drain_commit_ms": 2.137299,
+          "checkpoint_ms": 0,
+          "cycle_ms": 6.009114
+        }
+      ],
+      "slowest_cycles": [
+        {
+          "index": 59,
+          "events": 64,
+          "enqueue_ms": 7.614017,
+          "drain_ms": 4.752914,
+          "enqueue_precommit_ms": 0.269404,
+          "enqueue_commit_ms": 7.332390999999999,
+          "drain_commit_ms": 4.089563,
+          "checkpoint_ms": 0,
+          "cycle_ms": 12.366931
+        },
+        {
+          "index": 44,
+          "events": 64,
+          "enqueue_ms": 2.124776,
+          "drain_ms": 8.555099,
+          "enqueue_precommit_ms": 0.190517,
+          "enqueue_commit_ms": 1.9253829999999998,
+          "drain_commit_ms": 8.144971,
+          "checkpoint_ms": 0,
+          "cycle_ms": 10.679875000000001
+        },
+        {
+          "index": 14,
+          "events": 64,
+          "enqueue_ms": 2.245913,
+          "drain_ms": 8.252112,
+          "enqueue_precommit_ms": 0.20725799999999997,
+          "enqueue_commit_ms": 2.030129,
+          "drain_commit_ms": 7.836594000000001,
+          "checkpoint_ms": 0,
+          "cycle_ms": 10.498025
+        }
+      ]
+    },
+    {
+      "source": "untraced-1024-pair2-manual.json",
+      "mode": "manual",
+      "events": 4096,
+      "json_bytes_per_event": 1024,
+      "wal_autocheckpoint_pages": 0,
+      "timed_work_ms": 546.5585380000001,
+      "final_checkpoint_ms": 0.008546,
+      "enqueue": {
+        "count": 64,
+        "mean_ms": 3.8502451875,
+        "p50_ms": 3.977653,
+        "p95_ms": 4.307811,
+        "p99_ms": 4.769594999999999,
+        "max_ms": 4.769594999999999
+      },
+      "enqueue_commit": {
+        "count": 64,
+        "mean_ms": 3.611738015625,
+        "p50_ms": 3.749496,
+        "p95_ms": 4.086657,
+        "p99_ms": 4.450648,
+        "max_ms": 4.450648
+      },
+      "drain": {
+        "count": 64,
+        "mean_ms": 2.190717109375,
+        "p50_ms": 1.876542,
+        "p95_ms": 3.002489,
+        "p99_ms": 3.233561,
+        "max_ms": 3.233561
+      },
+      "drain_commit": {
+        "count": 64,
+        "mean_ms": 1.740264203125,
+        "p50_ms": 1.3597940000000002,
+        "p95_ms": 2.5214080000000005,
+        "p99_ms": 2.6377459999999995,
+        "max_ms": 2.6377459999999995
+      },
+      "checkpoint": {
+        "count": 64,
+        "mean_ms": 2.4988813281250013,
+        "p50_ms": 2.396764,
+        "p95_ms": 2.663143,
+        "p99_ms": 7.432759,
+        "max_ms": 7.432759
+      },
+      "cycle": {
+        "count": 64,
+        "mean_ms": 8.539843625,
+        "p50_ms": 8.273212000000001,
+        "p95_ms": 9.800299,
+        "p99_ms": 14.586826000000002,
+        "max_ms": 14.586826000000002
+      },
+      "slowest_enqueue_cycles": [
+        {
+          "index": 22,
+          "events": 64,
+          "enqueue_ms": 4.769594999999999,
+          "drain_ms": 1.675195,
+          "enqueue_precommit_ms": 0.30511099999999997,
+          "enqueue_commit_ms": 4.450648,
+          "drain_commit_ms": 1.2544369999999998,
+          "checkpoint_ms": 2.663143,
+          "cycle_ms": 9.107933
+        },
+        {
+          "index": 28,
+          "events": 64,
+          "enqueue_ms": 4.608624000000001,
+          "drain_ms": 3.233561,
+          "enqueue_precommit_ms": 0.200034,
+          "enqueue_commit_ms": 4.399834,
+          "drain_commit_ms": 2.6377459999999995,
+          "checkpoint_ms": 2.841316,
+          "cycle_ms": 10.683501
+        },
+        {
+          "index": 5,
+          "events": 64,
+          "enqueue_ms": 4.438616,
+          "drain_ms": 1.519434,
+          "enqueue_precommit_ms": 0.29065299999999994,
+          "enqueue_commit_ms": 4.13616,
+          "drain_commit_ms": 1.135384,
+          "checkpoint_ms": 2.315162,
+          "cycle_ms": 8.273212000000001
+        }
+      ],
+      "slowest_cycles": [
+        {
+          "index": 63,
+          "events": 64,
+          "enqueue_ms": 4.151578000000001,
+          "drain_ms": 3.002489,
+          "enqueue_precommit_ms": 0.196147,
+          "enqueue_commit_ms": 3.946886,
+          "drain_commit_ms": 2.6035619999999997,
+          "checkpoint_ms": 7.432759,
+          "cycle_ms": 14.586826000000002
+        },
+        {
+          "index": 28,
+          "events": 64,
+          "enqueue_ms": 4.608624000000001,
+          "drain_ms": 3.233561,
+          "enqueue_precommit_ms": 0.200034,
+          "enqueue_commit_ms": 4.399834,
+          "drain_commit_ms": 2.6377459999999995,
+          "checkpoint_ms": 2.841316,
+          "cycle_ms": 10.683501
+        },
+        {
+          "index": 15,
+          "events": 64,
+          "enqueue_ms": 4.2371289999999995,
+          "drain_ms": 3.1197880000000002,
+          "enqueue_precommit_ms": 0.19467500000000001,
+          "enqueue_commit_ms": 4.0334769999999995,
+          "drain_commit_ms": 2.5214080000000005,
+          "checkpoint_ms": 2.541616,
+          "cycle_ms": 9.898532999999999
+        }
+      ]
+    },
+    {
+      "source": "untraced-1024-pair3-auto.json",
+      "mode": "auto",
+      "events": 4096,
+      "json_bytes_per_event": 1024,
+      "wal_autocheckpoint_pages": 1000,
+      "timed_work_ms": 305.57846799999993,
+      "final_checkpoint_ms": 3.654869,
+      "enqueue": {
+        "count": 64,
+        "mean_ms": 1.7922947500000002,
+        "p50_ms": 1.28761,
+        "p95_ms": 3.159913,
+        "p99_ms": 6.935308,
+        "max_ms": 6.935308
+      },
+      "enqueue_commit": {
+        "count": 64,
+        "mean_ms": 1.5635348124999995,
+        "p50_ms": 1.06916,
+        "p95_ms": 2.936194,
+        "p99_ms": 6.639254,
+        "max_ms": 6.639254
+      },
+      "drain": {
+        "count": 64,
+        "mean_ms": 2.9252614843749996,
+        "p50_ms": 2.637706,
+        "p95_ms": 5.120801999999999,
+        "p99_ms": 9.097704,
+        "max_ms": 9.097704
+      },
+      "drain_commit": {
+        "count": 64,
+        "mean_ms": 2.49689771875,
+        "p50_ms": 2.237066,
+        "p95_ms": 4.514077,
+        "p99_ms": 8.514042,
+        "max_ms": 8.514042
+      },
+      "checkpoint": {
+        "count": 64,
+        "mean_ms": 0,
+        "p50_ms": 0,
+        "p95_ms": 0,
+        "p99_ms": 0,
+        "max_ms": 0
+      },
+      "cycle": {
+        "count": 64,
+        "mean_ms": 4.717556234375,
+        "p50_ms": 3.930746,
+        "p95_ms": 8.918277999999999,
+        "p99_ms": 12.05611,
+        "max_ms": 12.05611
+      },
+      "slowest_enqueue_cycles": [
+        {
+          "index": 59,
+          "events": 64,
+          "enqueue_ms": 6.935308,
+          "drain_ms": 5.120801999999999,
+          "enqueue_precommit_ms": 0.279563,
+          "enqueue_commit_ms": 6.639254,
+          "drain_commit_ms": 4.514077,
+          "checkpoint_ms": 0,
+          "cycle_ms": 12.05611
+        },
+        {
+          "index": 15,
+          "events": 64,
+          "enqueue_ms": 3.293352,
+          "drain_ms": 1.76368,
+          "enqueue_precommit_ms": 0.29393,
+          "enqueue_commit_ms": 2.984395,
+          "drain_commit_ms": 1.3263220000000002,
+          "checkpoint_ms": 0,
+          "cycle_ms": 5.0570319999999995
+        },
+        {
+          "index": 30,
+          "events": 64,
+          "enqueue_ms": 3.2495100000000003,
+          "drain_ms": 2.841918,
+          "enqueue_precommit_ms": 0.29992199999999997,
+          "enqueue_commit_ms": 2.936194,
+          "drain_commit_ms": 2.3568399999999996,
+          "checkpoint_ms": 0,
+          "cycle_ms": 6.0914280000000005
+        }
+      ],
+      "slowest_cycles": [
+        {
+          "index": 59,
+          "events": 64,
+          "enqueue_ms": 6.935308,
+          "drain_ms": 5.120801999999999,
+          "enqueue_precommit_ms": 0.279563,
+          "enqueue_commit_ms": 6.639254,
+          "drain_commit_ms": 4.514077,
+          "checkpoint_ms": 0,
+          "cycle_ms": 12.05611
+        },
+        {
+          "index": 14,
+          "events": 64,
+          "enqueue_ms": 2.5032240000000003,
+          "drain_ms": 9.097704,
+          "enqueue_precommit_ms": 0.242534,
+          "enqueue_commit_ms": 2.252164,
+          "drain_commit_ms": 8.514042,
+          "checkpoint_ms": 0,
+          "cycle_ms": 11.600928
+        },
+        {
+          "index": 29,
+          "events": 64,
+          "enqueue_ms": 1.259367,
+          "drain_ms": 8.558575000000001,
+          "enqueue_precommit_ms": 0.205935,
+          "enqueue_commit_ms": 1.045567,
+          "drain_commit_ms": 8.034885000000001,
+          "checkpoint_ms": 0,
+          "cycle_ms": 9.817942
+        }
+      ]
+    },
+    {
+      "source": "untraced-1024-pair3-manual.json",
+      "mode": "manual",
+      "events": 4096,
+      "json_bytes_per_event": 1024,
+      "wal_autocheckpoint_pages": 0,
+      "timed_work_ms": 531.8117250000001,
+      "final_checkpoint_ms": 0.006292,
+      "enqueue": {
+        "count": 64,
+        "mean_ms": 3.7371157343750006,
+        "p50_ms": 3.957776,
+        "p95_ms": 4.225146,
+        "p99_ms": 4.364256999999999,
+        "max_ms": 4.364256999999999
+      },
+      "enqueue_commit": {
+        "count": 64,
+        "mean_ms": 3.4811940312500007,
+        "p50_ms": 3.716454,
+        "p95_ms": 3.986059,
+        "p99_ms": 4.055999999999999,
+        "max_ms": 4.055999999999999
+      },
+      "drain": {
+        "count": 64,
+        "mean_ms": 2.171145140625,
+        "p50_ms": 1.850092,
+        "p95_ms": 2.994774,
+        "p99_ms": 3.1177940000000004,
+        "max_ms": 3.1177940000000004
+      },
+      "drain_commit": {
+        "count": 64,
+        "mean_ms": 1.7224432031249997,
+        "p50_ms": 1.390933,
+        "p95_ms": 2.504857,
+        "p99_ms": 2.590237,
+        "max_ms": 2.590237
+      },
+      "checkpoint": {
+        "count": 64,
+        "mean_ms": 2.401199015625,
+        "p50_ms": 2.397115,
+        "p95_ms": 2.632295,
+        "p99_ms": 2.756618,
+        "max_ms": 2.756618
+      },
+      "cycle": {
+        "count": 64,
+        "mean_ms": 8.309459890625,
+        "p50_ms": 8.190738,
+        "p95_ms": 9.455763999999999,
+        "p99_ms": 9.717915,
+        "max_ms": 9.717915
+      },
+      "slowest_enqueue_cycles": [
+        {
+          "index": 50,
+          "events": 64,
+          "enqueue_ms": 4.364256999999999,
+          "drain_ms": 1.695182,
+          "enqueue_precommit_ms": 0.29556299999999996,
+          "enqueue_commit_ms": 4.055999999999999,
+          "drain_commit_ms": 1.302768,
+          "checkpoint_ms": 2.378541,
+          "cycle_ms": 8.43798
+        },
+        {
+          "index": 2,
+          "events": 64,
+          "enqueue_ms": 4.30748,
+          "drain_ms": 2.9044749999999997,
+          "enqueue_precommit_ms": 0.30976,
+          "enqueue_commit_ms": 3.986059,
+          "drain_commit_ms": 2.467607,
+          "checkpoint_ms": 2.4157,
+          "cycle_ms": 9.627655
+        },
+        {
+          "index": 33,
+          "events": 64,
+          "enqueue_ms": 4.250414,
+          "drain_ms": 2.0686210000000003,
+          "enqueue_precommit_ms": 0.223428,
+          "enqueue_commit_ms": 4.01887,
+          "drain_commit_ms": 1.451286,
+          "checkpoint_ms": 2.216598,
+          "cycle_ms": 8.535633
+        }
+      ],
+      "slowest_cycles": [
+        {
+          "index": 47,
+          "events": 64,
+          "enqueue_ms": 4.1089389999999995,
+          "drain_ms": 2.994774,
+          "enqueue_precommit_ms": 0.28160700000000005,
+          "enqueue_commit_ms": 3.814027,
+          "drain_commit_ms": 2.590237,
+          "checkpoint_ms": 2.614202,
+          "cycle_ms": 9.717915
+        },
+        {
+          "index": 2,
+          "events": 64,
+          "enqueue_ms": 4.30748,
+          "drain_ms": 2.9044749999999997,
+          "enqueue_precommit_ms": 0.30976,
+          "enqueue_commit_ms": 3.986059,
+          "drain_commit_ms": 2.467607,
+          "checkpoint_ms": 2.4157,
+          "cycle_ms": 9.627655
+        },
+        {
+          "index": 63,
+          "events": 64,
+          "enqueue_ms": 4.064285,
+          "drain_ms": 2.900718,
+          "enqueue_precommit_ms": 0.30531200000000003,
+          "enqueue_commit_ms": 3.7468610000000004,
+          "drain_commit_ms": 2.42643,
+          "checkpoint_ms": 2.5328,
+          "cycle_ms": 9.497803
+        }
+      ]
+    },
+    {
+      "source": "untraced-65536-pair1-auto.json",
+      "mode": "auto",
+      "events": 4096,
+      "json_bytes_per_event": 65536,
+      "wal_autocheckpoint_pages": 1000,
+      "timed_work_ms": 3524.0335639999994,
+      "final_checkpoint_ms": 0.019827,
+      "enqueue": {
+        "count": 64,
+        "mean_ms": 27.676665140624994,
+        "p50_ms": 27.106072,
+        "p95_ms": 31.455441,
+        "p99_ms": 34.212931000000005,
+        "max_ms": 34.212931000000005
+      },
+      "enqueue_commit": {
+        "count": 64,
+        "mean_ms": 21.208232296875003,
+        "p50_ms": 20.881605,
+        "p95_ms": 24.337562000000002,
+        "p99_ms": 25.869208000000004,
+        "max_ms": 25.869208000000004
+      },
+      "drain": {
+        "count": 64,
+        "mean_ms": 27.386049499999995,
+        "p50_ms": 27.374374,
+        "p95_ms": 28.812154999999997,
+        "p99_ms": 30.447575,
+        "max_ms": 30.447575
+      },
+      "drain_commit": {
+        "count": 64,
+        "mean_ms": 18.294535406250002,
+        "p50_ms": 18.112333000000003,
+        "p95_ms": 19.98631,
+        "p99_ms": 20.495682000000002,
+        "max_ms": 20.495682000000002
+      },
+      "checkpoint": {
+        "count": 64,
+        "mean_ms": 0,
+        "p50_ms": 0,
+        "p95_ms": 0,
+        "p99_ms": 0,
+        "max_ms": 0
+      },
+      "cycle": {
+        "count": 64,
+        "mean_ms": 55.06271464062499,
+        "p50_ms": 54.715847,
+        "p95_ms": 58.552306,
+        "p99_ms": 62.050843,
+        "max_ms": 62.050843
+      },
+      "slowest_enqueue_cycles": [
+        {
+          "index": 2,
+          "events": 64,
+          "enqueue_ms": 34.212931000000005,
+          "drain_ms": 27.837912,
+          "enqueue_precommit_ms": 8.67365,
+          "enqueue_commit_ms": 25.526517,
+          "drain_commit_ms": 18.050948,
+          "checkpoint_ms": 0,
+          "cycle_ms": 62.050843
+        },
+        {
+          "index": 62,
+          "events": 64,
+          "enqueue_ms": 32.200624999999995,
+          "drain_ms": 25.832469,
+          "enqueue_precommit_ms": 6.385689,
+          "enqueue_commit_ms": 25.798966,
+          "drain_commit_ms": 17.886470000000003,
+          "checkpoint_ms": 0,
+          "cycle_ms": 58.03309399999999
+        },
+        {
+          "index": 38,
+          "events": 64,
+          "enqueue_ms": 32.042609,
+          "drain_ms": 28.515228999999998,
+          "enqueue_precommit_ms": 6.156781,
+          "enqueue_commit_ms": 25.869208000000004,
+          "drain_commit_ms": 18.428635,
+          "checkpoint_ms": 0,
+          "cycle_ms": 60.557838
+        }
+      ],
+      "slowest_cycles": [
+        {
+          "index": 2,
+          "events": 64,
+          "enqueue_ms": 34.212931000000005,
+          "drain_ms": 27.837912,
+          "enqueue_precommit_ms": 8.67365,
+          "enqueue_commit_ms": 25.526517,
+          "drain_commit_ms": 18.050948,
+          "checkpoint_ms": 0,
+          "cycle_ms": 62.050843
+        },
+        {
+          "index": 38,
+          "events": 64,
+          "enqueue_ms": 32.042609,
+          "drain_ms": 28.515228999999998,
+          "enqueue_precommit_ms": 6.156781,
+          "enqueue_commit_ms": 25.869208000000004,
+          "drain_commit_ms": 18.428635,
+          "checkpoint_ms": 0,
+          "cycle_ms": 60.557838
+        },
+        {
+          "index": 44,
+          "events": 64,
+          "enqueue_ms": 30.542493000000004,
+          "drain_ms": 28.653678,
+          "enqueue_precommit_ms": 6.359319999999999,
+          "enqueue_commit_ms": 24.164017,
+          "drain_commit_ms": 19.887655,
+          "checkpoint_ms": 0,
+          "cycle_ms": 59.19617100000001
+        }
+      ]
+    },
+    {
+      "source": "untraced-65536-pair1-manual.json",
+      "mode": "manual",
+      "events": 4096,
+      "json_bytes_per_event": 65536,
+      "wal_autocheckpoint_pages": 0,
+      "timed_work_ms": 2825.808584,
+      "final_checkpoint_ms": 0.016321,
+      "enqueue": {
+        "count": 64,
+        "mean_ms": 16.725877000000004,
+        "p50_ms": 16.530232999999996,
+        "p95_ms": 17.716121,
+        "p99_ms": 21.325686,
+        "max_ms": 21.325686
+      },
+      "enqueue_commit": {
+        "count": 64,
+        "mean_ms": 10.2631951875,
+        "p50_ms": 10.098697,
+        "p95_ms": 10.787887,
+        "p99_ms": 15.067535,
+        "max_ms": 15.067535
+      },
+      "drain": {
+        "count": 64,
+        "mean_ms": 15.473639046875002,
+        "p50_ms": 15.492379999999999,
+        "p95_ms": 16.882471000000002,
+        "p99_ms": 19.976620999999998,
+        "max_ms": 19.976620999999998
+      },
+      "drain_commit": {
+        "count": 64,
+        "mean_ms": 9.463271828125,
+        "p50_ms": 9.395531,
+        "p95_ms": 10.51202,
+        "p99_ms": 13.403371000000002,
+        "max_ms": 13.403371000000002
+      },
+      "checkpoint": {
+        "count": 64,
+        "mean_ms": 11.953488062499998,
+        "p50_ms": 11.811442,
+        "p95_ms": 13.50416,
+        "p99_ms": 16.709858,
+        "max_ms": 16.709858
+      },
+      "cycle": {
+        "count": 64,
+        "mean_ms": 44.15300410937499,
+        "p50_ms": 44.111773,
+        "p95_ms": 46.561426999999995,
+        "p99_ms": 52.212173,
+        "max_ms": 52.212173
+      },
+      "slowest_enqueue_cycles": [
+        {
+          "index": 31,
+          "events": 64,
+          "enqueue_ms": 21.325686,
+          "drain_ms": 13.516653,
+          "enqueue_precommit_ms": 6.235318,
+          "enqueue_commit_ms": 15.067535,
+          "drain_commit_ms": 8.889846,
+          "checkpoint_ms": 10.535184,
+          "cycle_ms": 45.377523000000004
+        },
+        {
+          "index": 9,
+          "events": 64,
+          "enqueue_ms": 20.149355,
+          "drain_ms": 14.773444999999999,
+          "enqueue_precommit_ms": 9.810999000000002,
+          "enqueue_commit_ms": 10.322506,
+          "drain_commit_ms": 8.915393,
+          "checkpoint_ms": 11.550033,
+          "cycle_ms": 46.472832999999994
+        },
+        {
+          "index": 0,
+          "events": 64,
+          "enqueue_ms": 18.898745,
+          "drain_ms": 19.976620999999998,
+          "enqueue_precommit_ms": 3.9768319999999995,
+          "enqueue_commit_ms": 14.913327,
+          "drain_commit_ms": 13.403371000000002,
+          "checkpoint_ms": 13.336807,
+          "cycle_ms": 52.212173
+        }
+      ],
+      "slowest_cycles": [
+        {
+          "index": 0,
+          "events": 64,
+          "enqueue_ms": 18.898745,
+          "drain_ms": 19.976620999999998,
+          "enqueue_precommit_ms": 3.9768319999999995,
+          "enqueue_commit_ms": 14.913327,
+          "drain_commit_ms": 13.403371000000002,
+          "checkpoint_ms": 13.336807,
+          "cycle_ms": 52.212173
+        },
+        {
+          "index": 47,
+          "events": 64,
+          "enqueue_ms": 16.411780000000004,
+          "drain_ms": 15.941049999999997,
+          "enqueue_precommit_ms": 6.1475740000000005,
+          "enqueue_commit_ms": 10.246203000000001,
+          "drain_commit_ms": 9.978522000000002,
+          "checkpoint_ms": 16.709858,
+          "cycle_ms": 49.062687999999994
+        },
+        {
+          "index": 57,
+          "events": 64,
+          "enqueue_ms": 17.716121,
+          "drain_ms": 16.882471000000002,
+          "enqueue_precommit_ms": 6.786779999999999,
+          "enqueue_commit_ms": 10.910025,
+          "drain_commit_ms": 10.457759,
+          "checkpoint_ms": 13.50416,
+          "cycle_ms": 48.102752
+        }
+      ]
+    },
+    {
+      "source": "untraced-65536-pair2-auto.json",
+      "mode": "auto",
+      "events": 4096,
+      "json_bytes_per_event": 65536,
+      "wal_autocheckpoint_pages": 1000,
+      "timed_work_ms": 10367.403038999997,
+      "final_checkpoint_ms": 0.020268,
+      "enqueue": {
+        "count": 64,
+        "mean_ms": 109.547743921875,
+        "p50_ms": 132.084843,
+        "p95_ms": 219.252215,
+        "p99_ms": 258.841577,
+        "max_ms": 258.841577
+      },
+      "enqueue_commit": {
+        "count": 64,
+        "mean_ms": 86.43719940624999,
+        "p50_ms": 99.114809,
+        "p95_ms": 189.236299,
+        "p99_ms": 216.75142499999998,
+        "max_ms": 216.75142499999998
+      },
+      "drain": {
+        "count": 64,
+        "mean_ms": 52.44261187499998,
+        "p50_ms": 29.242891,
+        "p95_ms": 157.61632999999998,
+        "p99_ms": 163.343255,
+        "max_ms": 163.343255
+      },
+      "drain_commit": {
+        "count": 64,
+        "mean_ms": 40.582708984375,
+        "p50_ms": 21.363666000000002,
+        "p95_ms": 129.563075,
+        "p99_ms": 136.179776,
+        "max_ms": 136.179776
+      },
+      "checkpoint": {
+        "count": 64,
+        "mean_ms": 0,
+        "p50_ms": 0,
+        "p95_ms": 0,
+        "p99_ms": 0,
+        "max_ms": 0
+      },
+      "cycle": {
+        "count": 64,
+        "mean_ms": 161.99035579687504,
+        "p50_ms": 161.448811,
+        "p95_ms": 373.28947700000003,
+        "p99_ms": 391.364159,
+        "max_ms": 391.364159
+      },
+      "slowest_enqueue_cycles": [
+        {
+          "index": 20,
+          "events": 64,
+          "enqueue_ms": 258.841577,
+          "drain_ms": 57.820506,
+          "enqueue_precommit_ms": 42.070595000000004,
+          "enqueue_commit_ms": 216.75142499999998,
+          "drain_commit_ms": 22.683436,
+          "checkpoint_ms": 0,
+          "cycle_ms": 316.662083
+        },
+        {
+          "index": 6,
+          "events": 64,
+          "enqueue_ms": 228.020904,
+          "drain_ms": 163.343255,
+          "enqueue_precommit_ms": 36.561856,
+          "enqueue_commit_ms": 191.439251,
+          "drain_commit_ms": 131.33819599999998,
+          "checkpoint_ms": 0,
+          "cycle_ms": 391.364159
+        },
+        {
+          "index": 3,
+          "events": 64,
+          "enqueue_ms": 223.11845,
+          "drain_ms": 51.939361000000005,
+          "enqueue_precommit_ms": 32.760712999999996,
+          "enqueue_commit_ms": 190.345163,
+          "drain_commit_ms": 22.057324,
+          "checkpoint_ms": 0,
+          "cycle_ms": 275.057811
+        }
+      ],
+      "slowest_cycles": [
+        {
+          "index": 6,
+          "events": 64,
+          "enqueue_ms": 228.020904,
+          "drain_ms": 163.343255,
+          "enqueue_precommit_ms": 36.561856,
+          "enqueue_commit_ms": 191.439251,
+          "drain_commit_ms": 131.33819599999998,
+          "checkpoint_ms": 0,
+          "cycle_ms": 391.364159
+        },
+        {
+          "index": 25,
+          "events": 64,
+          "enqueue_ms": 219.252215,
+          "drain_ms": 157.61632999999998,
+          "enqueue_precommit_ms": 35.737964999999996,
+          "enqueue_commit_ms": 183.497209,
+          "drain_commit_ms": 126.827636,
+          "checkpoint_ms": 0,
+          "cycle_ms": 376.868545
+        },
+        {
+          "index": 28,
+          "events": 64,
+          "enqueue_ms": 215.494464,
+          "drain_ms": 158.37063,
+          "enqueue_precommit_ms": 32.660907,
+          "enqueue_commit_ms": 182.81761699999998,
+          "drain_commit_ms": 127.346136,
+          "checkpoint_ms": 0,
+          "cycle_ms": 373.865094
+        }
+      ]
+    },
+    {
+      "source": "untraced-65536-pair2-manual.json",
+      "mode": "manual",
+      "events": 4096,
+      "json_bytes_per_event": 65536,
+      "wal_autocheckpoint_pages": 0,
+      "timed_work_ms": 8993.367666000002,
+      "final_checkpoint_ms": 0.015739,
+      "enqueue": {
+        "count": 64,
+        "mean_ms": 62.627814015625,
+        "p50_ms": 20.843303,
+        "p95_ms": 128.866521,
+        "p99_ms": 151.614077,
+        "max_ms": 151.614077
+      },
+      "enqueue_commit": {
+        "count": 64,
+        "mean_ms": 44.66492118749999,
+        "p50_ms": 12.209597000000002,
+        "p95_ms": 94.68160300000001,
+        "p99_ms": 112.283771,
+        "max_ms": 112.283771
+      },
+      "drain": {
+        "count": 64,
+        "mean_ms": 55.125798499999995,
+        "p50_ms": 18.155162999999998,
+        "p95_ms": 115.050308,
+        "p99_ms": 126.891025,
+        "max_ms": 126.891025
+      },
+      "drain_commit": {
+        "count": 64,
+        "mean_ms": 48.757846187500014,
+        "p50_ms": 12.225868,
+        "p95_ms": 108.83079,
+        "p99_ms": 120.34748,
+        "max_ms": 120.34748
+      },
+      "checkpoint": {
+        "count": 64,
+        "mean_ms": 22.767511343750005,
+        "p50_ms": 12.846098,
+        "p95_ms": 44.680929,
+        "p99_ms": 105.349845,
+        "max_ms": 105.349845
+      },
+      "cycle": {
+        "count": 64,
+        "mean_ms": 140.521123859375,
+        "p50_ms": 55.720546,
+        "p95_ms": 271.87152,
+        "p99_ms": 329.978361,
+        "max_ms": 329.978361
+      },
+      "slowest_enqueue_cycles": [
+        {
+          "index": 52,
+          "events": 64,
+          "enqueue_ms": 151.614077,
+          "drain_ms": 82.127911,
+          "enqueue_precommit_ms": 39.307644,
+          "enqueue_commit_ms": 112.283771,
+          "drain_commit_ms": 75.71838799999999,
+          "checkpoint_ms": 25.110078,
+          "cycle_ms": 258.852066
+        },
+        {
+          "index": 51,
+          "events": 64,
+          "enqueue_ms": 151.174144,
+          "drain_ms": 126.891025,
+          "enqueue_precommit_ms": 42.536235999999995,
+          "enqueue_commit_ms": 108.62199799999999,
+          "drain_commit_ms": 120.34748,
+          "checkpoint_ms": 35.31292,
+          "cycle_ms": 313.37808900000005
+        },
+        {
+          "index": 50,
+          "events": 64,
+          "enqueue_ms": 140.146309,
+          "drain_ms": 121.79688300000001,
+          "enqueue_precommit_ms": 38.43397,
+          "enqueue_commit_ms": 101.694496,
+          "drain_commit_ms": 115.470463,
+          "checkpoint_ms": 34.002667,
+          "cycle_ms": 295.94585900000004
+        }
+      ],
+      "slowest_cycles": [
+        {
+          "index": 38,
+          "events": 64,
+          "enqueue_ms": 124.02945999999999,
+          "drain_ms": 100.599056,
+          "enqueue_precommit_ms": 31.174144000000002,
+          "enqueue_commit_ms": 92.83821400000001,
+          "drain_commit_ms": 94.07709200000001,
+          "checkpoint_ms": 105.349845,
+          "cycle_ms": 329.978361
+        },
+        {
+          "index": 51,
+          "events": 64,
+          "enqueue_ms": 151.174144,
+          "drain_ms": 126.891025,
+          "enqueue_precommit_ms": 42.536235999999995,
+          "enqueue_commit_ms": 108.62199799999999,
+          "drain_commit_ms": 120.34748,
+          "checkpoint_ms": 35.31292,
+          "cycle_ms": 313.37808900000005
+        },
+        {
+          "index": 50,
+          "events": 64,
+          "enqueue_ms": 140.146309,
+          "drain_ms": 121.79688300000001,
+          "enqueue_precommit_ms": 38.43397,
+          "enqueue_commit_ms": 101.694496,
+          "drain_commit_ms": 115.470463,
+          "checkpoint_ms": 34.002667,
+          "cycle_ms": 295.94585900000004
+        }
+      ]
+    },
+    {
+      "source": "untraced-65536-pair3-auto.json",
+      "mode": "auto",
+      "events": 4096,
+      "json_bytes_per_event": 65536,
+      "wal_autocheckpoint_pages": 1000,
+      "timed_work_ms": 6940.307786000001,
+      "final_checkpoint_ms": 0.021019,
+      "enqueue": {
+        "count": 64,
+        "mean_ms": 56.63452642187499,
+        "p50_ms": 26.910947,
+        "p95_ms": 164.067581,
+        "p99_ms": 229.26427099999998,
+        "max_ms": 229.26427099999998
+      },
+      "enqueue_commit": {
+        "count": 64,
+        "mean_ms": 44.371074921875014,
+        "p50_ms": 21.148023,
+        "p95_ms": 131.528693,
+        "p99_ms": 195.98894399999998,
+        "max_ms": 195.98894399999998
+      },
+      "drain": {
+        "count": 64,
+        "mean_ms": 51.8074543125,
+        "p50_ms": 26.728524999999998,
+        "p95_ms": 161.154761,
+        "p99_ms": 234.86909899999998,
+        "max_ms": 234.86909899999998
+      },
+      "drain_commit": {
+        "count": 64,
+        "mean_ms": 39.967345468750004,
+        "p50_ms": 18.727814,
+        "p95_ms": 129.343203,
+        "p99_ms": 195.990076,
+        "max_ms": 195.990076
+      },
+      "checkpoint": {
+        "count": 64,
+        "mean_ms": 0,
+        "p50_ms": 0,
+        "p95_ms": 0,
+        "p99_ms": 0,
+        "max_ms": 0
+      },
+      "cycle": {
+        "count": 64,
+        "mean_ms": 108.44198073437498,
+        "p50_ms": 53.688475999999994,
+        "p95_ms": 313.87051,
+        "p99_ms": 464.13336999999996,
+        "max_ms": 464.13336999999996
+      },
+      "slowest_enqueue_cycles": [
+        {
+          "index": 23,
+          "events": 64,
+          "enqueue_ms": 229.26427099999998,
+          "drain_ms": 234.86909899999998,
+          "enqueue_precommit_ms": 33.253135,
+          "enqueue_commit_ms": 195.98894399999998,
+          "drain_commit_ms": 195.990076,
+          "checkpoint_ms": 0,
+          "cycle_ms": 464.13336999999996
+        },
+        {
+          "index": 27,
+          "events": 64,
+          "enqueue_ms": 220.276592,
+          "drain_ms": 161.154761,
+          "enqueue_precommit_ms": 42.568456,
+          "enqueue_commit_ms": 177.69024299999998,
+          "drain_commit_ms": 129.513092,
+          "checkpoint_ms": 0,
+          "cycle_ms": 381.431353
+        },
+        {
+          "index": 35,
+          "events": 64,
+          "enqueue_ms": 165.02724699999996,
+          "drain_ms": 163.326725,
+          "enqueue_precommit_ms": 33.483346,
+          "enqueue_commit_ms": 131.528693,
+          "drain_commit_ms": 129.343203,
+          "checkpoint_ms": 0,
+          "cycle_ms": 328.353972
+        }
+      ],
+      "slowest_cycles": [
+        {
+          "index": 23,
+          "events": 64,
+          "enqueue_ms": 229.26427099999998,
+          "drain_ms": 234.86909899999998,
+          "enqueue_precommit_ms": 33.253135,
+          "enqueue_commit_ms": 195.98894399999998,
+          "drain_commit_ms": 195.990076,
+          "checkpoint_ms": 0,
+          "cycle_ms": 464.13336999999996
+        },
+        {
+          "index": 27,
+          "events": 64,
+          "enqueue_ms": 220.276592,
+          "drain_ms": 161.154761,
+          "enqueue_precommit_ms": 42.568456,
+          "enqueue_commit_ms": 177.69024299999998,
+          "drain_commit_ms": 129.513092,
+          "checkpoint_ms": 0,
+          "cycle_ms": 381.431353
+        },
+        {
+          "index": 35,
+          "events": 64,
+          "enqueue_ms": 165.02724699999996,
+          "drain_ms": 163.326725,
+          "enqueue_precommit_ms": 33.483346,
+          "enqueue_commit_ms": 131.528693,
+          "drain_commit_ms": 129.343203,
+          "checkpoint_ms": 0,
+          "cycle_ms": 328.353972
+        }
+      ]
+    },
+    {
+      "source": "untraced-65536-pair3-manual.json",
+      "mode": "manual",
+      "events": 4096,
+      "json_bytes_per_event": 65536,
+      "wal_autocheckpoint_pages": 0,
+      "timed_work_ms": 2855.9129169999997,
+      "final_checkpoint_ms": 0.018154,
+      "enqueue": {
+        "count": 64,
+        "mean_ms": 16.618297156249998,
+        "p50_ms": 16.348312,
+        "p95_ms": 19.835878,
+        "p99_ms": 22.709946,
+        "max_ms": 22.709946
+      },
+      "enqueue_commit": {
+        "count": 64,
+        "mean_ms": 10.486781125,
+        "p50_ms": 10.195457999999999,
+        "p95_ms": 12.87366,
+        "p99_ms": 14.992665,
+        "max_ms": 14.992665
+      },
+      "drain": {
+        "count": 64,
+        "mean_ms": 16.146100453125005,
+        "p50_ms": 15.838207,
+        "p95_ms": 18.23936,
+        "p99_ms": 20.175403000000003,
+        "max_ms": 20.175403000000003
+      },
+      "drain_commit": {
+        "count": 64,
+        "mean_ms": 9.948350281249999,
+        "p50_ms": 9.750456,
+        "p95_ms": 11.883377000000001,
+        "p99_ms": 13.25844,
+        "max_ms": 13.25844
+      },
+      "checkpoint": {
+        "count": 64,
+        "mean_ms": 11.858958062499996,
+        "p50_ms": 11.701848,
+        "p95_ms": 13.161439,
+        "p99_ms": 14.165728,
+        "max_ms": 14.165728
+      },
+      "cycle": {
+        "count": 64,
+        "mean_ms": 44.623355671875,
+        "p50_ms": 44.194328,
+        "p95_ms": 49.333446,
+        "p99_ms": 52.569411,
+        "max_ms": 52.569411
+      },
+      "slowest_enqueue_cycles": [
+        {
+          "index": 46,
+          "events": 64,
+          "enqueue_ms": 22.709946,
+          "drain_ms": 15.606694000000001,
+          "enqueue_precommit_ms": 7.6977850000000005,
+          "enqueue_commit_ms": 14.992665,
+          "drain_commit_ms": 9.196669,
+          "checkpoint_ms": 11.361179,
+          "cycle_ms": 49.677819
+        },
+        {
+          "index": 12,
+          "events": 64,
+          "enqueue_ms": 20.858129999999996,
+          "drain_ms": 15.260826,
+          "enqueue_precommit_ms": 6.116005,
+          "enqueue_commit_ms": 14.727518,
+          "drain_commit_ms": 9.422642,
+          "checkpoint_ms": 10.906929,
+          "cycle_ms": 47.025884999999995
+        },
+        {
+          "index": 29,
+          "events": 64,
+          "enqueue_ms": 20.742785,
+          "drain_ms": 17.227858,
+          "enqueue_precommit_ms": 7.835361000000001,
+          "enqueue_commit_ms": 12.87366,
+          "drain_commit_ms": 11.570671,
+          "checkpoint_ms": 11.362803,
+          "cycle_ms": 49.333446
+        }
+      ],
+      "slowest_cycles": [
+        {
+          "index": 0,
+          "events": 64,
+          "enqueue_ms": 18.282031,
+          "drain_ms": 20.175403000000003,
+          "enqueue_precommit_ms": 4.223834,
+          "enqueue_commit_ms": 14.048819000000002,
+          "drain_commit_ms": 13.25844,
+          "checkpoint_ms": 14.111977,
+          "cycle_ms": 52.569411
+        },
+        {
+          "index": 27,
+          "events": 64,
+          "enqueue_ms": 19.835878,
+          "drain_ms": 18.429376,
+          "enqueue_precommit_ms": 9.240151,
+          "enqueue_commit_ms": 10.573025,
+          "drain_commit_ms": 11.883377000000001,
+          "checkpoint_ms": 12.027276,
+          "cycle_ms": 50.29253
+        },
+        {
+          "index": 46,
+          "events": 64,
+          "enqueue_ms": 22.709946,
+          "drain_ms": 15.606694000000001,
+          "enqueue_precommit_ms": 7.6977850000000005,
+          "enqueue_commit_ms": 14.992665,
+          "drain_commit_ms": 9.196669,
+          "checkpoint_ms": 11.361179,
+          "cycle_ms": 49.677819
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,93 @@
+{
+  "source_commit": "45787881a26b3750cfe64f4ca77dd94c61ff0e60",
+  "release_binary_sha256": "606df2ecd3c409c288c4e0bce709195bba21f85fd8d8a9defc06be8c211f21ef",
+  "build": "cargo build --release --locked -j2 -p oxi-catalog --example sqlite_latency",
+  "target": "Linux x86_64 Firecracker 1.15.1",
+  "guest_kernel": "6.1.102",
+  "guest_distribution": "Ubuntu 24.04",
+  "guest_vcpus": 1,
+  "guest_memory_mib": 256,
+  "guest_memtotal_kib": 238252,
+  "guest_swap_bytes": 0,
+  "clock_ticks_per_second": 100,
+  "storage": {
+    "data_image_logical_bytes": 2147483648,
+    "guest_filesystem": "ext4",
+    "host_filesystem": "btrfs on encrypted NVMe",
+    "host_data_image_nocow": true,
+    "host_data_image_compression": false,
+    "firecracker_cache_type": "Writeback",
+    "temporary_parent": "/data/tmp",
+    "host_page_cache_budget": "not limited by guest RAM",
+    "disk_iops_limit": "none"
+  },
+  "workload": {
+    "untraced_events_per_run": 4096,
+    "traced_events_per_run": 1024,
+    "exact_json_sizes": [
+      1024,
+      65536
+    ],
+    "pairs_per_size": 3,
+    "pair_mode_order": [
+      [
+        "auto",
+        "manual"
+      ],
+      [
+        "manual",
+        "auto"
+      ],
+      [
+        "auto",
+        "manual"
+      ]
+    ],
+    "database": "fresh temporary database for every invocation",
+    "warmup": false,
+    "cache_flush_between_runs": false
+  },
+  "collection": {
+    "memory_sampling_interval_ms": 500,
+    "memory_fields": [
+      "profiler RSS KiB",
+      "guest MemAvailable KiB",
+      "data filesystem available KiB"
+    ],
+    "counters": "Raw guest /proc/stat, /proc/diskstats, /proc/meminfo and df before/after each run",
+    "strace_version": "6.8",
+    "strace_arguments": "-f -c -w -e trace=fsync,fdatasync,pwrite64,write,ftruncate,sync_file_range",
+    "tracing_scope": "Entire profiler process including setup, verification, final checkpoint, reporting and teardown; syscall times cannot be assigned exclusively to timed stages",
+    "no_other_own_host_builds_during_timing": true
+  },
+  "retained_reports": {
+    "untraced": 12,
+    "traced": 2
+  },
+  "attempt_history": [
+    {
+      "size": 65536,
+      "pair": 3,
+      "mode": "auto",
+      "attempt": 1,
+      "retained": false,
+      "reason": "External RSS sampler raced with profiler exit; ps returned 1 under pipefail, so orchestration stopped before after-counters. A retry reused the output filename and overwrote a valid-looking profiler JSON. Its measurements are not recoverable from existing artifacts; this lost observation is explicitly disclosed."
+    },
+    {
+      "size": 65536,
+      "pair": 3,
+      "mode": "auto",
+      "attempt": 2,
+      "retained_file": "untraced-65536-pair3-auto.json",
+      "reason": "Rerun after making sampler tolerate the profiler process disappearing."
+    }
+  ],
+  "caveats": [
+    "Diagnostic phase experiment, not HTTP capacity or an isolated fsync benchmark.",
+    "Sampling and SSH control consume guest resources; 500 ms RSS sampling can miss peaks.",
+    "All untraced work completed before traced work. Trace-induced latency is not mixed with untraced timing.",
+    "The host was shared and not CPU-pinned; host page cache and VMM overhead are outside guest memory budget.",
+    "Manual PASSIVE per cycle changes checkpoint frequency, not only where time is attributed.",
+    "One earlier valid-looking timing output was overwritten as documented; the retained dataset is not every attempted invocation."
+  ]
+}

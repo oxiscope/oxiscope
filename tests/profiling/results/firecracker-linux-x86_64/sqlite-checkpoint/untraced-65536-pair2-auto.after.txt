@@ -1,0 +1,75 @@
+epoch_seconds 1792157621
+cpu  742 0 799 24776 2015 0 2 1 0 0
+cpu0 742 0 799 24776 2015 0 2 1 0 0
+intr 36091 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 695 27767 467 2 0 0
+ctxt 74541
+btime 1792157337
+processes 1037
+procs_running 1
+procs_blocked 0
+softirq 29821 0 4366 0 435 0 0 10 0 0 25010
+   7       0 loop0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+   7       1 loop1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+   7       2 loop2 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+   7       3 loop3 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+   7       4 loop4 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+   7       5 loop5 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+   7       6 loop6 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+   7       7 loop7 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+ 254       0 vda 2187 0 49566 1837 528 0 6640 109 0 168 1977 0 0 0 0 11 30
+ 254      16 vdb 80828 0 1932330 5918 360791 0 7964968 273720 0 21888 298330 0 0 0 0 5280 18690
+MemTotal:         238252 kB
+MemFree:          205152 kB
+MemAvailable:     212468 kB
+Buffers:            3888 kB
+Cached:             9156 kB
+SwapCached:            0 kB
+Active:             8696 kB
+Inactive:           7752 kB
+Active(anon):         32 kB
+Inactive(anon):     4264 kB
+Active(file):       8664 kB
+Inactive(file):     3488 kB
+Unevictable:           4 kB
+Mlocked:               0 kB
+SwapTotal:             0 kB
+SwapFree:              0 kB
+Zswap:                 0 kB
+Zswapped:              0 kB
+Dirty:                80 kB
+Writeback:             0 kB
+AnonPages:          3408 kB
+Mapped:             3724 kB
+Shmem:               888 kB
+KReclaimable:       2548 kB
+Slab:               7744 kB
+SReclaimable:       2548 kB
+SUnreclaim:         5196 kB
+KernelStack:         928 kB
+PageTables:          272 kB
+SecPageTables:         0 kB
+NFS_Unstable:          0 kB
+Bounce:                0 kB
+WritebackTmp:          0 kB
+CommitLimit:      119124 kB
+Committed_AS:       6332 kB
+VmallocTotal:   34359738367 kB
+VmallocUsed:        5500 kB
+VmallocChunk:          0 kB
+Percpu:              200 kB
+AnonHugePages:         0 kB
+ShmemHugePages:        0 kB
+ShmemPmdMapped:        0 kB
+FileHugePages:         0 kB
+FilePmdMapped:         0 kB
+HugePages_Total:       0
+HugePages_Free:        0
+HugePages_Rsvd:        0
+HugePages_Surp:        0
+Hugepagesize:       2048 kB
+Hugetlb:               0 kB
+DirectMap4k:       22528 kB
+DirectMap2M:      239616 kB
+DirectMap1G:           0 kB
+Filesystem      1B-blocks    Used  Available Use% Mounted on
+/dev/vdb       2040373248 1110016 1915113472   1% /data

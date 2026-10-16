@@ -1,0 +1,1447 @@
+{
+  "enqueue_group_max": 64,
+  "events": 4096,
+  "final_checkpoint": {
+    "busy": 0,
+    "checkpointed_pages": 1054,
+    "elapsed": {
+      "nanos": 20268,
+      "secs": 0
+    },
+    "log_pages": 1054
+  },
+  "final_queue": {
+    "indexed_events": 4096,
+    "oldest_received_at": null,
+    "pending_bytes": 0,
+    "pending_events": 0
+  },
+  "json_bytes_per_event": 65536,
+  "mode": "auto",
+  "notes": [
+    "Fresh database; no warmup. Generation, reporting, metadata reads and verification excluded from timed work.",
+    "Manual PASSIVE after each enqueue/drain cycle differs in frequency from default page-triggered checkpoints; attribution experiment, not a production recommendation.",
+    "Commit includes automatic checkpoint work when enabled; wall time does not isolate fsync.",
+    "Single writer, one issue, bounded groups; no HTTP or concurrent readers. WAL file size is allocated length, not outstanding checkpoint work."
+  ],
+  "platform": {
+    "arch": "x86_64",
+    "os": "linux"
+  },
+  "samples": [
+    {
+      "checkpoint": null,
+      "drains": [
+        {
+          "elapsed_us": 131205.027,
+          "events": 64,
+          "timing": {
+            "commit_us": 89806.6,
+            "normalization_us": 0.0,
+            "precommit_us": 41142.147
+          }
+        }
+      ],
+      "enqueue": {
+        "commit_us": 189236.299,
+        "normalization_us": 9.718,
+        "precommit_us": 3894.2870000000003
+      },
+      "enqueue_elapsed_us": 193141.266,
+      "events": 64,
+      "wal_bytes_after_cycle": 4317792
+    },
+    {
+      "checkpoint": null,
+      "drains": [
+        {
+          "elapsed_us": 109006.177,
+          "events": 64,
+          "timing": {
+            "commit_us": 99505.96100000001,
+            "normalization_us": 0.0,
+            "precommit_us": 9133.591
+          }
+        }
+      ],
+      "enqueue": {
+        "commit_us": 29283.305999999997,
+        "normalization_us": 12.814,
+        "precommit_us": 6893.229
+      },
+      "enqueue_elapsed_us": 36190.07,
+      "events": 64,
+      "wal_bytes_after_cycle": 4317792
+    },
+    {
+      "checkpoint": null,
+      "drains": [
+        {
+          "elapsed_us": 36076.617999999995,
+          "events": 64,
+          "timing": {
+            "commit_us": 28720.974,
+            "normalization_us": 0.0,
+            "precommit_us": 6999.408
+          }
+        }
+      ],
+      "enqueue": {
+        "commit_us": 106687.219,
+        "normalization_us": 12.153,
+        "precommit_us": 30895.693
+      },
+      "enqueue_elapsed_us": 137595.715,
+      "events": 64,
+      "wal_bytes_after_cycle": 4321912
+    },
+    {
+      "checkpoint": null,
+      "drains": [
+        {
+          "elapsed_us": 51939.361000000004,
+          "events": 64,
+          "timing": {
+            "commit_us": 22057.324,
+            "normalization_us": 0.0,
+            "precommit_us": 29647.228000000003
+          }
+        }
+      ],
+      "enqueue": {
+        "commit_us": 190345.163,
+        "normalization_us": 11.732000000000001,
+        "precommit_us": 32760.712999999996
+      },
+      "enqueue_elapsed_us": 223118.44999999998,
+      "events": 64,
+      "wal_bytes_after_cycle": 4326032
+    },
+    {
+      "checkpoint": null,
+      "drains": [
+        {
+          "elapsed_us": 29534.365999999998,
+          "events": 64,
+          "timing": {
+            "commit_us": 22263.791,
+            "normalization_us": 0.0,
+            "precommit_us": 7040.214
+          }
+        }
+      ],
+      "enqueue": {
+        "commit_us": 100156.518,
+        "normalization_us": 11.491000000000001,
+        "precommit_us": 36553.811
+      },
+      "enqueue_elapsed_us": 136722.402,
+      "events": 64,
+      "wal_bytes_after_cycle": 4334272
+    },
+    {
+      "checkpoint": null,
+      "drains": [
+        {
+          "elapsed_us": 143303.126,
+          "events": 64,
+          "timing": {
+            "commit_us": 136179.776,
+            "normalization_us": 0.0,
+            "precommit_us": 6873.262
+          }
+        }
+      ],
+      "enqueue": {
+        "commit_us": 101232.091,
+        "normalization_us": 13.193999999999999,
+        "precommit_us": 37026.606
+      },
+      "enqueue_elapsed_us": 138272.332,
+      "events": 64,
+      "wal_bytes_after_cycle": 4334272
+    },
+    {
+      "checkpoint": null,
+      "drains": [
+        {
+          "elapsed_us": 163343.255,
+          "events": 64,
+          "timing": {
+            "commit_us": 131338.196,
+            "normalization_us": 0.0,
+            "precommit_us": 31747.668
+          }
+        }
+      ],
+      "enqueue": {
+        "commit_us": 191439.25100000002,
+        "normalization_us": 18.836000000000002,
+        "precommit_us": 36561.856
+      },
+      "enqueue_elapsed_us": 228020.904,
+      "events": 64,
+      "wal_bytes_after_cycle": 4334272
+    },
+    {
+      "checkpoint": null,
+      "drains": [
+        {
+          "elapsed_us": 27219.083000000002,
+          "events": 64,
+          "timing": {
+            "commit_us": 19904.686,
+            "normalization_us": 0.0,
+            "precommit_us": 6995.2
+          }
+        }
+      ],
+      "enqueue": {
+        "commit_us": 101224.95700000001,
+        "normalization_us": 28.082,
+        "precommit_us": 34550.803
+      },
+      "enqueue_elapsed_us": 135804.755,
+      "events": 64,
+      "wal_bytes_after_cycle": 4334272
+    },
+    {
+      "checkpoint": null,
+      "drains": [
+        {
+          "elapsed_us": 28655.842,
+          "events": 64,
+          "timing": {
+            "commit_us": 21363.666,
+            "normalization_us": 0.0,
+            "precommit_us": 7073.707
+          }
+        }
+      ],
+      "enqueue": {
+        "commit_us": 102032.909,
+        "normalization_us": 12.493,
+        "precommit_us": 33006.514
+      },
+      "enqueue_elapsed_us": 135052.627,
+      "events": 64,
+      "wal_bytes_after_cycle": 4334272
+    },
+    {
+      "checkpoint": null,
+      "drains": [
+        {
+          "elapsed_us": 29242.891,
+          "events": 64,
+          "timing": {
+            "commit_us": 21725.864,
+            "normalization_us": 0.0,
+            "precommit_us": 7301.193
+          }
+        }
+      ],
+      "enqueue": {
+        "commit_us": 102733.56,
+        "normalization_us": 14.267000000000001,
+        "precommit_us": 33620.170999999995
+      },
+      "enqueue_elapsed_us": 136368.589,
+      "events": 64,
+      "wal_bytes_after_cycle": 4334272
+    },
+    {
+      "checkpoint": null,
+      "drains": [
+        {
+          "elapsed_us": 28479.262000000002,
+          "events": 64,
+          "timing": {
+            "commit_us": 21264.782,
+            "normalization_us": 0.0,
+            "precommit_us": 6975.713
+          }
+        }
+      ],
+      "enqueue": {
+        "commit_us": 99114.809,
+        "normalization_us": 14.738,
+        "precommit_us": 34077.978
+      },
+      "enqueue_elapsed_us": 133208.466,
+      "events": 64,
+      "wal_bytes_after_cycle": 4334272
+    },
+    {
+      "checkpoint": null,
+      "drains": [
+        {
+          "elapsed_us": 28972.796,
+          "events": 64,
+          "timing": {
+            "commit_us": 21488.219,
+            "normalization_us": 0.0,
+            "precommit_us": 7268.2609999999995
+          }
+        }
+      ],
+      "enqueue": {
+        "commit_us": 100319.643,
+        "normalization_us": 13.355,
+        "precommit_us": 31751.054
+      },
+      "enqueue_elapsed_us": 132084.843,
+      "events": 64,
+      "wal_bytes_after_cycle": 4334272
+    },
+    {
+      "checkpoint": null,
+      "drains": [
+        {
+          "elapsed_us": 27480.542999999998,
+          "events": 64,
+          "timing": {
+            "commit_us": 20150.106,
+            "normalization_us": 0.0,
+            "precommit_us": 7073.585999999999
+          }
+        }
+      ],
+      "enqueue": {
+        "commit_us": 99382.71999999999,
+        "normalization_us": 21.060000000000002,
+        "precommit_us": 32119.863999999998
+      },
+      "enqueue_elapsed_us": 131524.255,
+      "events": 64,
+      "wal_bytes_after_cycle": 4334272
+    },
+    {
+      "checkpoint": null,
+      "drains": [
+        {
+          "elapsed_us": 162459.101,
+          "events": 64,
+          "timing": {
+            "commit_us": 126243.984,
+            "normalization_us": 0.0,
+            "precommit_us": 35997.901
+          }
+        }
+      ],
+      "enqueue": {
+        "commit_us": 178624.06,
+        "normalization_us": 14.166,
+        "precommit_us": 32191.368
+      },
+      "enqueue_elapsed_us": 210830.37600000002,
+      "events": 64,
+      "wal_bytes_after_cycle": 4334272
+    },
+    {
+      "checkpoint": null,
+      "drains": [
+        {
+          "elapsed_us": 137540.092,
+          "events": 64,
+          "timing": {
+            "commit_us": 129563.075,
+            "normalization_us": 0.0,
+            "precommit_us": 7735.314
+          }
+        }
+      ],
+      "enqueue": {
+        "commit_us": 97993.76,
+        "normalization_us": 14.658,
+        "precommit_us": 32423.783
+      },
+      "enqueue_elapsed_us": 130432.78199999999,
+      "events": 64,
+      "wal_bytes_after_cycle": 4334272
+    },
+    {
+      "checkpoint": null,
+      "drains": [
+        {
+          "elapsed_us": 135177.19,
+          "events": 64,
+          "timing": {
+            "commit_us": 127438.79899999998,
+            "normalization_us": 0.0,
+            "precommit_us": 7474.888
+          }
+        }
+      ],
+      "enqueue": {
+        "commit_us": 102509.581,
+        "normalization_us": 14.227,
+        "precommit_us": 31797.09
+      },
+      "enqueue_elapsed_us": 134321.38900000002,
+      "events": 64,
+      "wal_bytes_after_cycle": 4334272
+    },
+    {
+      "checkpoint": null,
+      "drains": [
+        {
+          "elapsed_us": 28656.924,
+          "events": 64,
+          "timing": {
+            "commit_us": 20693.493,
+            "normalization_us": 0.0,
+            "precommit_us": 7600.5830000000005
+          }
+        }
+      ],
+      "enqueue": {
+        "commit_us": 112707.37299999999,
+        "normalization_us": 12.874,
+        "precommit_us": 36448.354
+      },
+      "enqueue_elapsed_us": 149169.393,
+      "events": 64,
+      "wal_bytes_after_cycle": 4334272
+    },
+    {
+      "checkpoint": null,
+      "drains": [
+        {
+          "elapsed_us": 27737.254,
+          "events": 64,
+          "timing": {
+            "commit_us": 20304.864999999998,
+            "normalization_us": 0.0,
+            "precommit_us": 7096.219
+          }
+        }
+      ],
+      "enqueue": {
+        "commit_us": 110878.421,
+        "normalization_us": 18.675,
+        "precommit_us": 39475.849
+      },
+      "enqueue_elapsed_us": 150373.69700000001,
+      "events": 64,
+      "wal_bytes_after_cycle": 4334272
+    },
+    {
+      "checkpoint": null,
+      "drains": [
+        {
+          "elapsed_us": 26522.860999999997,
+          "events": 64,
+          "timing": {
+            "commit_us": 19440.017,
+            "normalization_us": 0.0,
+            "precommit_us": 6851.742
+          }
+        }
+      ],
+      "enqueue": {
+        "commit_us": 115994.264,
+        "normalization_us": 19.115,
+        "precommit_us": 37195.051999999996
+      },
+      "enqueue_elapsed_us": 153208.912,
+      "events": 64,
+      "wal_bytes_after_cycle": 4334272
+    },
+    {
+      "checkpoint": null,
+      "drains": [
+        {
+          "elapsed_us": 27412.135000000002,
+          "events": 64,
+          "timing": {
+            "commit_us": 20221.619,
+            "normalization_us": 0.0,
+            "precommit_us": 6959.072999999999
+          }
+        }
+      ],
+      "enqueue": {
+        "commit_us": 117519.92899999999,
+        "normalization_us": 19.075,
+        "precommit_us": 38461.632000000005
+      },
+      "enqueue_elapsed_us": 156001.348,
+      "events": 64,
+      "wal_bytes_after_cycle": 4334272
+    },
+    {
+      "checkpoint": null,
+      "drains": [
+        {
+          "elapsed_us": 57820.506,
+          "events": 64,
+          "timing": {
+            "commit_us": 22683.436,
+            "normalization_us": 0.0,
+            "precommit_us": 34911.789
+          }
+        }
+      ],
+      "enqueue": {
+        "commit_us": 216751.425,
+        "normalization_us": 18.635,
+        "precommit_us": 42070.595
+      },
+      "enqueue_elapsed_us": 258841.577,
+      "events": 64,
+      "wal_bytes_after_cycle": 4334272
+    },
+    {
+      "checkpoint": null,
+      "drains": [
+        {
+          "elapsed_us": 27946.365,
+          "events": 64,
+          "timing": {
+            "commit_us": 20134.978000000003,
+            "normalization_us": 0.0,
+            "precommit_us": 7557.963
+          }
+        }
+      ],
+      "enqueue": {
+        "commit_us": 90598.072,
+        "normalization_us": 22.070999999999998,
+        "precommit_us": 21761.331
+      },
+      "enqueue_elapsed_us": 112382.175,
+      "events": 64,
+      "wal_bytes_after_cycle": 4342512
+    },
+    {
+      "checkpoint": null,
+      "drains": [
+        {
+          "elapsed_us": 27145.095,
+          "events": 64,
+          "timing": {
+            "commit_us": 19575.250999999997,
+            "normalization_us": 0.0,
+            "precommit_us": 7340.125
+          }
+        }
+      ],
+      "enqueue": {
+        "commit_us": 97906.978,
+        "normalization_us": 15.909999999999998,
+        "precommit_us": 37140.389
+      },
+      "enqueue_elapsed_us": 135064.079,
+      "events": 64,
+      "wal_bytes_after_cycle": 4342512
+    },
+    {
+      "checkpoint": null,
+      "drains": [
+        {
+          "elapsed_us": 27715.291999999998,
+          "events": 64,
+          "timing": {
+            "commit_us": 20602.543,
+            "normalization_us": 0.0,
+            "precommit_us": 6878.211
+          }
+        }
+      ],
+      "enqueue": {
+        "commit_us": 100743.706,
+        "normalization_us": 15.388,
+        "precommit_us": 33483.276
+      },
+      "enqueue_elapsed_us": 134242.91199999998,
+      "events": 64,
+      "wal_bytes_after_cycle": 4342512
+    },
+    {
+      "checkpoint": null,
+      "drains": [
+        {
+          "elapsed_us": 27928.281,
+          "events": 64,
+          "timing": {
+            "commit_us": 20422.605,
+            "normalization_us": 0.0,
+            "precommit_us": 7272.669
+          }
+        }
+      ],
+      "enqueue": {
+        "commit_us": 100074.58499999999,
+        "normalization_us": 15.288999999999998,
+        "precommit_us": 33429.945
+      },
+      "enqueue_elapsed_us": 133520.53,
+      "events": 64,
+      "wal_bytes_after_cycle": 4342512
+    },
+    {
+      "checkpoint": null,
+      "drains": [
+        {
+          "elapsed_us": 157616.33,
+          "events": 64,
+          "timing": {
+            "commit_us": 126827.636,
+            "normalization_us": 0.0,
+            "precommit_us": 30464.787
+          }
+        }
+      ],
+      "enqueue": {
+        "commit_us": 183497.209,
+        "normalization_us": 16.35,
+        "precommit_us": 35737.965
+      },
+      "enqueue_elapsed_us": 219252.215,
+      "events": 64,
+      "wal_bytes_after_cycle": 4342512
+    },
+    {
+      "checkpoint": null,
+      "drains": [
+        {
+          "elapsed_us": 28456.389,
+          "events": 64,
+          "timing": {
+            "commit_us": 20934.033,
+            "normalization_us": 0.0,
+            "precommit_us": 7269.122
+          }
+        }
+      ],
+      "enqueue": {
+        "commit_us": 91471.79699999999,
+        "normalization_us": 18.995,
+        "precommit_us": 35922.72
+      },
+      "enqueue_elapsed_us": 127414.08400000002,
+      "events": 64,
+      "wal_bytes_after_cycle": 4342512
+    },
+    {
+      "checkpoint": null,
+      "drains": [
+        {
+          "elapsed_us": 26296.297,
+          "events": 64,
+          "timing": {
+            "commit_us": 18866.513000000003,
+            "normalization_us": 0.0,
+            "precommit_us": 7197.659000000001
+          }
+        }
+      ],
+      "enqueue": {
+        "commit_us": 105060.494,
+        "normalization_us": 14.256,
+        "precommit_us": 33260.8
+      },
+      "enqueue_elapsed_us": 138336.25199999998,
+      "events": 64,
+      "wal_bytes_after_cycle": 4342512
+    },
+    {
+      "checkpoint": null,
+      "drains": [
+        {
+          "elapsed_us": 158370.63,
+          "events": 64,
+          "timing": {
+            "commit_us": 127346.136,
+            "normalization_us": 0.0,
+            "precommit_us": 30779.456000000002
+          }
+        }
+      ],
+      "enqueue": {
+        "commit_us": 182817.617,
+        "normalization_us": 15.197999999999999,
+        "precommit_us": 32660.907000000003
+      },
+      "enqueue_elapsed_us": 215494.464,
+      "events": 64,
+      "wal_bytes_after_cycle": 4342512
+    },
+    {
+      "checkpoint": null,
+      "drains": [
+        {
+          "elapsed_us": 27245.862999999998,
+          "events": 64,
+          "timing": {
+            "commit_us": 20085.575,
+            "normalization_us": 0.0,
+            "precommit_us": 6894.652
+          }
+        }
+      ],
+      "enqueue": {
+        "commit_us": 97364.803,
+        "normalization_us": 17.723,
+        "precommit_us": 33803.455
+      },
+      "enqueue_elapsed_us": 131186.573,
+      "events": 64,
+      "wal_bytes_after_cycle": 4342512
+    },
+    {
+      "checkpoint": null,
+      "drains": [
+        {
+          "elapsed_us": 155758.794,
+          "events": 64,
+          "timing": {
+            "commit_us": 124513.295,
+            "normalization_us": 0.0,
+            "precommit_us": 31005.549
+          }
+        }
+      ],
+      "enqueue": {
+        "commit_us": 181851.67899999997,
+        "normalization_us": 14.226,
+        "precommit_us": 32137.157
+      },
+      "enqueue_elapsed_us": 214003.59399999998,
+      "events": 64,
+      "wal_bytes_after_cycle": 4342512
+    },
+    {
+      "checkpoint": null,
+      "drains": [
+        {
+          "elapsed_us": 48228.346999999994,
+          "events": 64,
+          "timing": {
+            "commit_us": 19759.966,
+            "normalization_us": 0.0,
+            "precommit_us": 28200.921000000002
+          }
+        }
+      ],
+      "enqueue": {
+        "commit_us": 182569.243,
+        "normalization_us": 17.352,
+        "precommit_us": 31159.227000000003
+      },
+      "enqueue_elapsed_us": 213746.373,
+      "events": 64,
+      "wal_bytes_after_cycle": 4342512
+    },
+    {
+      "checkpoint": null,
+      "drains": [
+        {
+          "elapsed_us": 155112.744,
+          "events": 64,
+          "timing": {
+            "commit_us": 125002.67100000002,
+            "normalization_us": 0.0,
+            "precommit_us": 29875.334
+          }
+        }
+      ],
+      "enqueue": {
+        "commit_us": 176333.32299999997,
+        "normalization_us": 15.068,
+        "precommit_us": 33056.437
+      },
+      "enqueue_elapsed_us": 209405.469,
+      "events": 64,
+      "wal_bytes_after_cycle": 4342512
+    },
+    {
+      "checkpoint": null,
+      "drains": [
+        {
+          "elapsed_us": 28747.664,
+          "events": 64,
+          "timing": {
+            "commit_us": 20921.449,
+            "normalization_us": 0.0,
+            "precommit_us": 7585.103
+          }
+        }
+      ],
+      "enqueue": {
+        "commit_us": 110423.44900000001,
+        "normalization_us": 19.797,
+        "precommit_us": 38087.511999999995
+      },
+      "enqueue_elapsed_us": 148531.34900000002,
+      "events": 64,
+      "wal_bytes_after_cycle": 4342512
+    },
+    {
+      "checkpoint": null,
+      "drains": [
+        {
+          "elapsed_us": 26395.272,
+          "events": 64,
+          "timing": {
+            "commit_us": 18737.753,
+            "normalization_us": 0.0,
+            "precommit_us": 7423.611
+          }
+        }
+      ],
+      "enqueue": {
+        "commit_us": 110351.52500000001,
+        "normalization_us": 13.725,
+        "precommit_us": 41027.363
+      },
+      "enqueue_elapsed_us": 151393.26499999998,
+      "events": 64,
+      "wal_bytes_after_cycle": 4342512
+    },
+    {
+      "checkpoint": null,
+      "drains": [
+        {
+          "elapsed_us": 27024.739999999998,
+          "events": 64,
+          "timing": {
+            "commit_us": 19303.451999999997,
+            "normalization_us": 0.0,
+            "precommit_us": 7489.024
+          }
+        }
+      ],
+      "enqueue": {
+        "commit_us": 111117.919,
+        "normalization_us": 18.535,
+        "precommit_us": 36847.761
+      },
+      "enqueue_elapsed_us": 147984.796,
+      "events": 64,
+      "wal_bytes_after_cycle": 4342512
+    },
+    {
+      "checkpoint": null,
+      "drains": [
+        {
+          "elapsed_us": 28471.527,
+          "events": 64,
+          "timing": {
+            "commit_us": 20487.126,
+            "normalization_us": 0.0,
+            "precommit_us": 7758.608
+          }
+        }
+      ],
+      "enqueue": {
+        "commit_us": 111696.16100000001,
+        "normalization_us": 16.942,
+        "precommit_us": 35739.678
+      },
+      "enqueue_elapsed_us": 147453.522,
+      "events": 64,
+      "wal_bytes_after_cycle": 4342512
+    },
+    {
+      "checkpoint": null,
+      "drains": [
+        {
+          "elapsed_us": 141617.27099999998,
+          "events": 64,
+          "timing": {
+            "commit_us": 133940.29499999998,
+            "normalization_us": 0.0,
+            "precommit_us": 7447.055
+          }
+        }
+      ],
+      "enqueue": {
+        "commit_us": 104827.94900000001,
+        "normalization_us": 15.539000000000001,
+        "precommit_us": 41843.28
+      },
+      "enqueue_elapsed_us": 146687.439,
+      "events": 64,
+      "wal_bytes_after_cycle": 4342512
+    },
+    {
+      "checkpoint": null,
+      "drains": [
+        {
+          "elapsed_us": 28774.985,
+          "events": 64,
+          "timing": {
+            "commit_us": 20730.472,
+            "normalization_us": 0.0,
+            "precommit_us": 7799.905000000001
+          }
+        }
+      ],
+      "enqueue": {
+        "commit_us": 174979.721,
+        "normalization_us": 14.667,
+        "precommit_us": 33536.395
+      },
+      "enqueue_elapsed_us": 208531.27399999998,
+      "events": 64,
+      "wal_bytes_after_cycle": 4342512
+    },
+    {
+      "checkpoint": null,
+      "drains": [
+        {
+          "elapsed_us": 33283.452,
+          "events": 64,
+          "timing": {
+            "commit_us": 24407.722999999998,
+            "normalization_us": 0.0,
+            "precommit_us": 8572.341
+          }
+        }
+      ],
+      "enqueue": {
+        "commit_us": 68906.201,
+        "normalization_us": 16.41,
+        "precommit_us": 30837.996
+      },
+      "enqueue_elapsed_us": 99761.22799999999,
+      "events": 64,
+      "wal_bytes_after_cycle": 4342512
+    },
+    {
+      "checkpoint": null,
+      "drains": [
+        {
+          "elapsed_us": 28295.056999999997,
+          "events": 64,
+          "timing": {
+            "commit_us": 20567.417,
+            "normalization_us": 0.0,
+            "precommit_us": 7482.962
+          }
+        }
+      ],
+      "enqueue": {
+        "commit_us": 26476.775,
+        "normalization_us": 15.979999999999999,
+        "precommit_us": 7224.228
+      },
+      "enqueue_elapsed_us": 33717.384000000005,
+      "events": 64,
+      "wal_bytes_after_cycle": 4342512
+    },
+    {
+      "checkpoint": null,
+      "drains": [
+        {
+          "elapsed_us": 26439.094,
+          "events": 64,
+          "timing": {
+            "commit_us": 19819.497,
+            "normalization_us": 0.0,
+            "precommit_us": 6550.428
+          }
+        }
+      ],
+      "enqueue": {
+        "commit_us": 22218.937,
+        "normalization_us": 16.371,
+        "precommit_us": 5885.824
+      },
+      "enqueue_elapsed_us": 28121.743000000002,
+      "events": 64,
+      "wal_bytes_after_cycle": 4346632
+    },
+    {
+      "checkpoint": null,
+      "drains": [
+        {
+          "elapsed_us": 27506.412,
+          "events": 64,
+          "timing": {
+            "commit_us": 20767.632,
+            "normalization_us": 0.0,
+            "precommit_us": 6665.853
+          }
+        }
+      ],
+      "enqueue": {
+        "commit_us": 23122.668999999998,
+        "normalization_us": 24.626,
+        "precommit_us": 5996.911
+      },
+      "enqueue_elapsed_us": 29145.409,
+      "events": 64,
+      "wal_bytes_after_cycle": 4346632
+    },
+    {
+      "checkpoint": null,
+      "drains": [
+        {
+          "elapsed_us": 28395.195000000003,
+          "events": 64,
+          "timing": {
+            "commit_us": 20750.268999999997,
+            "normalization_us": 0.0,
+            "precommit_us": 7392.843
+          }
+        }
+      ],
+      "enqueue": {
+        "commit_us": 22068.767,
+        "normalization_us": 16.551000000000002,
+        "precommit_us": 6658.469
+      },
+      "enqueue_elapsed_us": 28744.649,
+      "events": 64,
+      "wal_bytes_after_cycle": 4346632
+    },
+    {
+      "checkpoint": null,
+      "drains": [
+        {
+          "elapsed_us": 34625.733,
+          "events": 64,
+          "timing": {
+            "commit_us": 25022.353,
+            "normalization_us": 0.0,
+            "precommit_us": 9352.009999999998
+          }
+        }
+      ],
+      "enqueue": {
+        "commit_us": 25132.88,
+        "normalization_us": 25.027,
+        "precommit_us": 6716.398
+      },
+      "enqueue_elapsed_us": 31875.136,
+      "events": 64,
+      "wal_bytes_after_cycle": 4346632
+    },
+    {
+      "checkpoint": null,
+      "drains": [
+        {
+          "elapsed_us": 29740.612,
+          "events": 64,
+          "timing": {
+            "commit_us": 21421.946,
+            "normalization_us": 0.0,
+            "precommit_us": 8064.731000000001
+          }
+        }
+      ],
+      "enqueue": {
+        "commit_us": 24749.322,
+        "normalization_us": 22.983,
+        "precommit_us": 7002.534000000001
+      },
+      "enqueue_elapsed_us": 31775.629999999997,
+      "events": 64,
+      "wal_bytes_after_cycle": 4346632
+    },
+    {
+      "checkpoint": null,
+      "drains": [
+        {
+          "elapsed_us": 33109.596999999994,
+          "events": 64,
+          "timing": {
+            "commit_us": 23807.339,
+            "normalization_us": 0.0,
+            "precommit_us": 9033.374
+          }
+        }
+      ],
+      "enqueue": {
+        "commit_us": 23781.470999999998,
+        "normalization_us": 20.528000000000002,
+        "precommit_us": 5968.659000000001
+      },
+      "enqueue_elapsed_us": 29771.339,
+      "events": 64,
+      "wal_bytes_after_cycle": 4346632
+    },
+    {
+      "checkpoint": null,
+      "drains": [
+        {
+          "elapsed_us": 30496.296,
+          "events": 64,
+          "timing": {
+            "commit_us": 21529.637000000002,
+            "normalization_us": 0.0,
+            "precommit_us": 8622.765
+          }
+        }
+      ],
+      "enqueue": {
+        "commit_us": 22801.687,
+        "normalization_us": 25.357000000000003,
+        "precommit_us": 6214.339
+      },
+      "enqueue_elapsed_us": 29042.275999999998,
+      "events": 64,
+      "wal_bytes_after_cycle": 4346632
+    },
+    {
+      "checkpoint": null,
+      "drains": [
+        {
+          "elapsed_us": 29875.354,
+          "events": 64,
+          "timing": {
+            "commit_us": 21141.521,
+            "normalization_us": 0.0,
+            "precommit_us": 8473.425
+          }
+        }
+      ],
+      "enqueue": {
+        "commit_us": 24540.631,
+        "normalization_us": 22.272,
+        "precommit_us": 6671.875
+      },
+      "enqueue_elapsed_us": 31235.639,
+      "events": 64,
+      "wal_bytes_after_cycle": 4346632
+    },
+    {
+      "checkpoint": null,
+      "drains": [
+        {
+          "elapsed_us": 31919.037999999997,
+          "events": 64,
+          "timing": {
+            "commit_us": 23818.179,
+            "normalization_us": 0.0,
+            "precommit_us": 7844.049000000001
+          }
+        }
+      ],
+      "enqueue": {
+        "commit_us": 25878.746000000003,
+        "normalization_us": 20.548000000000002,
+        "precommit_us": 7166.831
+      },
+      "enqueue_elapsed_us": 33067.087,
+      "events": 64,
+      "wal_bytes_after_cycle": 4346632
+    },
+    {
+      "checkpoint": null,
+      "drains": [
+        {
+          "elapsed_us": 32410.558999999997,
+          "events": 64,
+          "timing": {
+            "commit_us": 22628.092999999997,
+            "normalization_us": 0.0,
+            "precommit_us": 9462.827
+          }
+        }
+      ],
+      "enqueue": {
+        "commit_us": 25936.935,
+        "normalization_us": 36.589,
+        "precommit_us": 6040.532999999999
+      },
+      "enqueue_elapsed_us": 32014.657000000003,
+      "events": 64,
+      "wal_bytes_after_cycle": 4346632
+    },
+    {
+      "checkpoint": null,
+      "drains": [
+        {
+          "elapsed_us": 33402.254,
+          "events": 64,
+          "timing": {
+            "commit_us": 22939.735,
+            "normalization_us": 0.0,
+            "precommit_us": 10204.315
+          }
+        }
+      ],
+      "enqueue": {
+        "commit_us": 23496.818,
+        "normalization_us": 27.441,
+        "precommit_us": 6369.68
+      },
+      "enqueue_elapsed_us": 29894.76,
+      "events": 64,
+      "wal_bytes_after_cycle": 4346632
+    },
+    {
+      "checkpoint": null,
+      "drains": [
+        {
+          "elapsed_us": 38576.546,
+          "events": 64,
+          "timing": {
+            "commit_us": 27119.277000000002,
+            "normalization_us": 0.0,
+            "precommit_us": 11195.72
+          }
+        }
+      ],
+      "enqueue": {
+        "commit_us": 24083.266,
+        "normalization_us": 15.248999999999999,
+        "precommit_us": 5920.578
+      },
+      "enqueue_elapsed_us": 30019.664,
+      "events": 64,
+      "wal_bytes_after_cycle": 4346632
+    },
+    {
+      "checkpoint": null,
+      "drains": [
+        {
+          "elapsed_us": 30152.372,
+          "events": 64,
+          "timing": {
+            "commit_us": 21792.77,
+            "normalization_us": 0.0,
+            "precommit_us": 8014.317
+          }
+        }
+      ],
+      "enqueue": {
+        "commit_us": 26456.447,
+        "normalization_us": 26.159000000000002,
+        "precommit_us": 6147.924
+      },
+      "enqueue_elapsed_us": 32631.190999999995,
+      "events": 64,
+      "wal_bytes_after_cycle": 4346632
+    },
+    {
+      "checkpoint": null,
+      "drains": [
+        {
+          "elapsed_us": 29087.370000000003,
+          "events": 64,
+          "timing": {
+            "commit_us": 20968.436999999998,
+            "normalization_us": 0.0,
+            "precommit_us": 7868.223000000001
+          }
+        }
+      ],
+      "enqueue": {
+        "commit_us": 27316.987,
+        "normalization_us": 19.076,
+        "precommit_us": 6499.191
+      },
+      "enqueue_elapsed_us": 33835.865,
+      "events": 64,
+      "wal_bytes_after_cycle": 4346632
+    },
+    {
+      "checkpoint": null,
+      "drains": [
+        {
+          "elapsed_us": 28987.503,
+          "events": 64,
+          "timing": {
+            "commit_us": 20968.115999999998,
+            "normalization_us": 0.0,
+            "precommit_us": 7776.422
+          }
+        }
+      ],
+      "enqueue": {
+        "commit_us": 23775.8,
+        "normalization_us": 16.732,
+        "precommit_us": 6307.222000000001
+      },
+      "enqueue_elapsed_us": 30100.575,
+      "events": 64,
+      "wal_bytes_after_cycle": 4346632
+    },
+    {
+      "checkpoint": null,
+      "drains": [
+        {
+          "elapsed_us": 29143.534,
+          "events": 64,
+          "timing": {
+            "commit_us": 21301.25,
+            "normalization_us": 0.0,
+            "precommit_us": 7573.6320000000005
+          }
+        }
+      ],
+      "enqueue": {
+        "commit_us": 23522.496,
+        "normalization_us": 21.911,
+        "precommit_us": 6491.067
+      },
+      "enqueue_elapsed_us": 30036.165,
+      "events": 64,
+      "wal_bytes_after_cycle": 4346632
+    },
+    {
+      "checkpoint": null,
+      "drains": [
+        {
+          "elapsed_us": 37111.725,
+          "events": 64,
+          "timing": {
+            "commit_us": 27857.228000000003,
+            "normalization_us": 0.0,
+            "precommit_us": 8965.937
+          }
+        }
+      ],
+      "enqueue": {
+        "commit_us": 23943.545000000002,
+        "normalization_us": 15.8,
+        "precommit_us": 6575.464
+      },
+      "enqueue_elapsed_us": 30535.530000000002,
+      "events": 64,
+      "wal_bytes_after_cycle": 4346632
+    },
+    {
+      "checkpoint": null,
+      "drains": [
+        {
+          "elapsed_us": 28727.206000000002,
+          "events": 64,
+          "timing": {
+            "commit_us": 20710.384,
+            "normalization_us": 0.0,
+            "precommit_us": 7780.3189999999995
+          }
+        }
+      ],
+      "enqueue": {
+        "commit_us": 23465.229,
+        "normalization_us": 18.264,
+        "precommit_us": 6104.293000000001
+      },
+      "enqueue_elapsed_us": 29588.367000000002,
+      "events": 64,
+      "wal_bytes_after_cycle": 4346632
+    },
+    {
+      "checkpoint": null,
+      "drains": [
+        {
+          "elapsed_us": 28975.379999999997,
+          "events": 64,
+          "timing": {
+            "commit_us": 20795.604,
+            "normalization_us": 0.0,
+            "precommit_us": 7847.102999999999
+          }
+        }
+      ],
+      "enqueue": {
+        "commit_us": 23626.610999999997,
+        "normalization_us": 20.999,
+        "precommit_us": 6175.857
+      },
+      "enqueue_elapsed_us": 29824.489999999998,
+      "events": 64,
+      "wal_bytes_after_cycle": 4346632
+    },
+    {
+      "checkpoint": null,
+      "drains": [
+        {
+          "elapsed_us": 28743.166,
+          "events": 64,
+          "timing": {
+            "commit_us": 21086.338,
+            "normalization_us": 0.0,
+            "precommit_us": 7421.147
+          }
+        }
+      ],
+      "enqueue": {
+        "commit_us": 23181.608,
+        "normalization_us": 14.778,
+        "precommit_us": 5999.156
+      },
+      "enqueue_elapsed_us": 29196.073,
+      "events": 64,
+      "wal_bytes_after_cycle": 4350752
+    },
+    {
+      "checkpoint": null,
+      "drains": [
+        {
+          "elapsed_us": 30228.254999999997,
+          "events": 64,
+          "timing": {
+            "commit_us": 21882.839,
+            "normalization_us": 0.0,
+            "precommit_us": 8073.446999999999
+          }
+        }
+      ],
+      "enqueue": {
+        "commit_us": 24517.579,
+        "normalization_us": 25.648,
+        "precommit_us": 6857.352
+      },
+      "enqueue_elapsed_us": 31401.449999999997,
+      "events": 64,
+      "wal_bytes_after_cycle": 4350752
+    },
+    {
+      "checkpoint": null,
+      "drains": [
+        {
+          "elapsed_us": 30479.234,
+          "events": 64,
+          "timing": {
+            "commit_us": 22092.781,
+            "normalization_us": 0.0,
+            "precommit_us": 8129.723
+          }
+        }
+      ],
+      "enqueue": {
+        "commit_us": 24960.738,
+        "normalization_us": 30.768,
+        "precommit_us": 5929.144
+      },
+      "enqueue_elapsed_us": 30921.431999999997,
+      "events": 64,
+      "wal_bytes_after_cycle": 4350752
+    },
+    {
+      "checkpoint": null,
+      "drains": [
+        {
+          "elapsed_us": 29979.920000000002,
+          "events": 64,
+          "timing": {
+            "commit_us": 21546.028,
+            "normalization_us": 0.0,
+            "precommit_us": 8179.135
+          }
+        }
+      ],
+      "enqueue": {
+        "commit_us": 24165.129,
+        "normalization_us": 15.568999999999999,
+        "precommit_us": 5701.889
+      },
+      "enqueue_elapsed_us": 29883.359,
+      "events": 64,
+      "wal_bytes_after_cycle": 4350752
+    }
+  ],
+  "schema_version": 1,
+  "sqlite_version": "3.53.2",
+  "synchronous": 2,
+  "timed_work_us": 10367403.038999997,
+  "verified_events": 4096,
+  "wal_autocheckpoint_pages": 1000
+}
