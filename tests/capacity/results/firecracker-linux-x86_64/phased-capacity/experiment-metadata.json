@@ -1,0 +1,245 @@
+{
+  "schema_version": 1,
+  "server_client_source_commit": "118aa7f648d4417a8acf9341fcd8e65cdd75c69b",
+  "orchestration_commit": "8f37c374525b4523023e484916db5826bd3e02d2",
+  "runner_sha256": "18c503f2126b0546bb7e2075663ac7143c3db058eeea0c3c0968e505379c7c66",
+  "server_binary_sha256": "9318310ff1d0f51b2b6f74ecd8cc05b3293fe546f1f65640e0840bda8c1095da",
+  "client_binary_sha256": "8b2f998a8858be38bd2fee641c6f4956820a728f209731e1249357febc1f88f1",
+  "build": "cargo build --release --locked -j2 -p oxi-server -p xtask",
+  "guest": {
+    "vcpus": 1,
+    "memory_mib": 256,
+    "kernel": "6.1.102",
+    "distribution": "Ubuntu 24.04",
+    "architecture": "x86_64",
+    "cpu_model_exposed": "AMD EPYC",
+    "swap_bytes": 0,
+    "clock_ticks_per_second": 100,
+    "minimal_init": true
+  },
+  "host": {
+    "cpu_model": "AMD Ryzen 7 8745HS",
+    "logical_cpus": 16,
+    "shared": true,
+    "cpu_affinity_applied": false,
+    "host_page_cache": "Outside the guest memory budget",
+    "generator": "Release Rust xtask on the same physical Linux host, outside the guest",
+    "transport": "Direct HTTP/1.1 over a host-only tap, no SSH tunnel or proxy in the HTTP path",
+    "compile_during_measurements": false,
+    "driver_histogram_allocation_bytes": {
+      "constant": 19200064,
+      "three_phases": 38400128
+    },
+    "driver_histogram_scope": "Client histogram allocation only; outside guest memory limit and not total generator RSS. /usr/bin/time captures actual generator peak RSS."
+  },
+  "sqlite": {
+    "version": "3.53.2",
+    "version_evidence": "Bundled libsqlite3-sys 0.38.2 sqlite3.h and unchanged dependency lockfile",
+    "synchronous": "FULL",
+    "wal_autocheckpoint_pages": 1000,
+    "checkpoint_policy": "Unchanged default",
+    "index_delay_ms": 10,
+    "index_batch_byte_budgets": [
+      4194304,
+      1048576
+    ],
+    "queue_max_logical_bytes": 67108864,
+    "index_catch_up_cases": [
+      false,
+      true
+    ],
+    "policy": "Default remains fixed delay; opt-in catch-up skips the delay after nonempty index batches. Per-case initial/final effective configuration is verified through the queue API."
+  },
+  "storage": {
+    "data_image_logical_bytes": 4294967296,
+    "guest_filesystem": "ext4",
+    "host_filesystem": "btrfs on encrypted NVMe",
+    "host_image_nocow": true,
+    "host_image_compression": false,
+    "firecracker_version": "1.15.1",
+    "firecracker_block_cache_type": "Writeback",
+    "iops_quota": "none",
+    "fresh_database_and_server_per_attempt": true,
+    "drop_caches_between_attempts": false
+  },
+  "collection": {
+    "guest_memory_interval_seconds": 2,
+    "monitor": "Original lab monitor; continuous across server restarts, PID distinguishes attempts",
+    "monitor_stderr_observed": "59 incomplete CSV rows from monitor startup before the first server and database replacement boundaries. None falls in any strict before/after snapshot resource window. PID 1947 startup row overlaps a prior report timestamp range but belongs to the next server and is excluded by PID matching. Raw rows and monitor stderr retained.",
+    "disk_guard_free_threshold_bytes": 536870912,
+    "disk_guard_triggered": false,
+    "oom_observed": false,
+    "guest_cpu_and_disk": "Before measured load through completed queue drain and sampled readback",
+    "host_driver": "/usr/bin/time -v, includes load, drain and sampled readback",
+    "host_cpu_and_pressure": "Before/after measured load through completed drain and sampled readback",
+    "disk_guard_environment_verified": "OXISCOPE_LAB_MIN_FREE_KIB=524288",
+    "disk_available_after_matrix_bytes": 3337564160,
+    "minimum_sampled_disk_available_bytes": 3099136000
+  },
+  "matrix": {
+    "measured_attempts": 8,
+    "warmup_attempts": 8,
+    "repeats": 2,
+    "order_per_profile": [
+      [
+        "fixed-4mib",
+        "catchup-1mib"
+      ],
+      [
+        "catchup-1mib",
+        "fixed-4mib"
+      ]
+    ],
+    "profiles": [
+      {
+        "name": "sweep",
+        "phases": [
+          {
+            "rate": 100,
+            "seconds": 20
+          },
+          {
+            "rate": 200,
+            "seconds": 20
+          },
+          {
+            "rate": 300,
+            "seconds": 20
+          }
+        ],
+        "payload_padding_bytes": 65536,
+        "seconds": 60,
+        "warmup_rate": 100,
+        "warmup_seconds": 3
+      },
+      {
+        "name": "burst",
+        "phases": [
+          {
+            "rate": 100,
+            "seconds": 20
+          },
+          {
+            "rate": 600,
+            "seconds": 10
+          },
+          {
+            "rate": 100,
+            "seconds": 30
+          }
+        ],
+        "payload_padding_bytes": 65536,
+        "seconds": 60,
+        "warmup_rate": 100,
+        "warmup_seconds": 3
+      }
+    ],
+    "concurrency": 128,
+    "drain_timeout_seconds": 120,
+    "payload": "Deterministic pseudorandom printable ASCII padding, uncompressed, synthetic events grouped into one issue",
+    "phase_transitions": "Continuous offered schedule; no pause, drain, restart or in-flight wait between phases. Final drain only after all phases."
+  },
+  "validation": {
+    "all_attempt_exit_statuses_zero": true,
+    "warmups_drained": true,
+    "all_measured_initial_counts_match_warmup_final": true,
+    "all_unambiguous_ack_counts_match_indexed_delta": true,
+    "readback_scope": "Only first up to 100 acknowledged completions, not full payload verification",
+    "existing_output_rerun_refused": true,
+    "refusal_exit_status": 1,
+    "all_original_artifact_hashes_unchanged_after_refusal": true,
+    "failed_or_overwritten_attempts": 0,
+    "effective_configuration_verified_for_warmup_and_measurement": true,
+    "mutually_exclusive_miss_categories_sum_to_total": true,
+    "actual_reported_phase_plan_matches_requested": true
+  },
+  "publication": {
+    "raw_measurement_fields": "Unmodified",
+    "sanitization": [
+      "Removed /usr/bin/time command line containing private temporary credential path",
+      "Replaced report-output paths in driver stdout with report basename"
+    ],
+    "private_credentials": "Never copied into artifact directory; removed by runner EXIT trap"
+  },
+  "chronology": [
+    {
+      "attempt": "sweep-pass1-fixed-4mib-attempt1",
+      "warmup_started_at": "2026-10-16T19:19:32.801898790+00:00",
+      "measurement_started_at": "2026-10-16T19:19:35.972520556+00:00",
+      "measurement_finished_at": "2026-10-16T19:20:36.259814118+00:00",
+      "warmup_acknowledged": 300
+    },
+    {
+      "attempt": "sweep-pass1-catchup-1mib-attempt1",
+      "warmup_started_at": "2026-10-16T19:20:37.111923620+00:00",
+      "measurement_started_at": "2026-10-16T19:20:40.541229658+00:00",
+      "measurement_finished_at": "2026-10-16T19:21:42.762710835+00:00",
+      "warmup_acknowledged": 300
+    },
+    {
+      "attempt": "sweep-pass2-catchup-1mib-attempt1",
+      "warmup_started_at": "2026-10-16T19:21:43.625089162+00:00",
+      "measurement_started_at": "2026-10-16T19:21:46.799595298+00:00",
+      "measurement_finished_at": "2026-10-16T19:22:47.266472677+00:00",
+      "warmup_acknowledged": 300
+    },
+    {
+      "attempt": "sweep-pass2-fixed-4mib-attempt1",
+      "warmup_started_at": "2026-10-16T19:22:48.148037034+00:00",
+      "measurement_started_at": "2026-10-16T19:22:51.571204360+00:00",
+      "measurement_finished_at": "2026-10-16T19:23:51.964540843+00:00",
+      "warmup_acknowledged": 300
+    },
+    {
+      "attempt": "burst-pass1-fixed-4mib-attempt1",
+      "warmup_started_at": "2026-10-16T19:23:52.991094420+00:00",
+      "measurement_started_at": "2026-10-16T19:23:56.486102098+00:00",
+      "measurement_finished_at": "2026-10-16T19:24:56.520388870+00:00",
+      "warmup_acknowledged": 300
+    },
+    {
+      "attempt": "burst-pass1-catchup-1mib-attempt1",
+      "warmup_started_at": "2026-10-16T19:24:57.364941200+00:00",
+      "measurement_started_at": "2026-10-16T19:25:00.541973908+00:00",
+      "measurement_finished_at": "2026-10-16T19:26:00.829663209+00:00",
+      "warmup_acknowledged": 300
+    },
+    {
+      "attempt": "burst-pass2-catchup-1mib-attempt1",
+      "warmup_started_at": "2026-10-16T19:26:01.713364864+00:00",
+      "measurement_started_at": "2026-10-16T19:26:04.886213839+00:00",
+      "measurement_finished_at": "2026-10-16T19:27:04.917366979+00:00",
+      "warmup_acknowledged": 300
+    },
+    {
+      "attempt": "burst-pass2-fixed-4mib-attempt1",
+      "warmup_started_at": "2026-10-16T19:27:05.774456245+00:00",
+      "measurement_started_at": "2026-10-16T19:27:09.202795148+00:00",
+      "measurement_finished_at": "2026-10-16T19:28:09.269934028+00:00",
+      "warmup_acknowledged": 300
+    }
+  ],
+  "limitations": [
+    "Exploratory 60-second profiles with two repetitions, not a sustainable capacity ceiling or production recommendation.",
+    "Fixed 4 MiB versus catch-up 1 MiB changes two indexing settings together; this measures candidate configurations and does not isolate catch-up causality.",
+    "The load generator shares host CPU/storage with the VMM. Host page cache and generator memory are outside the 256 MiB guest limit.",
+    "Payload size is padding bytes, not exact serialized event size; 1 MiB holds fewer than 16 of these events.",
+    "ACK latency excludes client scheduling delay. Client misses, rejections, queue backlog and recovery must be assessed together.",
+    "Per-phase responses and latency use scheduled-request cohorts; a response may complete after its phase boundary.",
+    "Two-second RSS sampling can miss peaks. Resource windows use strict snapshot seconds and matching server PID.",
+    "Device write deltas include measured load, final drain and sampled readback, but exclude warmup.",
+    "All attempted measurements retained without retries or replacement. Only first up to 100 ACK completions per case are read back; no full payload verification.",
+    "Queue polling provides sampled observations rather than an exact timestamp of recovery; a first empty sample alone does not prove sustained recovery.",
+    "Concurrent query traffic consists of queue polling; sampled readback follows drain. No crash or power-loss fault was injected."
+  ],
+  "service_helper_sha256": "2091e432c95fda31c4b46aac8077a9449736d907c17f25765d31d3a1e310d5e7",
+  "monitor_sha256": "515944c9e6a7e8d601d9182fb5d34e5f1c970f05d88ea8bfb8654bea8f268911",
+  "cleanup": {
+    "vm_stopped": true,
+    "tap_removed": true,
+    "no_lab_mounts_remaining": true,
+    "prior_labs_preserved": true,
+    "existing_runner_services": "Untouched; no loaded firerunner units reported at cleanup",
+    "private_images_and_raw_artifacts": "Retained for review"
+  }
+}

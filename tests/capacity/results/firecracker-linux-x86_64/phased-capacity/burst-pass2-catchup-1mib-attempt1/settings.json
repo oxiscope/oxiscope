@@ -1,0 +1,28 @@
+{
+  "profile": "burst",
+  "pass": 2,
+  "index_batch_bytes": 1048576,
+  "index_catch_up": true,
+  "label": "catchup-1mib",
+  "index_delay_ms": 10,
+  "queue_max_bytes": 67108864,
+  "payload_padding_bytes": 65536,
+  "rate": null,
+  "seconds": 60,
+  "warmup_rate": 100,
+  "warmup_seconds": 3,
+  "phases": [
+    {
+      "rate": 100,
+      "seconds": 20
+    },
+    {
+      "rate": 600,
+      "seconds": 10
+    },
+    {
+      "rate": 100,
+      "seconds": 30
+    }
+  ]
+}

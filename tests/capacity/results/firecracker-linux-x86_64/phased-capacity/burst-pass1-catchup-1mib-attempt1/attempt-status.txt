@@ -1,0 +1,8 @@
+started
+warmup_exit_status=0
+warmup_effective_config_valid=true
+measurement_exit_status=0
+effective_config_exit_status=0
+phase_config_exit_status=0
+accounting_exit_status=0
+completed
