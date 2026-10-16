@@ -77,14 +77,11 @@ export function resources(before, after, rows, hz = 100) {
   const diskDelta = before.disk && after.disk ? Object.fromEntries(Object.keys(before.disk).map((k) => [k.replace('sectors', 'bytes'), (after.disk[k] - before.disk[k]) * 512])) : null;
   return { snapshot_start_epoch: before.epoch, snapshot_end_epoch: after.epoch, snapshot_seconds: seconds, guest_cpu_percent: { busy_excluding_iowait_and_steal: percent(total - delta[3] - delta[4] - delta[7]), iowait: percent(delta[4]), steal: percent(delta[7]), idle: percent(delta[3]) }, process_cpu: processCpu, data_device_io: diskDelta, sampled_memory: { validation: sampleValidation, samples: samples.length, peak_server_rss_mib: peak('rss_kib'), peak_nginx_rss_mib: peak('nginx_rss_kib'), peak_caddy_rss_mib: peak('caddy_rss_kib'), peak_summed_process_rss_mib: sums.length ? Math.max(...sums) : null, min_guest_available_mib: available.length ? Math.min(...available) / 1024 : null } };
 }
-// Count reconciliation assumes an exclusive target; sampled reads do not establish
-// that every acknowledged ID survived. Keep that distinction in machine output.
-export function capacityReport(report) {
-  const count = (value, name) => {
-    if (!Number.isSafeInteger(value) || value < 0) throw new Error(`invalid ${name}`);
-    return value;
-  };
-  const load = report.load;
+function count(value, name) {
+  if (!Number.isSafeInteger(value) || value < 0) throw new Error(`invalid ${name}`);
+  return value;
+}
+export function validateLoad(load) {
   for (const name of ['scheduled', 'sent', 'acknowledged', 'rejected', 'ambiguous', 'client_schedule_misses']) count(load?.[name], name);
   if (load.scheduled !== load.sent + load.client_schedule_misses
     || load.sent !== load.acknowledged + load.rejected + load.ambiguous) throw new Error('inconsistent load accounting');
@@ -94,6 +91,12 @@ export function capacityReport(report) {
       .reduce((sum, name) => sum + count(reasons?.[name], name), 0);
     if (total !== load.client_schedule_misses) throw new Error('inconsistent missed-send accounting');
   }
+}
+// Count reconciliation assumes an exclusive target; sampled reads do not establish
+// that every acknowledged ID survived. Keep that distinction in machine output.
+export function capacityReport(report) {
+  const load = report.load;
+  validateLoad(load);
   const queues = [report.initial_queue, report.queue_after_load, report.final_queue,
     ...(report.queue_samples ?? []).filter((s) => s.queue).map((s) => s.queue)].filter(Boolean);
   for (const queue of queues) {

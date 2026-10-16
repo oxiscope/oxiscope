@@ -3,6 +3,7 @@ import { readFileSync, readdirSync, existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { capacityReport, metrics, resources, snapshot } from './summarize.mjs';
+import { phaseReport } from './phases.mjs';
 
 export function summarizeMatrix(directory) {
   const read = (path) => readFileSync(path, 'utf8');
@@ -33,6 +34,7 @@ export function summarizeMatrix(directory) {
       };
       if (report) {
         Object.assign(result, capacityReport(report), { load: report.load, verification: report.verification });
+        result.phased_load = phaseReport(report, settings?.phases);
         if (settings && (settings.rate !== report.settings.rate || settings.seconds !== report.settings.seconds
           || settings.payload_padding_bytes !== report.settings.payload_padding_bytes)) throw new Error(`${name}: settings mismatch`);
         // New scheduling experiments report effective server configuration. Older
