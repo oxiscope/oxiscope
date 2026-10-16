@@ -28,6 +28,14 @@ test('phase summary keeps cohorts and assigns queue observations to half-open wi
   assert.equal(result.phases[1].queue_observations.last.seconds, 3);
   assert.equal(phaseReport({}), null);
   assert.throws(() => phaseReport({}, []), /load profile/);
+  const constant = fixture();
+  constant.load_profile = 'constant';
+  constant.phases = [constant.phases[0]];
+  constant.load = constant.phases[0].load;
+  constant.settings = { rate: 1, seconds: 2 };
+  assert.equal(phaseReport(constant).load_profile, 'constant');
+  constant.settings.rate = null;
+  assert.throws(() => phaseReport(constant), /inconsistent profile settings/);
 });
 test('phase summary rejects discontinuous schedules, mismatched plans and aggregate accounting', () => {
   for (const change of [
