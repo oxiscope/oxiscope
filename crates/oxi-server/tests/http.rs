@@ -344,8 +344,35 @@ async fn queue_status_requires_read_credentials() {
     }
     let stats = queue_status(&app, &keys.api_token).await;
     assert_eq!(stats["pending_events"], 0);
+    assert_eq!(stats["index_batch_bytes"], 4194304);
+    assert_eq!(stats["index_delay_ms"], 10);
+    assert_eq!(stats["index_catch_up"], false);
     assert!(!stats.to_string().contains(&keys.api_token));
     assert!(!stats.to_string().contains(&keys.ingest_key));
+}
+
+#[tokio::test]
+async fn queue_status_reports_effective_indexing_configuration() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let keys = store.credentials().unwrap();
+    let app = oxi_server::router(
+        oxi_server::App::with_config(
+            store,
+            oxi_server::IngestConfig {
+                max_pending_bytes: 32768,
+                index_batch_bytes: 4096,
+                index_delay: std::time::Duration::from_millis(123),
+                index_catch_up: true,
+            },
+        )
+        .unwrap(),
+    );
+    let stats = queue_status(&app, &keys.api_token).await;
+    assert_eq!(stats["max_pending_bytes"], 32768);
+    assert_eq!(stats["index_batch_bytes"], 4096);
+    assert_eq!(stats["index_delay_ms"], 123);
+    assert_eq!(stats["index_catch_up"], true);
 }
 
 #[tokio::test]

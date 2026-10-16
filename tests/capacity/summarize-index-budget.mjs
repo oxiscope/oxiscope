@@ -35,6 +35,22 @@ export function summarizeMatrix(directory) {
         Object.assign(result, capacityReport(report), { load: report.load, verification: report.verification });
         if (settings && (settings.rate !== report.settings.rate || settings.seconds !== report.settings.seconds
           || settings.payload_padding_bytes !== report.settings.payload_padding_bytes)) throw new Error(`${name}: settings mismatch`);
+        // New scheduling experiments report effective server configuration. Older
+        // byte-budget reports predate this API and remain readable.
+        if (settings?.index_catch_up !== undefined) {
+          if (typeof settings.index_catch_up !== 'boolean') throw new Error(`${name}: invalid catch-up setting`);
+          for (const [field, max] of [['index_batch_bytes', 4194304], ['index_delay_ms', 60000], ['queue_max_bytes', Number.MAX_SAFE_INTEGER]]) {
+            if (!Number.isSafeInteger(settings[field]) || settings[field] < 1 || settings[field] > max) throw new Error(`${name}: invalid ${field}`);
+          }
+          result.server_settings_verified = Boolean(warmup);
+          for (const phase of [warmup, report].filter(Boolean)) {
+            const queue = phase?.initial_queue;
+            if (!queue || queue.index_catch_up !== settings.index_catch_up
+              || queue.index_batch_bytes !== settings.index_batch_bytes
+              || queue.index_delay_ms !== settings.index_delay_ms
+              || queue.max_pending_bytes !== settings.queue_max_bytes) throw new Error(`${name}: effective server settings mismatch`);
+          }
+        }
         result.initial_indexed_matches_warmup = warmup?.final_queue && report.initial_queue
           ? warmup.final_queue.indexed_events === report.initial_queue.indexed_events : null;
       }

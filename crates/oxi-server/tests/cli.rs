@@ -121,6 +121,8 @@ fn agent_errors_are_json_and_queries_do_not_initialize_missing_storage() {
         vec!["serve", "--index-batch-bytes", "0"],
         vec!["serve", "--index-batch-bytes", "4194305"],
         vec!["serve", "--index-batch-bytes", "invalid"],
+        vec!["serve", "--index-catch-up", "invalid"],
+        vec!["serve", "--index-catch-up"],
     ] {
         assert_json_error(
             command(&dir, 8080).args(args).output().unwrap(),
@@ -163,6 +165,7 @@ fn implicit_and_explicit_serve_validate_environment_before_initializing_storage(
             ("OXISCOPE_INDEX_BATCH_BYTES", "invalid"),
             ("OXISCOPE_INDEX_DELAY_MS", "0"),
             ("OXISCOPE_QUEUE_MAX_BYTES", "0"),
+            ("OXISCOPE_INDEX_CATCH_UP", "invalid"),
         ] {
             assert_json_error(
                 command(&dir, 8080)
@@ -175,6 +178,36 @@ fn implicit_and_explicit_serve_validate_environment_before_initializing_storage(
             );
             assert!(!dir.exists());
         }
+    }
+}
+
+#[test]
+fn catch_up_boolean_environment_and_cli_override_are_accepted() {
+    let parent = tempfile::tempdir().unwrap();
+    let blocked = parent.path().join("not-a-directory");
+    std::fs::write(&blocked, b"block storage creation").unwrap();
+    // Accepted options reach storage initialization; invalid options exit with code 2 instead.
+    for value in ["true", "false"] {
+        for args in [vec![], vec!["serve"]] {
+            assert_json_error(
+                command(&blocked, 8080)
+                    .args(args)
+                    .env("OXISCOPE_INDEX_CATCH_UP", value)
+                    .output()
+                    .unwrap(),
+                1,
+                "operation_failed",
+            );
+        }
+        assert_json_error(
+            command(&blocked, 8080)
+                .args(["serve", "--index-catch-up", value])
+                .env("OXISCOPE_INDEX_CATCH_UP", "invalid")
+                .output()
+                .unwrap(),
+            1,
+            "operation_failed",
+        );
     }
 }
 
@@ -229,6 +262,7 @@ fn serve_readiness_exclusive_lock_and_shutdown() {
             .env("PORT", "invalid")
             .env("OXISCOPE_HOST", "invalid")
             .env("OXISCOPE_INDEX_BATCH_BYTES", "1")
+            .env("OXISCOPE_INDEX_CATCH_UP", "true")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()

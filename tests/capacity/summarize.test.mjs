@@ -48,6 +48,21 @@ test('capacity summary rejects misleading completion and broken accounting, reta
   failed.status = 'drain_timeout'; failed.drained = false; failed.final_queue = null;
   assert.equal(capacityReport(failed).reconciliation.acknowledged_matches_indexed_delta, null);
 });
+test('new missed-send reasons reconcile while historical reports remain supported', () => {
+  const r = report();
+  assert.doesNotThrow(() => capacityReport(r));
+  r.load.client_schedule_miss_reasons = {
+    scheduler_late_only: 0, concurrency_exhausted_only: 1,
+    scheduler_late_and_concurrency_exhausted: 0,
+  };
+  assert.doesNotThrow(() => capacityReport(r));
+  r.load.client_schedule_miss_reasons.scheduler_late_only = 1;
+  assert.throws(() => capacityReport(r), /missed-send accounting/);
+  r.load.client_schedule_miss_reasons.scheduler_late_only = -1;
+  assert.throws(() => capacityReport(r), /invalid scheduler_late_only/);
+  delete r.load.client_schedule_miss_reasons.scheduler_late_only;
+  assert.throws(() => capacityReport(r), /invalid scheduler_late_only/);
+});
 
 test('process stat parses spaces and parentheses without shifting CPU fields', () => {
   const fields = Array(20).fill('0'); fields[0] = 'S'; fields[11] = '150'; fields[12] = '50'; fields[19] = '987';

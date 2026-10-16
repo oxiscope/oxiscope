@@ -1,0 +1,189 @@
+{
+  "schema_version": 1,
+  "server_client_source_commit": "6cecc38aea3e834ab776139df02652ae27ea9058",
+  "orchestration_commit": "a88ffe0949236e0f65b5ad2284aed98de573597f",
+  "runner_sha256": "b55799a7b1add8086d91ed067e1c4e70432501e4318d55d6ccfa0aab8bb3abb9",
+  "server_binary_sha256": "4d487612beb740e1db398a08923e200e6a99fd4382cb64557aa5e70bcf059a2a",
+  "client_binary_sha256": "413a9d4d3b36c3b9d818d55b75899544facf634ed4490f96cca635324f967b6a",
+  "build": "cargo build --release --locked -j2 -p oxi-server -p xtask",
+  "guest": {
+    "vcpus": 1,
+    "memory_mib": 256,
+    "kernel": "6.1.102",
+    "distribution": "Ubuntu 24.04",
+    "architecture": "x86_64",
+    "cpu_model_exposed": "AMD EPYC",
+    "swap_bytes": 0,
+    "clock_ticks_per_second": 100,
+    "minimal_init": true
+  },
+  "host": {
+    "cpu_model": "AMD Ryzen 7 8745HS",
+    "logical_cpus": 16,
+    "shared": true,
+    "cpu_affinity_applied": false,
+    "host_page_cache": "Outside the guest memory budget",
+    "generator": "Release Rust xtask on the same physical Linux host, outside the guest",
+    "transport": "Direct HTTP/1.1 over a host-only tap, no SSH tunnel or proxy in the HTTP path",
+    "compile_during_measurements": false
+  },
+  "sqlite": {
+    "version": "3.53.2",
+    "version_evidence": "Bundled libsqlite3-sys 0.38.2 sqlite3.h and unchanged dependency lockfile",
+    "synchronous": "FULL",
+    "wal_autocheckpoint_pages": 1000,
+    "checkpoint_policy": "Unchanged default",
+    "index_delay_ms": 10,
+    "index_batch_byte_budgets": [
+      4194304,
+      262144
+    ],
+    "queue_max_logical_bytes": 67108864,
+    "index_catch_up_cases": [
+      false,
+      true
+    ],
+    "policy": "Default remains fixed delay; opt-in catch-up skips the delay after nonempty index batches. Per-case initial/final effective configuration is verified through the queue API."
+  },
+  "storage": {
+    "data_image_logical_bytes": 4294967296,
+    "guest_filesystem": "ext4",
+    "host_filesystem": "btrfs on encrypted NVMe",
+    "host_image_nocow": true,
+    "host_image_compression": false,
+    "firecracker_version": "1.15.1",
+    "firecracker_block_cache_type": "Writeback",
+    "iops_quota": "none",
+    "fresh_database_and_server_per_attempt": true,
+    "drop_caches_between_attempts": false
+  },
+  "collection": {
+    "guest_memory_interval_seconds": 2,
+    "monitor": "Original lab monitor; continuous across server restarts, PID distinguishes attempts",
+    "monitor_stderr_observed": "One du directory-not-found warning during fresh database reset; incomplete CSV row at epoch1792160564, PID276 is outside all six strict measured windows. Raw sample retained; no measured resource window is affected.",
+    "disk_guard_free_threshold_bytes": 536870912,
+    "disk_guard_triggered": false,
+    "oom_observed": false,
+    "guest_cpu_and_disk": "Before measured load through completed queue drain and sampled readback",
+    "host_driver": "/usr/bin/time -v, includes load, drain and sampled readback",
+    "host_cpu_and_pressure": "Before/after measured load through completed drain and sampled readback",
+    "disk_guard_environment_verified": "OXISCOPE_LAB_MIN_FREE_KIB=524288",
+    "disk_available_after_matrix_bytes": 2773209088
+  },
+  "matrix": {
+    "measured_attempts": 6,
+    "warmup_attempts": 6,
+    "repeats": 2,
+    "order_per_profile": [
+      [
+        "fixed-4mib",
+        "fixed-256kib",
+        "catchup-256kib"
+      ],
+      [
+        "catchup-256kib",
+        "fixed-256kib",
+        "fixed-4mib"
+      ]
+    ],
+    "profiles": [
+      {
+        "name": "large",
+        "payload_padding_bytes": 65536,
+        "rate": 300,
+        "seconds": 60,
+        "warmup_rate": 100,
+        "warmup_seconds": 3
+      }
+    ],
+    "concurrency": 128,
+    "drain_timeout_seconds": 120,
+    "payload": "Deterministic pseudorandom printable ASCII padding, uncompressed, synthetic events grouped into one issue"
+  },
+  "validation": {
+    "all_attempt_exit_statuses_zero": true,
+    "warmups_drained": true,
+    "all_measured_initial_counts_match_warmup_final": true,
+    "all_unambiguous_ack_counts_match_indexed_delta": true,
+    "readback_scope": "Only first up to 100 acknowledged completions, not full payload verification",
+    "existing_output_rerun_refused": true,
+    "refusal_exit_status": 1,
+    "all_original_artifact_hashes_unchanged_after_refusal": true,
+    "failed_or_overwritten_attempts": 0,
+    "effective_configuration_verified_for_warmup_and_measurement": true,
+    "mutually_exclusive_miss_categories_sum_to_total": true
+  },
+  "publication": {
+    "raw_measurement_fields": "Unmodified",
+    "sanitization": [
+      "Removed /usr/bin/time command line containing private temporary credential path",
+      "Replaced report-output paths in driver stdout with report basename"
+    ],
+    "private_credentials": "Never copied into artifact directory; removed by runner EXIT trap"
+  },
+  "chronology": [
+    {
+      "attempt": "large-pass1-fixed-4mib-attempt1",
+      "warmup_started_at": "2026-10-16T14:22:45.554061611+00:00",
+      "measurement_started_at": "2026-10-16T14:22:48.980633460+00:00",
+      "measurement_finished_at": "2026-10-16T14:23:49.272515125+00:00",
+      "warmup_acknowledged": 300
+    },
+    {
+      "attempt": "large-pass1-fixed-256kib-attempt1",
+      "warmup_started_at": "2026-10-16T14:23:50.176750101+00:00",
+      "measurement_started_at": "2026-10-16T14:23:53.355493053+00:00",
+      "measurement_finished_at": "2026-10-16T14:24:58.438947554+00:00",
+      "warmup_acknowledged": 300
+    },
+    {
+      "attempt": "large-pass1-catchup-256kib-attempt1",
+      "warmup_started_at": "2026-10-16T14:24:59.333458805+00:00",
+      "measurement_started_at": "2026-10-16T14:25:02.760952692+00:00",
+      "measurement_finished_at": "2026-10-16T14:26:03.827689148+00:00",
+      "warmup_acknowledged": 300
+    },
+    {
+      "attempt": "large-pass2-catchup-256kib-attempt1",
+      "warmup_started_at": "2026-10-16T14:26:04.698792445+00:00",
+      "measurement_started_at": "2026-10-16T14:26:07.872978999+00:00",
+      "measurement_finished_at": "2026-10-16T14:27:12.006168943+00:00",
+      "warmup_acknowledged": 300
+    },
+    {
+      "attempt": "large-pass2-fixed-256kib-attempt1",
+      "warmup_started_at": "2026-10-16T14:27:12.869079940+00:00",
+      "measurement_started_at": "2026-10-16T14:27:16.040844028+00:00",
+      "measurement_finished_at": "2026-10-16T14:28:21.418553504+00:00",
+      "warmup_acknowledged": 300
+    },
+    {
+      "attempt": "large-pass2-fixed-4mib-attempt1",
+      "warmup_started_at": "2026-10-16T14:28:22.282955600+00:00",
+      "measurement_started_at": "2026-10-16T14:28:25.709055231+00:00",
+      "measurement_finished_at": "2026-10-16T14:29:26.000492968+00:00",
+      "warmup_acknowledged": 300
+    }
+  ],
+  "limitations": [
+    "Exploratory 60-second runs, not a sustainable capacity ceiling or production recommendation.",
+    "The load driver shares host CPU/storage with the VMM; these results are not directly comparable with earlier Mac/SSH-path runs.",
+    "Payload sizes are padding bytes, not exact serialized event sizes; 256 KiB can hold only 3 of the large events.",
+    "ACK p99 excludes client scheduling delay; queue/recovery/rejection must be considered together.",
+    "Two-second RSS sampling can miss peaks; summed RSS is not whole-host memory consumption.",
+    "Device write deltas include the measured load, drain and sampled readback, but exclude previous warmup.",
+    "All measured attempts retained without retries or replacement.",
+    "Compared cases use the same new binary and 4 GiB data image. Differences from the previous 2 GiB / 20-second experiment are not attributed causally to catch-up.",
+    "Concurrent query traffic consists of queue polling; sampled event readback happens after drain. No crash or power-loss fault was injected."
+  ],
+  "service_helper_sha256": "2091e432c95fda31c4b46aac8077a9449736d907c17f25765d31d3a1e310d5e7",
+  "monitor_sha256": "515944c9e6a7e8d601d9182fb5d34e5f1c970f05d88ea8bfb8654bea8f268911",
+  "cleanup": {
+    "vm_stopped": true,
+    "tap_removed": true,
+    "no_lab_mounts_remaining": true,
+    "prior_labs_preserved": true,
+    "existing_runner_services": "Unchanged and inactive",
+    "private_images_and_raw_artifacts": "Retained for review"
+  }
+}

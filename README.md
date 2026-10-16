@@ -199,6 +199,15 @@ and queue recovery before tuning. `OXISCOPE_QUEUE_MAX_BYTES`,
 `OXISCOPE_INDEX_DELAY_MS` and `OXISCOPE_INDEX_BATCH_BYTES` configure these options
 for both explicit `serve` and startup without a subcommand.
 
+`--index-catch-up true` (`OXISCOPE_INDEX_CATCH_UP=true`, default `false`) skips
+the indexing delay after a nonempty batch. The writer checks incoming receipts
+before each subsequent indexing batch, resumes the configured delay after an
+empty batch, and retains error backoff. This can speed backlog recovery, but
+does not bound fsync latency or eliminate contention between receipts and
+indexing. Measure ACK tails, acceptance and recovery together before enabling it.
+The authenticated queue endpoint exposes effective `index_batch_bytes`,
+`index_delay_ms` and `index_catch_up` settings for agents and measurement tools.
+
 Queue/admission exhaustion returns `503` with `Retry-After`; storage commit failure
 also returns an error, never an intentional success before commit. A timeout or
 lost response can leave the client uncertain even when an event is durable.

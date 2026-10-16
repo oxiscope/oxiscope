@@ -32,7 +32,7 @@ pub struct App {
     db_slots: Arc<Semaphore>,
     decode_slots: Arc<Semaphore>,
     inbox: inbox::Inbox,
-    max_pending_bytes: u64,
+    ingest_config: IngestConfig,
 }
 
 impl App {
@@ -50,7 +50,7 @@ impl App {
             db_slots: Arc::new(Semaphore::new(16)),
             decode_slots: Arc::new(Semaphore::new(8)),
             inbox,
-            max_pending_bytes: config.max_pending_bytes,
+            ingest_config: config,
         })
     }
     async fn db<T: Send + 'static>(
@@ -242,7 +242,10 @@ async fn ready(State(app): State<App>) -> Result<Json<Value>, ApiError> {
 async fn queue(State(app): State<App>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
     read_auth(&headers, &app.keys.api_token)?;
     let mut stats = app.db(|s| s.queue_stats()).await?;
-    stats["max_pending_bytes"] = json!(app.max_pending_bytes);
+    stats["max_pending_bytes"] = json!(app.ingest_config.max_pending_bytes);
+    stats["index_batch_bytes"] = json!(app.ingest_config.index_batch_bytes);
+    stats["index_delay_ms"] = json!(app.ingest_config.index_delay.as_millis());
+    stats["index_catch_up"] = json!(app.ingest_config.index_catch_up);
     stats["worker_alive"] = json!(app.inbox.alive());
     stats["indexing_errors_since_start"] = json!(app.inbox.indexing_errors());
     Ok(Json(stats))

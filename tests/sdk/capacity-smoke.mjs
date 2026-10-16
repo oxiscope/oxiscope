@@ -22,7 +22,7 @@ try {
   const configPath = join(directory, 'config.json');
   writeFileSync(configPath, execFileSync(binary, [...args, 'config']), { mode: 0o600 });
   // Exercise multiple small indexing batches through the real HTTP writer.
-  server = spawn(binary, [...args, 'serve', '--index-batch-bytes', '4096'], { stdio: 'ignore' });
+  server = spawn(binary, [...args, 'serve', '--index-batch-bytes', '4096', '--index-catch-up', 'true'], { stdio: 'ignore' });
   const exited = once(server, 'exit');
   for (let attempt = 0; ; attempt++) {
     assert.equal(server.exitCode, null, 'server exited during startup');
@@ -58,11 +58,17 @@ try {
 
   assert.equal(report.load.scheduled, 100);
   assert.equal(report.load.sent + report.load.client_schedule_misses, 100);
+  const reasons = report.load.client_schedule_miss_reasons;
+  assert.deepEqual(Object.keys(reasons).sort(), ['concurrency_exhausted_only', 'scheduler_late_and_concurrency_exhausted', 'scheduler_late_only']);
+  assert.equal(Object.values(reasons).reduce((sum, count) => sum + count, 0), report.load.client_schedule_misses);
   assert.equal(report.load.sent, report.load.acknowledged + report.load.rejected + report.load.ambiguous);
   assert.ok(report.load.acknowledged > 0);
   assert.equal(report.load.rejected, 0);
   assert.equal(report.load.ambiguous, 0);
   assert.equal(report.initial_queue.indexed_events, 0);
+  assert.equal(report.initial_queue.index_batch_bytes, 4096);
+  assert.equal(report.initial_queue.index_catch_up, true);
+  assert.equal(report.initial_queue.index_delay_ms, 10);
   assert.equal(report.final_queue.indexed_events, report.load.acknowledged);
   assert.equal(report.final_queue.pending_events, 0);
   assert.ok(report.queue_after_load);

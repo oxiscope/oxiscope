@@ -74,6 +74,10 @@ this does not rule out short scheduler stalls or contention on the shared host.
 
 ## Next experiment
 
+The follow-up [catch-up scheduling experiment](sqlite-index-catch-up.md) tests
+this cadence tradeoff with six 60-second HTTP runs and explicit missed-send
+reason counters. It also retains the default configuration.
+
 Retain the current default and durability contract. Compare indexing cadence
 under sustained backlog: a smaller batch with the fixed 10 ms delay can throttle
 the consumer even when reducing individual writer stalls. Any adaptive scheduler

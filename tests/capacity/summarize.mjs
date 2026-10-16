@@ -88,6 +88,12 @@ export function capacityReport(report) {
   for (const name of ['scheduled', 'sent', 'acknowledged', 'rejected', 'ambiguous', 'client_schedule_misses']) count(load?.[name], name);
   if (load.scheduled !== load.sent + load.client_schedule_misses
     || load.sent !== load.acknowledged + load.rejected + load.ambiguous) throw new Error('inconsistent load accounting');
+  if (load.client_schedule_miss_reasons !== undefined) {
+    const reasons = load.client_schedule_miss_reasons;
+    const total = ['scheduler_late_only', 'concurrency_exhausted_only', 'scheduler_late_and_concurrency_exhausted']
+      .reduce((sum, name) => sum + count(reasons?.[name], name), 0);
+    if (total !== load.client_schedule_misses) throw new Error('inconsistent missed-send accounting');
+  }
   const queues = [report.initial_queue, report.queue_after_load, report.final_queue,
     ...(report.queue_samples ?? []).filter((s) => s.queue).map((s) => s.queue)].filter(Boolean);
   for (const queue of queues) {

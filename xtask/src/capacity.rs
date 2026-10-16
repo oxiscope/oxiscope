@@ -139,11 +139,24 @@ struct Results {
     rejected: usize,
     ambiguous: usize,
     missed: usize,
+    late_only: usize,
+    slots_only: usize,
+    late_and_slots: usize,
     outcomes: BTreeMap<String, usize>,
     all: Latencies,
     acknowledged: Latencies,
 }
 impl Results {
+    fn record_miss(&mut self, late: bool, exhausted: bool) -> bool {
+        match (late, exhausted) {
+            (true, false) => self.late_only += 1,
+            (false, true) => self.slots_only += 1,
+            (true, true) => self.late_and_slots += 1,
+            (false, false) => return false,
+        }
+        self.missed += 1;
+        true
+    }
     fn record(&mut self, outcome: Outcome, ms: f64) {
         self.all.record(ms);
         let key = match outcome {
@@ -164,7 +177,7 @@ impl Results {
         *self.outcomes.entry(key).or_default() += 1;
     }
     fn report(&self, scheduled: usize, seconds: f64) -> Value {
-        json!({"scheduled":scheduled,"sent":self.ack+self.rejected+self.ambiguous,"acknowledged":self.ack,"rejected":self.rejected,"ambiguous":self.ambiguous,"client_schedule_misses":self.missed,"outcomes":self.outcomes,"elapsed_seconds":seconds,"acknowledged_per_second":self.ack as f64/seconds,"all_response_latency_ms":self.all.report(),"acknowledged_latency_ms":self.acknowledged.report()})
+        json!({"scheduled":scheduled,"sent":self.ack+self.rejected+self.ambiguous,"acknowledged":self.ack,"rejected":self.rejected,"ambiguous":self.ambiguous,"client_schedule_misses":self.missed,"client_schedule_miss_reasons":{"scheduler_late_only":self.late_only,"concurrency_exhausted_only":self.slots_only,"scheduler_late_and_concurrency_exhausted":self.late_and_slots},"outcomes":self.outcomes,"elapsed_seconds":seconds,"acknowledged_per_second":self.ack as f64/seconds,"all_response_latency_ms":self.all.report(),"acknowledged_latency_ms":self.acknowledged.report()})
     }
 }
 async fn queue(client: &reqwest::Client, base: &str, token: &str) -> Result<Value> {
@@ -314,10 +327,10 @@ pub async fn run(root: &Path, options: Options) -> Result<()> {
             results.record(outcome, ms);
         }
         let permit = slots.clone().try_acquire_owned();
-        if Instant::now().saturating_duration_since(due) > Duration::from_millis(10)
-            || permit.is_err()
-        {
-            results.missed += 1;
+        if results.record_miss(
+            Instant::now().saturating_duration_since(due) > Duration::from_millis(10),
+            permit.is_err(),
+        ) {
             continue;
         }
         let permit = permit.unwrap();
@@ -374,7 +387,7 @@ pub async fn run(root: &Path, options: Options) -> Result<()> {
             verified += 1;
         }
     }
-    let report = json!({"schema_version":1,"started_at":started_at.to_rfc3339(),"load_finished_at":load_finished_at.to_rfc3339(),"finished_at":chrono::Utc::now().to_rfc3339(),"client_platform":{"os":std::env::consts::OS,"arch":std::env::consts::ARCH,"family":std::env::consts::FAMILY},"status":if !drained {"drain_timeout"} else if verified != verification_ids.len() {"verification_failed"} else {"completed"},"run_id":run_id,"client_profile":if cfg!(debug_assertions) {"debug"} else {"release"},"settings":{"base_url":base,"rate":options.rate,"seconds":options.seconds,"concurrency":options.concurrency,"payload_padding_bytes":options.payload_bytes,"payload_pattern":format!("{:?}",options.payload_pattern),"timeout_secs":options.timeout_secs,"http_version":"HTTP/1.1","tls_backend":"rustls","custom_ca":options.ca_cert.is_some(),"certificate_validation":true,"drain_timeout_secs":options.drain_timeout_secs},"methodology":{"load_model":"open_loop","schedule_miss":"no available slot or scheduler over 10ms late; no deferred sends","payload":"synthetic printable ASCII padding, uncompressed, one issue; random is deterministic xorshift per ID, not SDK data","latency":"request task start to response, excluding schedule lag; histogram overflow quantiles are null","automatic_retries":false,"limitations":["Only first up to 100 acknowledged completions checked after drain; no crash injected","Queue samples include all server clients and existing data","Queue drain is not proof of zero loss","Target CPU, memory and disk resources must be collected separately"]},"load":results.report(scheduled,load_seconds),"verification":{"scope":"first up to 100 acknowledged completions; no crash injected","sampled":verification_ids.len(),"verified":verified},"queue_after_load":after_load,"initial_queue":initial,"queue_samples":samples,"final_queue":final_queue,"drained":drained,"drain_seconds":drain_seconds});
+    let report = json!({"schema_version":1,"started_at":started_at.to_rfc3339(),"load_finished_at":load_finished_at.to_rfc3339(),"finished_at":chrono::Utc::now().to_rfc3339(),"client_platform":{"os":std::env::consts::OS,"arch":std::env::consts::ARCH,"family":std::env::consts::FAMILY},"status":if !drained {"drain_timeout"} else if verified != verification_ids.len() {"verification_failed"} else {"completed"},"run_id":run_id,"client_profile":if cfg!(debug_assertions) {"debug"} else {"release"},"settings":{"base_url":base,"rate":options.rate,"seconds":options.seconds,"concurrency":options.concurrency,"payload_padding_bytes":options.payload_bytes,"payload_pattern":format!("{:?}",options.payload_pattern),"timeout_secs":options.timeout_secs,"http_version":"HTTP/1.1","tls_backend":"rustls","custom_ca":options.ca_cert.is_some(),"certificate_validation":true,"drain_timeout_secs":options.drain_timeout_secs},"methodology":{"load_model":"open_loop","schedule_miss":"no available slot or scheduler over 10ms late; mutually exclusive reasons include both conditions; no deferred sends","payload":"synthetic printable ASCII padding, uncompressed, one issue; random is deterministic xorshift per ID, not SDK data","latency":"request task start to response, excluding schedule lag; histogram overflow quantiles are null","automatic_retries":false,"limitations":["Only first up to 100 acknowledged completions checked after drain; no crash injected","Queue samples include all server clients and existing data","Queue drain is not proof of zero loss","Target CPU, memory and disk resources must be collected separately"]},"load":results.report(scheduled,load_seconds),"verification":{"scope":"first up to 100 acknowledged completions; no crash injected","sampled":verification_ids.len(),"verified":verified},"queue_after_load":after_load,"initial_queue":initial,"queue_samples":samples,"final_queue":final_queue,"drained":drained,"drain_seconds":drain_seconds});
     let path = options
         .report
         .unwrap_or_else(|| root.join("target/capacity.json"));
@@ -429,7 +442,7 @@ mod tests {
         r.record(Outcome::Ack, 1.0);
         r.record(Outcome::Rejected(503), 2.0);
         r.record(Outcome::Ambiguous("timeout"), 3.0);
-        r.missed = 1;
+        r.record_miss(false, true);
         let report = r.report(4, 1.0);
         assert_eq!(report["sent"], 3);
         assert_eq!(report["acknowledged"], 1);
@@ -437,6 +450,21 @@ mod tests {
         assert_eq!(report["ambiguous"], 1);
         assert_eq!(report["client_schedule_misses"], 1);
         assert_eq!(report["acknowledged_latency_ms"]["max"], 1.0);
+    }
+    #[test]
+    fn missed_send_reasons_are_exclusive_and_exhaustive() {
+        let mut results = Results::default();
+        assert!(!results.record_miss(false, false));
+        assert!(results.record_miss(true, false));
+        assert!(results.record_miss(false, true));
+        assert!(results.record_miss(true, true));
+        let report = results.report(3, 1.0);
+        assert_eq!(report["sent"], 0);
+        assert_eq!(report["client_schedule_misses"], 3);
+        assert_eq!(
+            report["client_schedule_miss_reasons"],
+            json!({"scheduler_late_only":1,"concurrency_exhausted_only":1,"scheduler_late_and_concurrency_exhausted":1})
+        );
     }
     #[test]
     fn histogram_bounds_and_quantiles() {
