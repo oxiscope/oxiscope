@@ -1,0 +1,141 @@
+1792160965
+cpu  2606 0 4521 45635 20493 0 540 40 0 0
+cpu0 2606 0 4521 45635 20493 0 540 40 0 0
+intr 794611 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 3080 381650 314127 7 0 0
+ctxt 1607617
+btime 1792160210
+processes 4336
+procs_running 2
+procs_blocked 0
+softirq 362975 0 29661 0 287550 0 0 1247 0 0 44517
+   7       0 loop0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+   7       1 loop1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+   7       2 loop2 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+   7       3 loop3 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+   7       4 loop4 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+   7       5 loop5 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+   7       6 loop6 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+   7       7 loop7 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+ 254       0 vda 21716 0 251366 12903 707 0 12696 1023 0 2244 14237 0 0 0 0 36 311
+ 254      16 vdb 389421 0 5452658 33874 3935239 0 47450240 1803817 0 239864 2033687 0 0 0 0 127281 195995
+MemTotal:         238252 kB
+MemFree:           14344 kB
+MemAvailable:     172284 kB
+Buffers:           35192 kB
+Cached:           124396 kB
+SwapCached:            0 kB
+Active:            54880 kB
+Inactive:         146572 kB
+Active(anon):         44 kB
+Inactive(anon):    42708 kB
+Active(file):      54836 kB
+Inactive(file):   103864 kB
+Unevictable:           4 kB
+Mlocked:               0 kB
+SwapTotal:             0 kB
+SwapFree:              0 kB
+Zswap:                 0 kB
+Zswapped:              0 kB
+Dirty:                60 kB
+Writeback:             0 kB
+AnonPages:         41848 kB
+Mapped:            11948 kB
+Shmem:               904 kB
+KReclaimable:       7748 kB
+Slab:              13276 kB
+SReclaimable:       7748 kB
+SUnreclaim:         5528 kB
+KernelStack:        1136 kB
+PageTables:          548 kB
+SecPageTables:         0 kB
+NFS_Unstable:          0 kB
+Bounce:                0 kB
+WritebackTmp:          0 kB
+CommitLimit:      119124 kB
+Committed_AS:      90336 kB
+VmallocTotal:   34359738367 kB
+VmallocUsed:        5660 kB
+VmallocChunk:          0 kB
+Percpu:              200 kB
+AnonHugePages:         0 kB
+ShmemHugePages:        0 kB
+ShmemPmdMapped:        0 kB
+FileHugePages:         0 kB
+FilePmdMapped:         0 kB
+HugePages_Total:       0
+HugePages_Free:        0
+HugePages_Rsvd:        0
+HugePages_Surp:        0
+Hugepagesize:       2048 kB
+Hugetlb:               0 kB
+DirectMap4k:       51200 kB
+DirectMap2M:      210944 kB
+DirectMap1G:           0 kB
+PROCESS oxiscope 3751
+3751 (oxiscope) S 1 3733 3733 0 -1 4194304 185794 0 31 0 426 686 0 0 20 0 12 0 69136 572817408 10344 18446744073709551615 94922868800064 94922872630352 140732348412608 0 0 0 0 4101 17474 0 0 0 17 0 0 0 0 0 0 94922872722312 94922872739960 94922879381504 140732348415548 140732348415714 140732348415714 140732348415968 0
+Name:	oxiscope
+Umask:	0022
+State:	S (sleeping)
+Tgid:	3751
+Ngid:	0
+Pid:	3751
+PPid:	1
+TracerPid:	0
+Uid:	0	0	0	0
+Gid:	0	0	0	0
+FDSize:	256
+Groups:	0 
+NStgid:	3751
+NSpid:	3751
+NSpgid:	3733
+NSsid:	3733
+VmPeak:	  621036 kB
+VmSize:	  559392 kB
+VmLck:	       0 kB
+VmPin:	       0 kB
+VmHWM:	   59184 kB
+VmRSS:	   41376 kB
+RssAnon:	   36740 kB
+RssFile:	    4636 kB
+RssShmem:	       0 kB
+VmData:	   82944 kB
+VmStk:	     132 kB
+VmExe:	    3744 kB
+VmLib:	    2400 kB
+VmPTE:	     220 kB
+VmSwap:	       0 kB
+HugetlbPages:	       0 kB
+CoreDumping:	0
+THP_enabled:	1
+Threads:	12
+SigQ:	1/905
+SigPnd:	0000000000000000
+ShdPnd:	0000000000000000
+SigBlk:	0000000000000000
+SigIgn:	0000000000001005
+SigCgt:	0000000100004442
+CapInh:	0000000000000000
+CapPrm:	000001ffffffffff
+CapEff:	000001ffffffffff
+CapBnd:	000001ffffffffff
+CapAmb:	0000000000000000
+NoNewPrivs:	0
+Seccomp:	0
+Seccomp_filters:	0
+Speculation_Store_Bypass:	thread vulnerable
+SpeculationIndirectBranch:	conditional enabled
+Cpus_allowed:	1
+Cpus_allowed_list:	0
+Mems_allowed:	00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000001
+Mems_allowed_list:	0
+voluntary_ctxt_switches:	83
+nonvoluntary_ctxt_switches:	6
+rchar: 1783236073
+wchar: 4058656130
+syscr: 435638
+syscw: 1661003
+read_bytes: 25378816
+write_bytes: 4052004864
+cancelled_write_bytes: 4235264
+Filesystem      1B-blocks       Used  Available Use% Mounted on
+/dev/vdb       4143677440 1138946048 2773209088  30% /data
