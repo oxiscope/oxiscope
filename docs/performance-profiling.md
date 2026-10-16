@@ -4,6 +4,9 @@ The follow-up [SQLite commit/checkpoint experiment](sqlite-checkpoint-profiling.
 adds constrained Linux measurements and per-batch attribution without changing
 the production checkpoint policy.
 
+The [indexing byte-budget experiment](sqlite-index-budget.md) compares real HTTP
+ACK latency, backlog, recovery and memory on a constrained Linux guest.
+
 The first profiling pass measures the existing ingestion architecture before
 changing production behavior. Keep SQLite WAL and `synchronous=FULL`: a faster
 acknowledgment that weakens persistence is a different contract.

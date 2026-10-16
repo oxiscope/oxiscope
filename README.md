@@ -186,13 +186,18 @@ finishes. Poll queue status when a workflow needs all receipts indexed.
 Capacity is finite: the default pending payload budget is 256 MiB. Admission has
 128 HTTP slots, eight concurrent decoders and a 16 MiB serialized payload budget
 for the in-memory writer channel. Readiness/query admission has separate slots.
-Indexing is bounded to 256 events and approximately 4 MiB payload per transaction.
+Indexing defaults to 256 events and approximately 4 MiB payload per transaction.
 These are logical budgets, **not RSS or total disk limits**: JSON allocations,
 SQLite pages, WAL, indexes and already-indexed events need additional space.
 Indexing and receipt commits share one writer, so a slow indexing batch still
 adds receipt latency. `--index-delay-ms` controls the indexing interval and can
-simulate a stalled consumer; `OXISCOPE_QUEUE_MAX_BYTES` and
-`OXISCOPE_INDEX_DELAY_MS` configure explicit `serve` invocations.
+simulate a stalled consumer. `--index-batch-bytes` sets the indexing payload budget
+(1..=4194304 bytes, default 4194304). One event exceeding that budget is still
+indexed alone to ensure progress. Smaller batches may reduce writer stalls but
+also reduce indexing throughput and increase backlog; measure both ACK latency
+and queue recovery before tuning. `OXISCOPE_QUEUE_MAX_BYTES`,
+`OXISCOPE_INDEX_DELAY_MS` and `OXISCOPE_INDEX_BATCH_BYTES` configure these options
+for both explicit `serve` and startup without a subcommand.
 
 Queue/admission exhaustion returns `503` with `Retry-After`; storage commit failure
 also returns an error, never an intentional success before commit. A timeout or

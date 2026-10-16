@@ -145,8 +145,14 @@ must not be backed up by copying only `oxiscope.sqlite` while writes continue.
 A tested online backup/restore command is still future work.
 
 `serve --queue-max-bytes 268435456 --index-delay-ms 10` uses a 256 MiB logical
-pending payload budget and a 10 ms indexing interval. The same explicit `serve`
-command accepts `OXISCOPE_QUEUE_MAX_BYTES` and `OXISCOPE_INDEX_DELAY_MS`.
+pending payload budget and a 10 ms indexing interval. `--index-batch-bytes`
+controls the per-transaction logical indexing payload budget, from 1 to 4194304
+bytes (default 4194304), with a separate maximum of 256 events. An oversized first
+event is processed alone so a small budget cannot permanently stall the queue.
+This is a tuning option, not a memory ceiling. Smaller batches can reduce writer
+blocking while increasing backlog and recovery time at the same indexing delay.
+The environment variables `OXISCOPE_QUEUE_MAX_BYTES`, `OXISCOPE_INDEX_DELAY_MS`
+and `OXISCOPE_INDEX_BATCH_BYTES` work with explicit `serve` or no subcommand.
 Increasing the queue budget requires additional disk headroom for SQLite/WAL,
 indexes and retained events. The limit does not cap total filesystem consumption.
 Watch authenticated `/api/v1/queue` pending bytes, oldest receipt time and indexing
@@ -197,7 +203,7 @@ nohup oxiscope-lab-monitor >/run/monitor.log 2>&1 </dev/null &
 oxiscope --data-dir /data/oxiscope config
 ```
 
-Use `oxiscope-lab-service stop`, `start [index-delay-ms]`, `kill`, and `status`
+Use `oxiscope-lab-service stop`, `start [index-delay-ms] [index-batch-bytes]`, `kill`, and `status`
 inside the guest for server lifecycle and persisted queue inspection. The
 monitor records service RSS, guest available RAM, filesystem free space and
 allocated data-directory bytes every two seconds in `/run/oxiscope-metrics.csv`.

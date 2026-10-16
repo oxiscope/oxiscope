@@ -1,0 +1,5 @@
+started
+warmup_exit_status=0
+measurement_exit_status=0
+accounting_exit_status=0
+completed

@@ -17,12 +17,16 @@ pub struct IngestConfig {
     pub max_pending_bytes: u64,
     /// Minimum interval between indexing batches; useful for testing slow consumers.
     pub index_delay: Duration,
+    /// Logical payload budget per indexing transaction. An oversized first receipt
+    /// is processed alone for forward progress; this is not a total memory bound.
+    pub index_batch_bytes: usize,
 }
 impl Default for IngestConfig {
     fn default() -> Self {
         Self {
             max_pending_bytes: 256 * 1024 * 1024,
             index_delay: Duration::from_millis(10),
+            index_batch_bytes: oxi_catalog::MAX_INDEX_BATCH_BYTES,
         }
     }
 }
@@ -64,6 +68,11 @@ impl Inbox {
         anyhow::ensure!(
             (Duration::from_millis(1)..=Duration::from_secs(60)).contains(&config.index_delay),
             "index delay must be between 1ms and 60s"
+        );
+        anyhow::ensure!(
+            (1..=oxi_catalog::MAX_INDEX_BATCH_BYTES).contains(&config.index_batch_bytes),
+            "index batch bytes must be between 1 and {}",
+            oxi_catalog::MAX_INDEX_BATCH_BYTES
         );
         let (sender, receiver) = mpsc::sync_channel::<Work>(128);
         let alive = Arc::new(AtomicBool::new(true));
@@ -137,7 +146,7 @@ impl Inbox {
                         break;
                     } // Unindexed acknowledged data stays durable for next startup.
                     if Instant::now() >= next_index {
-                        match store.drain_pending(256) {
+                        match store.drain_pending_with_byte_limit(256, config.index_batch_bytes) {
                             Ok(_) => next_index = Instant::now() + config.index_delay,
                             Err(error) => {
                                 errors.fetch_add(1, Ordering::Relaxed);
@@ -242,6 +251,23 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn rejects_invalid_library_index_byte_budget_before_starting_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(IngestConfig::default().index_batch_bytes, 4 * 1024 * 1024);
+        for bytes in [0, oxi_catalog::MAX_INDEX_BATCH_BYTES + 1, usize::MAX] {
+            let error = Inbox::start(
+                Store::open(dir.path()).unwrap(),
+                IngestConfig {
+                    index_batch_bytes: bytes,
+                    ..IngestConfig::default()
+                },
+            )
+            .err()
+            .unwrap();
+            assert!(error.to_string().contains("index batch bytes"));
+        }
+    }
     #[tokio::test]
     async fn admission_is_durable_bounded_and_recovers_after_invalid_work() {
         let dir = tempfile::tempdir().unwrap();
@@ -250,6 +276,7 @@ mod tests {
             IngestConfig {
                 max_pending_bytes: 300,
                 index_delay: Duration::from_secs(60),
+                ..IngestConfig::default()
             },
         )
         .unwrap();

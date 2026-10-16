@@ -21,7 +21,8 @@ let server;
 try {
   const configPath = join(directory, 'config.json');
   writeFileSync(configPath, execFileSync(binary, [...args, 'config']), { mode: 0o600 });
-  server = spawn(binary, [...args, 'serve'], { stdio: 'ignore' });
+  // Exercise multiple small indexing batches through the real HTTP writer.
+  server = spawn(binary, [...args, 'serve', '--index-batch-bytes', '4096'], { stdio: 'ignore' });
   const exited = once(server, 'exit');
   for (let attempt = 0; ; attempt++) {
     assert.equal(server.exitCode, null, 'server exited during startup');

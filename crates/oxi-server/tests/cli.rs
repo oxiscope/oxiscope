@@ -118,6 +118,9 @@ fn agent_errors_are_json_and_queries_do_not_initialize_missing_storage() {
         vec!["issues", "--offset", "1000001"],
         vec!["issues", "--offset", "no"],
         vec!["unknown-command"],
+        vec!["serve", "--index-batch-bytes", "0"],
+        vec!["serve", "--index-batch-bytes", "4194305"],
+        vec!["serve", "--index-batch-bytes", "invalid"],
     ] {
         assert_json_error(
             command(&dir, 8080).args(args).output().unwrap(),
@@ -147,6 +150,32 @@ fn agent_errors_are_json_and_queries_do_not_initialize_missing_storage() {
         1,
         "operation_failed",
     );
+}
+
+#[test]
+fn implicit_and_explicit_serve_validate_environment_before_initializing_storage() {
+    let parent = tempfile::tempdir().unwrap();
+    let dir = parent.path().join("missing");
+    for args in [vec![], vec!["serve"]] {
+        for (key, value) in [
+            ("OXISCOPE_INDEX_BATCH_BYTES", "0"),
+            ("OXISCOPE_INDEX_BATCH_BYTES", "4194305"),
+            ("OXISCOPE_INDEX_BATCH_BYTES", "invalid"),
+            ("OXISCOPE_INDEX_DELAY_MS", "0"),
+            ("OXISCOPE_QUEUE_MAX_BYTES", "0"),
+        ] {
+            assert_json_error(
+                command(&dir, 8080)
+                    .args(&args)
+                    .env(key, value)
+                    .output()
+                    .unwrap(),
+                2,
+                "invalid_arguments",
+            );
+            assert!(!dir.exists());
+        }
+    }
 }
 
 #[test]
@@ -196,7 +225,10 @@ fn serve_readiness_exclusive_lock_and_shutdown() {
     drop(listener);
     let mut server = Running(
         command(dir.path(), port)
-            .arg("serve")
+            // Global CLI values override invalid environment values in implicit serve.
+            .env("PORT", "invalid")
+            .env("OXISCOPE_HOST", "invalid")
+            .env("OXISCOPE_INDEX_BATCH_BYTES", "1")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()

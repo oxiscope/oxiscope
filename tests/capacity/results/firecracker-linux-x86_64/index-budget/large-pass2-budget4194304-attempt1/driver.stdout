@@ -1,0 +1,2 @@
+Report: report.json
+{"acknowledged":5810,"acknowledged_latency_ms":{"max":647.3429619999999,"p50":8.2,"p95":486.8,"p99":580.7,"resolution_ms":0.1},"acknowledged_per_second":283.14930269721845,"all_response_latency_ms":{"max":647.3429619999999,"p50":8.2,"p95":486.8,"p99":580.7,"resolution_ms":0.1},"ambiguous":0,"client_schedule_misses":190,"elapsed_seconds":20.519209988,"outcomes":{"200_acknowledged":5810},"rejected":0,"scheduled":6000,"sent":5810}

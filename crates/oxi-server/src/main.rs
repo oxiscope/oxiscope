@@ -38,16 +38,25 @@ struct Args {
     #[command(subcommand)]
     command: Option<Command>,
 }
+#[derive(Parser)]
+struct ServeOptions {
+    /// Maximum logical bytes waiting for indexing (SQLite/WAL may use more disk).
+    #[arg(long, env = "OXISCOPE_QUEUE_MAX_BYTES", default_value_t = 268435456, value_parser = clap::value_parser!(u64).range(1..))]
+    queue_max_bytes: u64,
+    /// Minimum interval between indexing batches. Increase to exercise a slow consumer.
+    #[arg(long, env = "OXISCOPE_INDEX_DELAY_MS", default_value_t = 10, value_parser = clap::value_parser!(u64).range(1..=60000))]
+    index_delay_ms: u64,
+    /// Logical bytes per indexing batch; an oversized first event is processed alone.
+    #[arg(long, env = "OXISCOPE_INDEX_BATCH_BYTES", default_value_t = 4194304, value_parser = clap::value_parser!(u64).range(1..=4194304))]
+    index_batch_bytes: u64,
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Start the HTTP API (default). Creates local credentials on first run.
     Serve {
-        /// Maximum logical bytes waiting for indexing (SQLite/WAL may use more disk).
-        #[arg(long, env = "OXISCOPE_QUEUE_MAX_BYTES", default_value_t = 268435456, value_parser = clap::value_parser!(u64).range(1..))]
-        queue_max_bytes: u64,
-        /// Minimum interval between indexing batches. Increase to exercise a slow consumer.
-        #[arg(long, env = "OXISCOPE_INDEX_DELAY_MS", default_value_t = 10, value_parser = clap::value_parser!(u64).range(1..=60000))]
-        index_delay_ms: u64,
+        #[command(flatten)]
+        options: ServeOptions,
     },
 
     /// Initialize storage and print DSN + private API token as JSON. Keep output private.
@@ -71,7 +80,15 @@ enum Command {
 
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
-    let args = match Args::try_parse() {
+    let args = match Args::try_parse().and_then(|mut args| {
+        // Let clap apply and validate serve environment settings for implicit serve too.
+        if args.command.is_none() {
+            args.command = Some(Command::Serve {
+                options: ServeOptions::try_parse_from(["oxiscope"])?,
+            });
+        }
+        Ok(args)
+    }) {
         Ok(args) => args,
         Err(error) if !error.use_stderr() => error.exit(),
         Err(error) => {
@@ -162,8 +179,11 @@ async fn run(args: Args) -> Result<()> {
     }
     let store = Store::open(&args.data_dir)?;
     match args.command.unwrap_or(Command::Serve {
-        queue_max_bytes: 268435456,
-        index_delay_ms: 10,
+        options: ServeOptions {
+            queue_max_bytes: 268435456,
+            index_delay_ms: 10,
+            index_batch_bytes: oxi_catalog::MAX_INDEX_BATCH_BYTES as u64,
+        },
     }) {
         Command::Config => {
             let keys = store.credentials()?;
@@ -204,8 +224,12 @@ async fn run(args: Args) -> Result<()> {
         Command::Mcp => oxi_mcp::run(store)?,
         Command::Queue => println!("{}", store.queue_stats()?),
         Command::Serve {
-            queue_max_bytes,
-            index_delay_ms,
+            options:
+                ServeOptions {
+                    queue_max_bytes,
+                    index_delay_ms,
+                    index_batch_bytes,
+                },
         } => {
             let lock = std::fs::OpenOptions::new()
                 .create(true)
@@ -228,6 +252,7 @@ async fn run(args: Args) -> Result<()> {
                     oxi_server::IngestConfig {
                         max_pending_bytes: queue_max_bytes,
                         index_delay: Duration::from_millis(index_delay_ms),
+                        index_batch_bytes: index_batch_bytes as usize,
                     },
                 )?),
             )

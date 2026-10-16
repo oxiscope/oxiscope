@@ -11,7 +11,8 @@ use std::{
 };
 use uuid::Uuid;
 
-const MAX_INDEX_BATCH_BYTES: usize = 4 * 1024 * 1024;
+/// Default and maximum logical payload budget for one indexing transaction.
+pub const MAX_INDEX_BATCH_BYTES: usize = 4 * 1024 * 1024;
 
 /// Count compact JSON's UTF-8 bytes without allocating a serialized payload.
 /// Uses the same serializer as `Value::to_string`, including escaping and numbers.
@@ -338,7 +339,22 @@ impl Store {
     /// Payload buffering is capped at 4 MiB per batch, except that a single larger
     /// receipt is always allowed so catalog callers cannot create a stuck queue.
     pub fn drain_pending(&mut self, limit: usize) -> Result<usize> {
+        self.drain_pending_with_byte_limit(limit, MAX_INDEX_BATCH_BYTES)
+    }
+
+    /// Index up to `limit` receipts within a logical serialized-payload budget.
+    /// The byte budget must be 1..=4 MiB. A first receipt larger than the budget
+    /// is processed alone to guarantee forward progress. This is not an RSS bound.
+    pub fn drain_pending_with_byte_limit(
+        &mut self,
+        limit: usize,
+        max_payload_bytes: usize,
+    ) -> Result<usize> {
         self.last_write = None;
+        anyhow::ensure!(
+            (1..=MAX_INDEX_BATCH_BYTES).contains(&max_payload_bytes),
+            "index batch bytes must be between 1 and {MAX_INDEX_BATCH_BYTES}"
+        );
         let start = self.diagnostics_enabled.then(Instant::now);
         let tx = self
             .conn
@@ -353,8 +369,7 @@ impl Store {
             while let Some(row) = rows.next()? {
                 let bytes =
                     usize::try_from(row.get::<_, i64>(3)?).context("invalid receipt byte count")?;
-                if !receipts.is_empty()
-                    && buffered_bytes.saturating_add(bytes) > MAX_INDEX_BATCH_BYTES
+                if !receipts.is_empty() && buffered_bytes.saturating_add(bytes) > max_payload_bytes
                 {
                     break;
                 }
@@ -935,6 +950,57 @@ mod inbox_tests {
         assert_eq!(store.drain_pending(256).unwrap(), 1);
         assert_eq!(store.queue_stats().unwrap()["pending_events"], 0);
         assert_eq!(store.queue_stats().unwrap()["indexed_events"], 22);
+    }
+
+    #[test]
+    fn configurable_index_budget_obeys_exact_bytes_and_preserves_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        let events = normalize((1..=6).map(event).collect())
+            .unwrap()
+            .into_iter()
+            .map(|(_, event)| event)
+            .collect::<Vec<_>>();
+        let bytes = normalize(vec![events[0].clone()]).unwrap()[0]
+            .1
+            .to_string()
+            .len();
+        assert!(events.iter().all(|event| event.to_string().len() == bytes));
+        store.enqueue_batches(vec![events], 4096).unwrap();
+        let before = store.queue_stats().unwrap();
+        for invalid in [0, MAX_INDEX_BATCH_BYTES + 1, usize::MAX] {
+            assert!(store.drain_pending_with_byte_limit(256, invalid).is_err());
+            assert_eq!(store.queue_stats().unwrap(), before);
+        }
+        assert_eq!(store.drain_pending_with_byte_limit(0, 1).unwrap(), 0);
+        assert_eq!(
+            store.drain_pending_with_byte_limit(256, bytes * 2).unwrap(),
+            2
+        );
+        assert_eq!(
+            store
+                .drain_pending_with_byte_limit(256, bytes * 2 - 1)
+                .unwrap(),
+            1
+        );
+        assert_eq!(store.drain_pending_with_byte_limit(256, 1).unwrap(), 1);
+        assert_eq!(
+            store.drain_pending_with_byte_limit(1, bytes * 2).unwrap(),
+            1
+        );
+        assert_eq!(store.drain_pending_with_byte_limit(256, bytes).unwrap(), 1);
+        assert_eq!(store.drain_pending_with_byte_limit(256, 1).unwrap(), 0);
+        assert_eq!(store.queue_stats().unwrap()["pending_events"], 0);
+        assert_eq!(store.queue_stats().unwrap()["indexed_events"], 6);
+        assert_eq!(store.issues(10, 0).unwrap()["items"][0]["count"], 6);
+        for id in 1..=6 {
+            assert_eq!(
+                store
+                    .event(&Uuid::from_u128(id).simple().to_string())
+                    .unwrap(),
+                Some(normalize(vec![event(id)]).unwrap().remove(0).1)
+            );
+        }
     }
 
     #[test]

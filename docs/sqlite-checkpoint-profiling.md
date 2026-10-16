@@ -135,6 +135,10 @@ same-cycle correlations rather than adding unrelated phase percentiles.
 
 ## Next experiment
 
+The follow-up [indexing byte-budget experiment](sqlite-index-budget.md) now
+measures the first part of this plan through real HTTP load. It retains the
+default because smaller batches trade ACK tails for backlog and rejection.
+
 Keep the default checkpoint setting. On the same constrained target, compare
 smaller indexing byte budgets and carefully bounded checkpoint scheduling while
 measuring real HTTP ACK tails, queue growth/recovery, total disk writes and reader
