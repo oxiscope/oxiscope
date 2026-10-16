@@ -91,7 +91,7 @@ recovery, a memory bound, or an optimization's improvement.
 - Local APFS results and Linux guest ext4 results are separate deployment targets.
   Filesystem sync latency, CPU, memory limits, and storage caching matter.
 
-## Current ownership and allocation path
+## Baseline ownership and allocation path
 
 1. HTTP admission permits 128 requests. Each request can retain a wire body up to
    1 MiB while waiting for one of eight decode slots.
@@ -128,10 +128,10 @@ that increasing load improves latency generally.
 
 ## Next controlled experiments
 
-1. Remove the identity-body copy and compare identical decode fixtures, including
-   malformed and boundary inputs.
-2. Avoid serializing only to count bytes. Compare a counting writer with retaining
-   serialized payloads across queue admission/persistence; preserve normalized IDs,
+1. Identity-body copying and temporary size-only payload allocations have now
+   been removed; see the [first optimization comparison](#first-optimization-comparison).
+2. Evaluate retaining serialized payloads across queue admission/persistence to
+   avoid the remaining second JSON traversal; preserve normalized IDs,
    whole-envelope rejection, and duplicate semantics.
 3. Measure prepared-statement reuse and commit/index batch sizes with FULL sync,
    holding database state, issue cardinality, and deployment target constant.
@@ -144,3 +144,59 @@ that increasing load improves latency generally.
 Repeat timing comparisons and alternate baseline/candidate order. Profile Linux
 CPU stacks and SQLite sync/checkpoint activity before attributing remaining cost
 to the allocator or changing the storage architecture.
+
+## First optimization comparison
+
+Changes `f3fcb76` and `05abf1e` parse identity envelopes directly from borrowed
+input and use a counting writer for the inbox's serialized-byte charge. The writer
+uses the same serde_json encoding with checked arithmetic; it traverses JSON but
+does not materialize a string. Compressed decoding, admission limits, group
+commit policy, event normalization, deduplication, and WAL FULL remain unchanged.
+
+[Raw comparison reports](../tests/profiling/results/macos-arm64/ingest-allocation/)
+use the same hardware, toolchain, release profile, fixtures, and 256 events/phase
+as the original baseline. The preserved baseline profiler executable predates
+these changes (profiler `6dd186d`, production `8f6f707`). Timing order was baseline,
+candidate, candidate, baseline, baseline, candidate. No builds or other benchmark
+processes ran concurrently. The table compares medians of three mean-time/event
+measurements, not end-to-end request percentiles.
+
+| Phase / event size | Baseline | Candidate | Cumulative requested allocation bytes/event, before → after |
+| --- | ---: | ---: | ---: |
+| Identity decode / 1 KiB | 2.99 µs | 2.69 µs | 12,375 → 8,295 |
+| Identity decode / 10 KiB | 4.56 µs | 3.62 µs | 50,263 → 17,511 |
+| Identity decode / 64 KiB | 15.42 µs | 11.39 µs | 334,935 → 72,807 |
+| Size accounting / 1 KiB | 1.78 µs | 0.49 µs | 2,040 → 0 |
+| Size accounting / 10 KiB | 4.81 µs | 4.09 µs | 31,325 → 0 |
+| Size accounting / 64 KiB | 22.35 µs | 24.73 µs | 197,213 → 0 |
+
+The 64 KiB counting path is approximately 11% slower in this fixture despite
+eliminating allocation. We retain the change for its bounded temporary-memory
+benefit; it is not a universal CPU improvement. Identity decoding removes two
+allocation calls and all 6–12 body-buffer reallocations per event in these
+fixtures. Its 64 KiB maximum positive live delta drops from 203,879 to 72,807
+bytes; counting's delta drops from 130,798 to zero. These are scoped Rust allocator
+observations, not process memory guarantees.
+
+The updated HTTP benchmark again acknowledged all 72,000 submitted requests:
+
+| Padding | Concurrency | ACK/s | ACK p99 | Sampled server RSS peak |
+| --- | ---: | ---: | ---: | ---: |
+| 1 KiB | 8 | 2,654 | 4.57 ms | 14.3 MiB |
+| 1 KiB | 64 | 15,598 | 7.38 ms | 22.0 MiB |
+| 64 KiB | 8 | 1,515 | 10.08 ms | 21.9 MiB |
+| 64 KiB | 64 | 2,419 | 33.38 ms | 58.4 MiB |
+
+Those are single short candidate runs compared with the earlier HTTP baseline,
+not alternating repeated HTTP experiments. Throughput remains similar; the
+64 KiB stress p99 is higher in this run. We do not claim an end-to-end throughput
+or tail-latency gain from these data. Constrained Linux memory and sustained-load
+validation remain separate followups.
+
+Regression checks cover exact wire/event/item/decompressed limits, equivalent
+identity/gzip/deflate parse results, Unicode/escaping/numeric byte counts,
+overflow, exact multi-event admission charges, and zero allocation/reallocation
+for counting prebuilt fixtures. `cargo xtask check` runs these tests, including
+the profiling example, without unstable speed thresholds. The profiler now emits
+39 rows, retaining the old `serialize_size_only` phase alongside
+`serialized_size_counted` so future comparisons can exercise both algorithms.

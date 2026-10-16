@@ -252,12 +252,18 @@ fn run(enabled: bool, events: usize) -> anyhow::Result<Vec<Row>> {
             }
             rows.push(result);
         }
-        for phase in ["serialize_size_only", "serialize_payload"] {
+        for phase in [
+            "serialize_size_only",
+            "serialized_size_counted",
+            "serialize_payload",
+        ] {
             let mut result = row(phase, size, 1, enabled);
             for _ in 0..events {
                 let (_, time, counts) = measure(enabled, || {
                     if phase == "serialize_size_only" {
                         black_box(black_box(&event).to_string().len());
+                    } else if phase == "serialized_size_counted" {
+                        black_box(oxi_catalog::serialized_size(black_box(&event)).unwrap());
                     } else {
                         black_box(black_box(&event).to_string());
                     }
@@ -394,10 +400,25 @@ mod tests {
     #[test]
     fn catalog_phases_verify_fresh_duplicate_and_drain() {
         let rows = run(false, 64).unwrap();
-        assert_eq!(rows.len(), 36);
+        assert_eq!(rows.len(), 39);
         assert!(
             rows.iter()
                 .all(|r| r.events == 64 && r.allocations.is_none())
         );
+    }
+
+    #[test]
+    fn counted_size_uses_no_heap_allocations() {
+        for size in [1024, 10240, 65536] {
+            let event = fixture(size, 42);
+            let expected = event.to_string().len();
+            let (actual, _, counts) = measure(true, || {
+                oxi_catalog::serialized_size(black_box(&event)).unwrap()
+            });
+            assert_eq!(actual, expected);
+            assert_eq!(counts.rust.allocation_calls, 0);
+            assert_eq!(counts.rust.reallocation_calls, 0);
+            assert_eq!(counts.rust.allocated_bytes, 0);
+        }
     }
 }

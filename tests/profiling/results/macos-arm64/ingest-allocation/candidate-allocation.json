@@ -1,0 +1,918 @@
+{
+  "arch": "aarch64",
+  "events_per_phase": 256,
+  "methodology": {
+    "allocated_bytes": "requested allocation sizes plus full new size for every successful realloc; not bytes physically copied",
+    "allocator": "Rust System, current thread only; SQLite C malloc excluded",
+    "interpretation": "phase results are not additive end-to-end latency or RSS; allocation mode timing includes instrumentation",
+    "live_delta_bytes": "sum of call exit minus entry deltas; outputs freed after scope, consumed inputs freed within scope",
+    "peak_live_delta_bytes": "maximum positive live-byte delta above call entry, maximum across calls; excludes pre-existing input and SQLite heap",
+    "setup": "fixtures, gzip encoding, database creation and validation of every indexed payload excluded; decoder warmed, catalog cold first call included; fresh database per size/group; OS cache not flushed",
+    "sqlite_memory": "SQLite process-global memory_used/highwater, reset before each call; absolute bytes, not added to Rust phase deltas; excludes OS page cache, allocator overhead and other native libraries",
+    "storage": "actual Store WAL synchronous=FULL; filesystem durability semantics depend on platform; group means one event per envelope",
+    "timing": "separate timing mode disables counters but retains allocator TLS branch; no server concurrency or HTTP",
+    "workload": "synthetic realistic structure, fixed two stack frames/two breadcrumbs and one issue; deterministic varied ASCII padding"
+  },
+  "mode": "allocation",
+  "os": "macos",
+  "rows": [
+    {
+      "allocations": {
+        "allocated_bytes": 2123520,
+        "allocation_calls": 17920,
+        "deallocation_calls": 1024,
+        "freed_bytes": 165632,
+        "live_delta_bytes": 1957888,
+        "peak_live_delta_bytes": 8295,
+        "reallocation_calls": 0
+      },
+      "elapsed_ns": 721873,
+      "event_bytes": 1024,
+      "events": 256,
+      "group_size": 1,
+      "measured_calls": 256,
+      "ns_per_event": 2819.81640625,
+      "phase": "decode_identity",
+      "sqlite_memory": {
+        "first_before_bytes": 0,
+        "last_after_bytes": 0,
+        "maximum_absolute_peak_bytes": 0
+      }
+    },
+    {
+      "allocations": {
+        "allocated_bytes": 22689536,
+        "allocation_calls": 18944,
+        "deallocation_calls": 2048,
+        "freed_bytes": 20731648,
+        "live_delta_bytes": 1957888,
+        "peak_live_delta_bytes": 78320,
+        "reallocation_calls": 1536
+      },
+      "elapsed_ns": 2477414,
+      "event_bytes": 1024,
+      "events": 256,
+      "group_size": 1,
+      "measured_calls": 256,
+      "ns_per_event": 9677.3984375,
+      "phase": "decode_gzip",
+      "sqlite_memory": {
+        "first_before_bytes": 0,
+        "last_after_bytes": 0,
+        "maximum_absolute_peak_bytes": 0
+      }
+    },
+    {
+      "allocations": {
+        "allocated_bytes": 522240,
+        "allocation_calls": 256,
+        "deallocation_calls": 256,
+        "freed_bytes": 522240,
+        "live_delta_bytes": 0,
+        "peak_live_delta_bytes": 1024,
+        "reallocation_calls": 1792
+      },
+      "elapsed_ns": 436582,
+      "event_bytes": 1024,
+      "events": 256,
+      "group_size": 1,
+      "measured_calls": 256,
+      "ns_per_event": 1705.3984375,
+      "phase": "serialize_size_only",
+      "sqlite_memory": {
+        "first_before_bytes": 0,
+        "last_after_bytes": 0,
+        "maximum_absolute_peak_bytes": 0
+      }
+    },
+    {
+      "allocations": {
+        "allocated_bytes": 0,
+        "allocation_calls": 0,
+        "deallocation_calls": 0,
+        "freed_bytes": 0,
+        "live_delta_bytes": 0,
+        "peak_live_delta_bytes": 0,
+        "reallocation_calls": 0
+      },
+      "elapsed_ns": 192339,
+      "event_bytes": 1024,
+      "events": 256,
+      "group_size": 1,
+      "measured_calls": 256,
+      "ns_per_event": 751.32421875,
+      "phase": "serialized_size_counted",
+      "sqlite_memory": {
+        "first_before_bytes": 0,
+        "last_after_bytes": 0,
+        "maximum_absolute_peak_bytes": 0
+      }
+    },
+    {
+      "allocations": {
+        "allocated_bytes": 522240,
+        "allocation_calls": 256,
+        "deallocation_calls": 256,
+        "freed_bytes": 522240,
+        "live_delta_bytes": 0,
+        "peak_live_delta_bytes": 1024,
+        "reallocation_calls": 1792
+      },
+      "elapsed_ns": 560538,
+      "event_bytes": 1024,
+      "events": 256,
+      "group_size": 1,
+      "measured_calls": 256,
+      "ns_per_event": 2189.6015625,
+      "phase": "serialize_payload",
+      "sqlite_memory": {
+        "first_before_bytes": 0,
+        "last_after_bytes": 0,
+        "maximum_absolute_peak_bytes": 0
+      }
+    },
+    {
+      "allocations": {
+        "allocated_bytes": 726016,
+        "allocation_calls": 2816,
+        "deallocation_calls": 19200,
+        "freed_bytes": 2565120,
+        "live_delta_bytes": -1839104,
+        "peak_live_delta_bytes": 1748,
+        "reallocation_calls": 1792
+      },
+      "elapsed_ns": 26953461,
+      "event_bytes": 1024,
+      "events": 256,
+      "group_size": 1,
+      "measured_calls": 256,
+      "ns_per_event": 105286.95703125,
+      "phase": "enqueue_fresh",
+      "sqlite_memory": {
+        "first_before_bytes": 138480,
+        "last_after_bytes": 594208,
+        "maximum_absolute_peak_bytes": 676704
+      }
+    },
+    {
+      "allocations": {
+        "allocated_bytes": 154624,
+        "allocation_calls": 2304,
+        "deallocation_calls": 18688,
+        "freed_bytes": 1993728,
+        "live_delta_bytes": -1839104,
+        "peak_live_delta_bytes": 532,
+        "reallocation_calls": 0
+      },
+      "elapsed_ns": 1830289,
+      "event_bytes": 1024,
+      "events": 256,
+      "group_size": 1,
+      "measured_calls": 256,
+      "ns_per_event": 7149.56640625,
+      "phase": "enqueue_duplicate_pending",
+      "sqlite_memory": {
+        "first_before_bytes": 594208,
+        "last_after_bytes": 594208,
+        "maximum_absolute_peak_bytes": 594208
+      }
+    },
+    {
+      "allocations": {
+        "allocated_bytes": 2831872,
+        "allocation_calls": 30464,
+        "deallocation_calls": 30464,
+        "freed_bytes": 2831872,
+        "live_delta_bytes": 0,
+        "peak_live_delta_bytes": 9718,
+        "reallocation_calls": 3072
+      },
+      "elapsed_ns": 31007612,
+      "event_bytes": 1024,
+      "events": 256,
+      "group_size": 1,
+      "measured_calls": 256,
+      "ns_per_event": 121123.484375,
+      "phase": "drain_pending",
+      "sqlite_memory": {
+        "first_before_bytes": 594208,
+        "last_after_bytes": 640336,
+        "maximum_absolute_peak_bytes": 732560
+      }
+    },
+    {
+      "allocations": {
+        "allocated_bytes": 154624,
+        "allocation_calls": 2304,
+        "deallocation_calls": 18688,
+        "freed_bytes": 1993728,
+        "live_delta_bytes": -1839104,
+        "peak_live_delta_bytes": 532,
+        "reallocation_calls": 0
+      },
+      "elapsed_ns": 1663294,
+      "event_bytes": 1024,
+      "events": 256,
+      "group_size": 1,
+      "measured_calls": 256,
+      "ns_per_event": 6497.2421875,
+      "phase": "enqueue_duplicate_indexed",
+      "sqlite_memory": {
+        "first_before_bytes": 640336,
+        "last_after_bytes": 640336,
+        "maximum_absolute_peak_bytes": 640336
+      }
+    },
+    {
+      "allocations": {
+        "allocated_bytes": 726016,
+        "allocation_calls": 2564,
+        "deallocation_calls": 18948,
+        "freed_bytes": 2565120,
+        "live_delta_bytes": -1839104,
+        "peak_live_delta_bytes": 18380,
+        "reallocation_calls": 1792
+      },
+      "elapsed_ns": 3399293,
+      "event_bytes": 1024,
+      "events": 256,
+      "group_size": 64,
+      "measured_calls": 4,
+      "ns_per_event": 13278.48828125,
+      "phase": "enqueue_fresh",
+      "sqlite_memory": {
+        "first_before_bytes": 138480,
+        "last_after_bytes": 594208,
+        "maximum_absolute_peak_bytes": 676704
+      }
+    },
+    {
+      "allocations": {
+        "allocated_bytes": 154624,
+        "allocation_calls": 2052,
+        "deallocation_calls": 18436,
+        "freed_bytes": 1993728,
+        "live_delta_bytes": -1839104,
+        "peak_live_delta_bytes": 17164,
+        "reallocation_calls": 0
+      },
+      "elapsed_ns": 787876,
+      "event_bytes": 1024,
+      "events": 256,
+      "group_size": 64,
+      "measured_calls": 4,
+      "ns_per_event": 3077.640625,
+      "phase": "enqueue_duplicate_pending",
+      "sqlite_memory": {
+        "first_before_bytes": 594208,
+        "last_after_bytes": 594208,
+        "maximum_absolute_peak_bytes": 594208
+      }
+    },
+    {
+      "allocations": {
+        "allocated_bytes": 2802304,
+        "allocation_calls": 30212,
+        "deallocation_calls": 30212,
+        "freed_bytes": 2802304,
+        "live_delta_bytes": 0,
+        "peak_live_delta_bytes": 79606,
+        "reallocation_calls": 3088
+      },
+      "elapsed_ns": 6635166,
+      "event_bytes": 1024,
+      "events": 256,
+      "group_size": 64,
+      "measured_calls": 4,
+      "ns_per_event": 25918.6171875,
+      "phase": "drain_pending",
+      "sqlite_memory": {
+        "first_before_bytes": 594208,
+        "last_after_bytes": 640336,
+        "maximum_absolute_peak_bytes": 732560
+      }
+    },
+    {
+      "allocations": {
+        "allocated_bytes": 154624,
+        "allocation_calls": 2052,
+        "deallocation_calls": 18436,
+        "freed_bytes": 1993728,
+        "live_delta_bytes": -1839104,
+        "peak_live_delta_bytes": 17164,
+        "reallocation_calls": 0
+      },
+      "elapsed_ns": 778625,
+      "event_bytes": 1024,
+      "events": 256,
+      "group_size": 64,
+      "measured_calls": 4,
+      "ns_per_event": 3041.50390625,
+      "phase": "enqueue_duplicate_indexed",
+      "sqlite_memory": {
+        "first_before_bytes": 640336,
+        "last_after_bytes": 640336,
+        "maximum_absolute_peak_bytes": 640336
+      }
+    },
+    {
+      "allocations": {
+        "allocated_bytes": 4482816,
+        "allocation_calls": 17920,
+        "deallocation_calls": 1024,
+        "freed_bytes": 165632,
+        "live_delta_bytes": 4317184,
+        "peak_live_delta_bytes": 17511,
+        "reallocation_calls": 0
+      },
+      "elapsed_ns": 973623,
+      "event_bytes": 10240,
+      "events": 256,
+      "group_size": 1,
+      "measured_calls": 256,
+      "ns_per_event": 3803.21484375,
+      "phase": "decode_identity",
+      "sqlite_memory": {
+        "first_before_bytes": 0,
+        "last_after_bytes": 0,
+        "maximum_absolute_peak_bytes": 0
+      }
+    },
+    {
+      "allocations": {
+        "allocated_bytes": 32388864,
+        "allocation_calls": 18944,
+        "deallocation_calls": 2048,
+        "freed_bytes": 28071680,
+        "live_delta_bytes": 4317184,
+        "peak_live_delta_bytes": 92656,
+        "reallocation_calls": 2304
+      },
+      "elapsed_ns": 9552334,
+      "event_bytes": 10240,
+      "events": 256,
+      "group_size": 1,
+      "measured_calls": 256,
+      "ns_per_event": 37313.8046875,
+      "phase": "decode_gzip",
+      "sqlite_memory": {
+        "first_before_bytes": 0,
+        "last_after_bytes": 0,
+        "maximum_absolute_peak_bytes": 0
+      }
+    },
+    {
+      "allocations": {
+        "allocated_bytes": 8019200,
+        "allocation_calls": 256,
+        "deallocation_calls": 256,
+        "freed_bytes": 8019200,
+        "live_delta_bytes": 0,
+        "peak_live_delta_bytes": 20206,
+        "reallocation_calls": 2048
+      },
+      "elapsed_ns": 1275252,
+      "event_bytes": 10240,
+      "events": 256,
+      "group_size": 1,
+      "measured_calls": 256,
+      "ns_per_event": 4981.453125,
+      "phase": "serialize_size_only",
+      "sqlite_memory": {
+        "first_before_bytes": 0,
+        "last_after_bytes": 0,
+        "maximum_absolute_peak_bytes": 0
+      }
+    },
+    {
+      "allocations": {
+        "allocated_bytes": 0,
+        "allocation_calls": 0,
+        "deallocation_calls": 0,
+        "freed_bytes": 0,
+        "live_delta_bytes": 0,
+        "peak_live_delta_bytes": 0,
+        "reallocation_calls": 0
+      },
+      "elapsed_ns": 1010253,
+      "event_bytes": 10240,
+      "events": 256,
+      "group_size": 1,
+      "measured_calls": 256,
+      "ns_per_event": 3946.30078125,
+      "phase": "serialized_size_counted",
+      "sqlite_memory": {
+        "first_before_bytes": 0,
+        "last_after_bytes": 0,
+        "maximum_absolute_peak_bytes": 0
+      }
+    },
+    {
+      "allocations": {
+        "allocated_bytes": 8019200,
+        "allocation_calls": 256,
+        "deallocation_calls": 256,
+        "freed_bytes": 8019200,
+        "live_delta_bytes": 0,
+        "peak_live_delta_bytes": 20206,
+        "reallocation_calls": 2048
+      },
+      "elapsed_ns": 1253236,
+      "event_bytes": 10240,
+      "events": 256,
+      "group_size": 1,
+      "measured_calls": 256,
+      "ns_per_event": 4895.453125,
+      "phase": "serialize_payload",
+      "sqlite_memory": {
+        "first_before_bytes": 0,
+        "last_after_bytes": 0,
+        "maximum_absolute_peak_bytes": 0
+      }
+    },
+    {
+      "allocations": {
+        "allocated_bytes": 8222976,
+        "allocation_calls": 2816,
+        "deallocation_calls": 19200,
+        "freed_bytes": 12421376,
+        "live_delta_bytes": -4198400,
+        "peak_live_delta_bytes": 20930,
+        "reallocation_calls": 2048
+      },
+      "elapsed_ns": 30238158,
+      "event_bytes": 10240,
+      "events": 256,
+      "group_size": 1,
+      "measured_calls": 256,
+      "ns_per_event": 118117.8046875,
+      "phase": "enqueue_fresh",
+      "sqlite_memory": {
+        "first_before_bytes": 138480,
+        "last_after_bytes": 4092192,
+        "maximum_absolute_peak_bytes": 4199264
+      }
+    },
+    {
+      "allocations": {
+        "allocated_bytes": 154624,
+        "allocation_calls": 2304,
+        "deallocation_calls": 18688,
+        "freed_bytes": 4353024,
+        "live_delta_bytes": -4198400,
+        "peak_live_delta_bytes": 532,
+        "reallocation_calls": 0
+      },
+      "elapsed_ns": 1677496,
+      "event_bytes": 10240,
+      "events": 256,
+      "group_size": 1,
+      "measured_calls": 256,
+      "ns_per_event": 6552.71875,
+      "phase": "enqueue_duplicate_pending",
+      "sqlite_memory": {
+        "first_before_bytes": 4092192,
+        "last_after_bytes": 4092192,
+        "maximum_absolute_peak_bytes": 4092192
+      }
+    },
+    {
+      "allocations": {
+        "allocated_bytes": 7550464,
+        "allocation_calls": 30464,
+        "deallocation_calls": 30464,
+        "freed_bytes": 7550464,
+        "live_delta_bytes": 0,
+        "peak_live_delta_bytes": 28150,
+        "reallocation_calls": 3072
+      },
+      "elapsed_ns": 40008500,
+      "event_bytes": 10240,
+      "events": 256,
+      "group_size": 1,
+      "measured_calls": 256,
+      "ns_per_event": 156283.203125,
+      "phase": "drain_pending",
+      "sqlite_memory": {
+        "first_before_bytes": 4092192,
+        "last_after_bytes": 4143440,
+        "maximum_absolute_peak_bytes": 4235680
+      }
+    },
+    {
+      "allocations": {
+        "allocated_bytes": 154624,
+        "allocation_calls": 2304,
+        "deallocation_calls": 18688,
+        "freed_bytes": 4353024,
+        "live_delta_bytes": -4198400,
+        "peak_live_delta_bytes": 532,
+        "reallocation_calls": 0
+      },
+      "elapsed_ns": 1617831,
+      "event_bytes": 10240,
+      "events": 256,
+      "group_size": 1,
+      "measured_calls": 256,
+      "ns_per_event": 6319.65234375,
+      "phase": "enqueue_duplicate_indexed",
+      "sqlite_memory": {
+        "first_before_bytes": 4143440,
+        "last_after_bytes": 4143440,
+        "maximum_absolute_peak_bytes": 4143440
+      }
+    },
+    {
+      "allocations": {
+        "allocated_bytes": 8222976,
+        "allocation_calls": 2564,
+        "deallocation_calls": 18948,
+        "freed_bytes": 12421376,
+        "live_delta_bytes": -4198400,
+        "peak_live_delta_bytes": 37562,
+        "reallocation_calls": 2048
+      },
+      "elapsed_ns": 10890916,
+      "event_bytes": 10240,
+      "events": 256,
+      "group_size": 64,
+      "measured_calls": 4,
+      "ns_per_event": 42542.640625,
+      "phase": "enqueue_fresh",
+      "sqlite_memory": {
+        "first_before_bytes": 138480,
+        "last_after_bytes": 4092192,
+        "maximum_absolute_peak_bytes": 4199264
+      }
+    },
+    {
+      "allocations": {
+        "allocated_bytes": 154624,
+        "allocation_calls": 2052,
+        "deallocation_calls": 18436,
+        "freed_bytes": 4353024,
+        "live_delta_bytes": -4198400,
+        "peak_live_delta_bytes": 17164,
+        "reallocation_calls": 0
+      },
+      "elapsed_ns": 794749,
+      "event_bytes": 10240,
+      "events": 256,
+      "group_size": 64,
+      "measured_calls": 4,
+      "ns_per_event": 3104.48828125,
+      "phase": "enqueue_duplicate_pending",
+      "sqlite_memory": {
+        "first_before_bytes": 4092192,
+        "last_after_bytes": 4092192,
+        "maximum_absolute_peak_bytes": 4092192
+      }
+    },
+    {
+      "allocations": {
+        "allocated_bytes": 7520896,
+        "allocation_calls": 30212,
+        "deallocation_calls": 30212,
+        "freed_bytes": 7520896,
+        "live_delta_bytes": 0,
+        "peak_live_delta_bytes": 678646,
+        "reallocation_calls": 3088
+      },
+      "elapsed_ns": 15777500,
+      "event_bytes": 10240,
+      "events": 256,
+      "group_size": 64,
+      "measured_calls": 4,
+      "ns_per_event": 61630.859375,
+      "phase": "drain_pending",
+      "sqlite_memory": {
+        "first_before_bytes": 4092192,
+        "last_after_bytes": 4143440,
+        "maximum_absolute_peak_bytes": 4235680
+      }
+    },
+    {
+      "allocations": {
+        "allocated_bytes": 154624,
+        "allocation_calls": 2052,
+        "deallocation_calls": 18436,
+        "freed_bytes": 4353024,
+        "live_delta_bytes": -4198400,
+        "peak_live_delta_bytes": 17164,
+        "reallocation_calls": 0
+      },
+      "elapsed_ns": 783084,
+      "event_bytes": 10240,
+      "events": 256,
+      "group_size": 64,
+      "measured_calls": 4,
+      "ns_per_event": 3058.921875,
+      "phase": "enqueue_duplicate_indexed",
+      "sqlite_memory": {
+        "first_before_bytes": 4143440,
+        "last_after_bytes": 4143440,
+        "maximum_absolute_peak_bytes": 4143440
+      }
+    },
+    {
+      "allocations": {
+        "allocated_bytes": 18638592,
+        "allocation_calls": 17920,
+        "deallocation_calls": 1024,
+        "freed_bytes": 165632,
+        "live_delta_bytes": 18472960,
+        "peak_live_delta_bytes": 72807,
+        "reallocation_calls": 0
+      },
+      "elapsed_ns": 2909767,
+      "event_bytes": 65536,
+      "events": 256,
+      "group_size": 1,
+      "measured_calls": 256,
+      "ns_per_event": 11366.27734375,
+      "phase": "decode_identity",
+      "sqlite_memory": {
+        "first_before_bytes": 0,
+        "last_after_bytes": 0,
+        "maximum_absolute_peak_bytes": 0
+      }
+    },
+    {
+      "allocations": {
+        "allocated_bytes": 105264896,
+        "allocation_calls": 18944,
+        "deallocation_calls": 2048,
+        "freed_bytes": 86791936,
+        "live_delta_bytes": 18472960,
+        "peak_live_delta_bytes": 207344,
+        "reallocation_calls": 3072
+      },
+      "elapsed_ns": 69600637,
+      "event_bytes": 65536,
+      "events": 256,
+      "group_size": 1,
+      "measured_calls": 256,
+      "ns_per_event": 271877.48828125,
+      "phase": "decode_gzip",
+      "sqlite_memory": {
+        "first_before_bytes": 0,
+        "last_after_bytes": 0,
+        "maximum_absolute_peak_bytes": 0
+      }
+    },
+    {
+      "allocations": {
+        "allocated_bytes": 50486528,
+        "allocation_calls": 256,
+        "deallocation_calls": 256,
+        "freed_bytes": 50486528,
+        "live_delta_bytes": 0,
+        "peak_live_delta_bytes": 130798,
+        "reallocation_calls": 2048
+      },
+      "elapsed_ns": 5545902,
+      "event_bytes": 65536,
+      "events": 256,
+      "group_size": 1,
+      "measured_calls": 256,
+      "ns_per_event": 21663.6796875,
+      "phase": "serialize_size_only",
+      "sqlite_memory": {
+        "first_before_bytes": 0,
+        "last_after_bytes": 0,
+        "maximum_absolute_peak_bytes": 0
+      }
+    },
+    {
+      "allocations": {
+        "allocated_bytes": 0,
+        "allocation_calls": 0,
+        "deallocation_calls": 0,
+        "freed_bytes": 0,
+        "live_delta_bytes": 0,
+        "peak_live_delta_bytes": 0,
+        "reallocation_calls": 0
+      },
+      "elapsed_ns": 6313281,
+      "event_bytes": 65536,
+      "events": 256,
+      "group_size": 1,
+      "measured_calls": 256,
+      "ns_per_event": 24661.25390625,
+      "phase": "serialized_size_counted",
+      "sqlite_memory": {
+        "first_before_bytes": 0,
+        "last_after_bytes": 0,
+        "maximum_absolute_peak_bytes": 0
+      }
+    },
+    {
+      "allocations": {
+        "allocated_bytes": 50486528,
+        "allocation_calls": 256,
+        "deallocation_calls": 256,
+        "freed_bytes": 50486528,
+        "live_delta_bytes": 0,
+        "peak_live_delta_bytes": 130798,
+        "reallocation_calls": 2048
+      },
+      "elapsed_ns": 5714128,
+      "event_bytes": 65536,
+      "events": 256,
+      "group_size": 1,
+      "measured_calls": 256,
+      "ns_per_event": 22320.8125,
+      "phase": "serialize_payload",
+      "sqlite_memory": {
+        "first_before_bytes": 0,
+        "last_after_bytes": 0,
+        "maximum_absolute_peak_bytes": 0
+      }
+    },
+    {
+      "allocations": {
+        "allocated_bytes": 50690304,
+        "allocation_calls": 2816,
+        "deallocation_calls": 19200,
+        "freed_bytes": 69044480,
+        "live_delta_bytes": -18354176,
+        "peak_live_delta_bytes": 131522,
+        "reallocation_calls": 2048
+      },
+      "elapsed_ns": 86393912,
+      "event_bytes": 65536,
+      "events": 256,
+      "group_size": 1,
+      "measured_calls": 256,
+      "ns_per_event": 337476.21875,
+      "phase": "enqueue_fresh",
+      "sqlite_memory": {
+        "first_before_bytes": 138480,
+        "last_after_bytes": 5152032,
+        "maximum_absolute_peak_bytes": 5409632
+      }
+    },
+    {
+      "allocations": {
+        "allocated_bytes": 154624,
+        "allocation_calls": 2304,
+        "deallocation_calls": 18688,
+        "freed_bytes": 18508800,
+        "live_delta_bytes": -18354176,
+        "peak_live_delta_bytes": 532,
+        "reallocation_calls": 0
+      },
+      "elapsed_ns": 1798672,
+      "event_bytes": 65536,
+      "events": 256,
+      "group_size": 1,
+      "measured_calls": 256,
+      "ns_per_event": 7026.0625,
+      "phase": "enqueue_duplicate_pending",
+      "sqlite_memory": {
+        "first_before_bytes": 5152032,
+        "last_after_bytes": 5152032,
+        "maximum_absolute_peak_bytes": 5152032
+      }
+    },
+    {
+      "allocations": {
+        "allocated_bytes": 35862016,
+        "allocation_calls": 30464,
+        "deallocation_calls": 30464,
+        "freed_bytes": 35862016,
+        "live_delta_bytes": 0,
+        "peak_live_delta_bytes": 138742,
+        "reallocation_calls": 3072
+      },
+      "elapsed_ns": 72633492,
+      "event_bytes": 65536,
+      "events": 256,
+      "group_size": 1,
+      "measured_calls": 256,
+      "ns_per_event": 283724.578125,
+      "phase": "drain_pending",
+      "sqlite_memory": {
+        "first_before_bytes": 5152032,
+        "last_after_bytes": 5152080,
+        "maximum_absolute_peak_bytes": 5327184
+      }
+    },
+    {
+      "allocations": {
+        "allocated_bytes": 154624,
+        "allocation_calls": 2304,
+        "deallocation_calls": 18688,
+        "freed_bytes": 18508800,
+        "live_delta_bytes": -18354176,
+        "peak_live_delta_bytes": 532,
+        "reallocation_calls": 0
+      },
+      "elapsed_ns": 1775295,
+      "event_bytes": 65536,
+      "events": 256,
+      "group_size": 1,
+      "measured_calls": 256,
+      "ns_per_event": 6934.74609375,
+      "phase": "enqueue_duplicate_indexed",
+      "sqlite_memory": {
+        "first_before_bytes": 5152080,
+        "last_after_bytes": 5152080,
+        "maximum_absolute_peak_bytes": 5152080
+      }
+    },
+    {
+      "allocations": {
+        "allocated_bytes": 50690304,
+        "allocation_calls": 2564,
+        "deallocation_calls": 18948,
+        "freed_bytes": 69044480,
+        "live_delta_bytes": -18354176,
+        "peak_live_delta_bytes": 148154,
+        "reallocation_calls": 2048
+      },
+      "elapsed_ns": 72782625,
+      "event_bytes": 65536,
+      "events": 256,
+      "group_size": 64,
+      "measured_calls": 4,
+      "ns_per_event": 284307.12890625,
+      "phase": "enqueue_fresh",
+      "sqlite_memory": {
+        "first_before_bytes": 138480,
+        "last_after_bytes": 5152032,
+        "maximum_absolute_peak_bytes": 5409632
+      }
+    },
+    {
+      "allocations": {
+        "allocated_bytes": 154624,
+        "allocation_calls": 2052,
+        "deallocation_calls": 18436,
+        "freed_bytes": 18508800,
+        "live_delta_bytes": -18354176,
+        "peak_live_delta_bytes": 17164,
+        "reallocation_calls": 0
+      },
+      "elapsed_ns": 873792,
+      "event_bytes": 65536,
+      "events": 256,
+      "group_size": 64,
+      "measured_calls": 4,
+      "ns_per_event": 3413.25,
+      "phase": "enqueue_duplicate_pending",
+      "sqlite_memory": {
+        "first_before_bytes": 5152032,
+        "last_after_bytes": 5152032,
+        "maximum_absolute_peak_bytes": 5152032
+      }
+    },
+    {
+      "allocations": {
+        "allocated_bytes": 35832448,
+        "allocation_calls": 30212,
+        "deallocation_calls": 30212,
+        "freed_bytes": 35832448,
+        "live_delta_bytes": 0,
+        "peak_live_delta_bytes": 4272886,
+        "reallocation_calls": 3088
+      },
+      "elapsed_ns": 58959125,
+      "event_bytes": 65536,
+      "events": 256,
+      "group_size": 64,
+      "measured_calls": 4,
+      "ns_per_event": 230309.08203125,
+      "phase": "drain_pending",
+      "sqlite_memory": {
+        "first_before_bytes": 5152032,
+        "last_after_bytes": 5152080,
+        "maximum_absolute_peak_bytes": 5328272
+      }
+    },
+    {
+      "allocations": {
+        "allocated_bytes": 154624,
+        "allocation_calls": 2052,
+        "deallocation_calls": 18436,
+        "freed_bytes": 18508800,
+        "live_delta_bytes": -18354176,
+        "peak_live_delta_bytes": 17164,
+        "reallocation_calls": 0
+      },
+      "elapsed_ns": 962834,
+      "event_bytes": 65536,
+      "events": 256,
+      "group_size": 64,
+      "measured_calls": 4,
+      "ns_per_event": 3761.0703125,
+      "phase": "enqueue_duplicate_indexed",
+      "sqlite_memory": {
+        "first_before_bytes": 5152080,
+        "last_after_bytes": 5152080,
+        "maximum_absolute_peak_bytes": 5152080
+      }
+    }
+  ],
+  "schema_version": 1
+}
