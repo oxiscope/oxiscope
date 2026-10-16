@@ -5,12 +5,37 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
     fs::OpenOptions,
+    io::{self, Write},
     path::{Path, PathBuf},
     time::Duration,
 };
 use uuid::Uuid;
 
 const MAX_INDEX_BATCH_BYTES: usize = 4 * 1024 * 1024;
+
+/// Count compact JSON's UTF-8 bytes without allocating a serialized payload.
+/// Uses the same serializer as `Value::to_string`, including escaping and numbers.
+pub fn serialized_size(value: &Value) -> serde_json::Result<usize> {
+    let mut writer = ByteCounter(0);
+    serde_json::to_writer(&mut writer, value)?;
+    Ok(writer.0)
+}
+
+struct ByteCounter(usize);
+
+impl Write for ByteCounter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0 = self
+            .0
+            .checked_add(bytes.len())
+            .ok_or_else(|| io::Error::other("serialized JSON size overflow"))?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
 
 pub struct Store {
     conn: Connection,
@@ -416,6 +441,33 @@ fn fingerprint(event: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn counted_size_matches_compact_json_bytes() {
+        for value in [
+            json!(null),
+            json!(true),
+            json!([i64::MIN, u64::MAX, -0.0, 1.234e-200, 1.234e200]),
+            json!({"中文🦀": ["\n\r\t\u{0000}\u{001f}\\\"", false, {}, []]}),
+            json!({"message": "x".repeat(65536), "nested": {"tags": [1, 2, 3]}}),
+        ] {
+            assert_eq!(serialized_size(&value).unwrap(), value.to_string().len());
+        }
+        // Exercise every control byte and UTF-8 widths, including escaping boundaries.
+        let text: String = (0..=1024).filter_map(char::from_u32).collect();
+        let value = json!({text.clone(): text});
+        assert_eq!(serialized_size(&value).unwrap(), value.to_string().len());
+    }
+
+    #[test]
+    fn byte_counter_reports_overflow_without_wrapping() {
+        let mut counter = ByteCounter(usize::MAX - 1);
+        assert_eq!(counter.write(b"x").unwrap(), 1);
+        assert!(counter.write(b"x").is_err());
+        assert_eq!(counter.0, usize::MAX);
+        assert_eq!(counter.write(b"").unwrap(), 0);
+        counter.flush().unwrap();
+    }
     #[test]
     fn durable_dedup_and_atomic_validation() {
         let dir = tempfile::tempdir().unwrap();

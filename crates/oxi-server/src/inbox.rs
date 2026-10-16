@@ -1,5 +1,5 @@
 //! Bounded admission and group commits. The in-memory channel is never an acknowledgment.
-use oxi_catalog::{IngestResult, Store};
+use oxi_catalog::{IngestResult, Store, serialized_size};
 use serde_json::Value;
 use std::{
     sync::{
@@ -160,7 +160,11 @@ impl Inbox {
         })))
     }
     pub async fn enqueue(&self, events: Vec<Value>) -> Result<IngestResult, Failure> {
-        let size: usize = events.iter().map(|e| e.to_string().len()).sum();
+        let size = events.iter().try_fold(0usize, |total, event| {
+            total
+                .checked_add(serialized_size(event).map_err(|_| Failure::Capacity)?)
+                .ok_or(Failure::Capacity)
+        })?;
         let size = u32::try_from(size.max(1)).map_err(|_| Failure::Capacity)?;
         let memory = self
             .0
@@ -193,6 +197,35 @@ impl Inbox {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn admission_counts_exact_encoded_bytes_across_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let inbox =
+            Inbox::start(Store::open(dir.path()).unwrap(), IngestConfig::default()).unwrap();
+        let events = vec![
+            json!({"message": "中文🦀\n\t\\\"", "value": u64::MAX}),
+            json!({"message": "another", "nested": [null, true, -1.25]}),
+        ];
+        let bytes: usize = events.iter().map(|event| event.to_string().len()).sum();
+        let held = inbox
+            .0
+            .memory
+            .try_acquire_many((16 * 1024 * 1024 - bytes + 1) as u32)
+            .unwrap();
+        assert!(matches!(
+            inbox.enqueue(events.clone()).await,
+            Err(Failure::Capacity)
+        ));
+        drop(held);
+        let _held = inbox
+            .0
+            .memory
+            .try_acquire_many((16 * 1024 * 1024 - bytes) as u32)
+            .unwrap();
+        assert_eq!(inbox.enqueue(events).await.unwrap().accepted, 2);
+    }
+
     #[test]
     fn rejects_zero_or_unbounded_library_index_intervals() {
         let dir = tempfile::tempdir().unwrap();
