@@ -15,7 +15,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 pub struct IngestConfig {
     /// Logical pending payload bytes, not a bound on total SQLite/WAL disk usage.
     pub max_pending_bytes: u64,
-    /// Minimum interval between indexing batches; useful for testing slow consumers.
+    /// Delay between indexing batches; catch-up skips this delay after nonempty batches.
     pub index_delay: Duration,
     /// Logical payload budget per indexing transaction. An oversized first receipt
     /// is processed alone for forward progress; this is not a total memory bound.

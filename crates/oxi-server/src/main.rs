@@ -43,7 +43,7 @@ struct ServeOptions {
     /// Maximum logical bytes waiting for indexing (SQLite/WAL may use more disk).
     #[arg(long, env = "OXISCOPE_QUEUE_MAX_BYTES", default_value_t = 268435456, value_parser = clap::value_parser!(u64).range(1..))]
     queue_max_bytes: u64,
-    /// Minimum interval between indexing batches. Increase to exercise a slow consumer.
+    /// Delay between indexing batches; catch-up skips it after nonempty batches.
     #[arg(long, env = "OXISCOPE_INDEX_DELAY_MS", default_value_t = 10, value_parser = clap::value_parser!(u64).range(1..=60000))]
     index_delay_ms: u64,
     /// Logical bytes per indexing batch; an oversized first event is processed alone.
