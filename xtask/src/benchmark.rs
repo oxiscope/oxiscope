@@ -2,6 +2,7 @@
 use anyhow::{Context, Result, ensure};
 use clap::Args;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -31,6 +32,9 @@ pub struct Options {
     pub timeout_secs: u64,
     #[arg(long)]
     pub report: Option<PathBuf>,
+    /// Benchmark an existing server executable without rebuilding; record its hash, not its path.
+    #[arg(long)]
+    pub server_binary: Option<PathBuf>,
 }
 impl Options {
     fn validate(&self) -> Result<()> {
@@ -83,19 +87,25 @@ fn command(binary: impl AsRef<std::ffi::OsStr>, root: &Path) -> Command {
     cmd
 }
 async fn exercise(root: &Path, options: &Options, report: &mut Value) -> Result<()> {
-    let status = timeout(
-        Duration::from_secs(600),
-        command("cargo", root)
-            .env("CARGO_TARGET_DIR", root.join("target"))
-            .args(["build", "--locked", "--release", "-p", "oxi-server"])
-            .status(),
-    )
-    .await
-    .context("release build timeout")??;
-    ensure!(status.success(), "release build failed");
-    let binary = root
-        .join("target/release")
-        .join(format!("oxiscope{}", std::env::consts::EXE_SUFFIX));
+    let binary = if let Some(path) = &options.server_binary {
+        // The supplied executable's build flags cannot be inferred from its name.
+        report["methodology"]["profile"] = json!("supplied_binary_unknown");
+        std::fs::canonicalize(path).context("resolve supplied server binary")?
+    } else {
+        let status = timeout(
+            Duration::from_secs(600),
+            command("cargo", root)
+                .env("CARGO_TARGET_DIR", root.join("target"))
+                .args(["build", "--locked", "--release", "-p", "oxi-server"])
+                .status(),
+        )
+        .await
+        .context("release build timeout")??;
+        ensure!(status.success(), "release build failed");
+        root.join("target/release")
+            .join(format!("oxiscope{}", std::env::consts::EXE_SUFFIX))
+    };
+    report["server_binary"] = binary_metadata(&binary)?;
     let tmp = tempfile::Builder::new()
         .prefix("oxiscope-bench-")
         .tempdir()?;
@@ -185,6 +195,12 @@ async fn exercise(root: &Path, options: &Options, report: &mut Value) -> Result<
     .await;
     server.kill().await?;
     result
+}
+
+fn binary_metadata(path: &Path) -> Result<Value> {
+    ensure!(path.is_file(), "server binary must be a regular file");
+    let bytes = std::fs::read(path).context("read server binary")?;
+    Ok(json!({"sha256":format!("{:x}", Sha256::digest(&bytes)),"bytes":bytes.len()}))
 }
 
 struct Phase {
@@ -445,6 +461,25 @@ mod tests {
         assert_eq!(storage_bytes(tmp.path()).unwrap(), 7);
     }
     #[test]
+    fn binary_provenance_is_content_addressed_without_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first");
+        let second = dir.path().join("second");
+        std::fs::write(&first, b"abc").unwrap();
+        std::fs::write(&second, b"abc").unwrap();
+        let metadata = binary_metadata(&first).unwrap();
+        assert_eq!(metadata, binary_metadata(&second).unwrap());
+        assert_eq!(
+            metadata,
+            json!({"bytes":3,"sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"})
+        );
+        std::fs::write(&second, b"changed").unwrap();
+        assert_ne!(metadata, binary_metadata(&second).unwrap());
+        assert!(binary_metadata(dir.path()).is_err());
+        assert!(binary_metadata(&dir.path().join("missing")).is_err());
+    }
+
+    #[test]
     fn reject_unbounded_workloads() {
         let mut options = Options {
             requests: 1,
@@ -453,6 +488,7 @@ mod tests {
             payload_bytes: 1024,
             timeout_secs: 10,
             report: None,
+            server_binary: None,
         };
         assert!(options.validate().is_ok());
         options.requests = 0;

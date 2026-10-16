@@ -196,12 +196,17 @@ impl Store {
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut pending: u64 = tx
-            .query_row("SELECT bytes FROM inbox_size WHERE singleton=1", [], |r| {
-                r.get::<_, i64>(0)
-            })?
+            .prepare_cached("SELECT bytes FROM inbox_size WHERE singleton=1")?
+            .query_row([], |r| r.get::<_, i64>(0))?
             .try_into()
             .context("negative inbox size")?;
         let mut results = Vec::with_capacity(batches.len());
+        // Fixed statements are reused within and across transactions. Drop their
+        // borrows before commit; rusqlite clears bindings when caching them.
+        let mut exists = tx.prepare_cached(
+            "SELECT 1 FROM events WHERE id=?1 UNION ALL SELECT 1 FROM inbox WHERE id=?1",
+        )?;
+        let mut insert = tx.prepare_cached("INSERT INTO inbox VALUES (?1,?2,?3,?4)")?;
         for batch in batches {
             let mut result = IngestResult {
                 accepted: 0,
@@ -213,14 +218,15 @@ impl Store {
             let mut bytes = 0u64;
             for (id, event) in batch {
                 result.event_ids.push(id.clone());
-                if !seen.insert(id.clone()) || tx.query_row(
-                    "SELECT 1 FROM events WHERE id=?1 UNION ALL SELECT 1 FROM inbox WHERE id=?1",
-                    [&id], |_| Ok(())
-                ).optional()?.is_some() {
+                if !seen.insert(id.clone())
+                    || exists.query_row([&id], |_| Ok(())).optional()?.is_some()
+                {
                     result.duplicates += 1;
                 } else {
                     let payload = event.to_string();
-                    bytes = bytes.checked_add(payload.len() as u64).context("inbox size overflow")?;
+                    bytes = bytes
+                        .checked_add(payload.len() as u64)
+                        .context("inbox size overflow")?;
                     fresh.push((id, payload));
                 }
             }
@@ -229,15 +235,13 @@ impl Store {
                 continue;
             }
             for (id, payload) in fresh {
-                tx.execute(
-                    "INSERT INTO inbox VALUES (?1,?2,?3,?4)",
-                    params![id, now, payload, payload.len() as i64],
-                )?;
+                insert.execute(params![id, now, payload, payload.len() as i64])?;
                 result.accepted += 1;
             }
             pending += bytes;
             results.push(Ok(result));
         }
+        drop((exists, insert));
         tx.commit()?;
         Ok(results)
     }
@@ -251,7 +255,7 @@ impl Store {
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let receipts = {
-            let mut stmt = tx.prepare(
+            let mut stmt = tx.prepare_cached(
                 "SELECT id,received_at,payload,bytes FROM inbox ORDER BY rowid LIMIT ?1",
             )?;
             let mut rows = stmt.query([i64::try_from(limit).unwrap_or(i64::MAX)])?;
@@ -274,27 +278,24 @@ impl Store {
             }
             receipts
         };
-        for (id, received_at, payload) in &receipts {
-            let event: Value = serde_json::from_str(payload)?;
-            if tx
-                .query_row("SELECT 1 FROM events WHERE id=?1", [id], |_| Ok(()))
-                .optional()?
-                .is_none()
-            {
-                let issue = fingerprint(&event);
-                tx.execute("INSERT INTO issues VALUES (?1, ?2, 1, ?3, ?3, ?4)
+        let mut exists = tx.prepare_cached("SELECT 1 FROM events WHERE id=?1")?;
+        let mut upsert_issue = tx.prepare_cached("INSERT INTO issues VALUES (?1, ?2, 1, ?3, ?3, ?4)
                     ON CONFLICT(id) DO UPDATE SET count=count+1,
                     first_seen=MIN(first_seen,excluded.first_seen),
                     last_seen=MAX(last_seen,excluded.last_seen),
-                    latest_event_id=CASE WHEN excluded.last_seen>=last_seen THEN excluded.latest_event_id ELSE latest_event_id END",
-                    params![issue,title(&event),received_at,id])?;
-                tx.execute(
-                    "INSERT INTO events VALUES (?1,?2,?3,?4)",
-                    params![id, issue, received_at, payload],
-                )?;
+                    latest_event_id=CASE WHEN excluded.last_seen>=last_seen THEN excluded.latest_event_id ELSE latest_event_id END")?;
+        let mut insert = tx.prepare_cached("INSERT INTO events VALUES (?1,?2,?3,?4)")?;
+        let mut delete = tx.prepare_cached("DELETE FROM inbox WHERE id=?1")?;
+        for (id, received_at, payload) in &receipts {
+            let event: Value = serde_json::from_str(payload)?;
+            if exists.query_row([id], |_| Ok(())).optional()?.is_none() {
+                let issue = fingerprint(&event);
+                upsert_issue.execute(params![issue, title(&event), received_at, id])?;
+                insert.execute(params![id, issue, received_at, payload])?;
             }
-            tx.execute("DELETE FROM inbox WHERE id=?1", [id])?;
+            delete.execute([id])?;
         }
+        drop((exists, upsert_issue, insert, delete));
         tx.commit()?;
         Ok(receipts.len())
     }
@@ -682,6 +683,10 @@ mod inbox_tests {
     fn failed_indexing_rolls_back_deletion_counts_and_partial_indexing() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::open(dir.path()).unwrap();
+        // Warm every indexing statement before schema invalidation and failure.
+        store.enqueue_batches(vec![vec![event(0)]], 4096).unwrap();
+        assert_eq!(store.drain_pending(10).unwrap(), 1);
+        let issues_before = store.issues(10, 0).unwrap();
         store
             .enqueue_batches(vec![vec![event(1), event(2)]], 4096)
             .unwrap();
@@ -689,32 +694,29 @@ mod inbox_tests {
         store.conn.execute_batch("CREATE TRIGGER fail_index BEFORE INSERT ON events WHEN NEW.id='00000000000000000000000000000002' BEGIN SELECT RAISE(ABORT,'simulated write failure'); END;").unwrap();
         assert!(store.drain_pending(10).is_err());
         assert_eq!(store.queue_stats().unwrap(), before);
-        assert!(
-            store.issues(10, 0).unwrap()["items"]
-                .as_array()
-                .unwrap()
-                .is_empty()
-        );
+        assert_eq!(store.issues(10, 0).unwrap(), issues_before);
         store
             .conn
             .execute_batch("DROP TRIGGER fail_index;")
             .unwrap();
         assert_eq!(store.drain_pending(10).unwrap(), 2);
-        assert_eq!(store.issues(10, 0).unwrap()["items"][0]["count"], 2);
+        assert_eq!(store.issues(10, 0).unwrap()["items"][0]["count"], 3);
     }
 
     #[test]
     fn failed_group_commit_exposes_no_partial_receipts() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::open(dir.path()).unwrap();
+        // Reuse cached statements across both successful and aborted transactions.
+        store.enqueue_batches(vec![vec![event(0)]], 4096).unwrap();
+        let before = store.queue_stats().unwrap();
         store.conn.execute_batch("CREATE TRIGGER fail_receipt BEFORE INSERT ON inbox WHEN NEW.id='00000000000000000000000000000002' BEGIN SELECT RAISE(ABORT,'simulated disk error'); END;").unwrap();
         assert!(
             store
                 .enqueue_batches(vec![vec![event(1)], vec![event(2)]], 4096)
                 .is_err()
         );
-        assert_eq!(store.queue_stats().unwrap()["pending_events"], 0);
-        assert_eq!(store.queue_stats().unwrap()["pending_bytes"], 0);
+        assert_eq!(store.queue_stats().unwrap(), before);
         store
             .conn
             .execute_batch("DROP TRIGGER fail_receipt;")
@@ -728,6 +730,44 @@ mod inbox_tests {
                 .accepted,
             2
         );
+    }
+
+    #[test]
+    fn repeated_transactions_rebind_payloads_and_limits_even_with_cache_eviction() {
+        for capacity in [1, 16] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = Store::open(dir.path()).unwrap();
+            store.conn.set_prepared_statement_cache_capacity(capacity);
+            for round in 0..3 {
+                let events = (1..=3)
+                    .map(|offset| {
+                        let mut item = event(round * 3 + offset);
+                        item["extra"] =
+                            json!({"text": "é\\\"".repeat(offset as usize * 100), "round": round});
+                        item
+                    })
+                    .collect::<Vec<_>>();
+                let expected = normalize(events.clone()).unwrap();
+                let result = store
+                    .enqueue_batches(vec![events], 65536)
+                    .unwrap()
+                    .remove(0)
+                    .unwrap();
+                assert_eq!((result.accepted, result.duplicates), (3, 0));
+                // Rebind SELECT LIMIT while additional receipts remain pending.
+                assert_eq!(store.drain_pending(1).unwrap(), 1);
+                assert_eq!(store.drain_pending(0).unwrap(), 0);
+                assert_eq!(store.drain_pending(10).unwrap(), 2);
+                for (id, payload) in expected {
+                    assert_eq!(store.event(&id).unwrap(), Some(payload));
+                }
+                assert_eq!(store.queue_stats().unwrap()["pending_bytes"], 0);
+                assert_eq!(
+                    store.issues(10, 0).unwrap()["items"][0]["count"],
+                    ((round + 1) * 3) as u64
+                );
+            }
+        }
     }
 
     #[test]

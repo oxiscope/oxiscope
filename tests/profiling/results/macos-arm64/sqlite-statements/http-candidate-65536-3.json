@@ -1,0 +1,119 @@
+{
+  "idle_rss_bytes": 5554176,
+  "methodology": {
+    "cpu": "server cumulative CPU delta from ps divided by worker completion wall time; 100% equals one CPU core; null when unavailable or phase duration is less than five CPU timer ticks; ps sampling brackets rather than exactly matches the phase",
+    "elapsed": "start before spawning workers to last worker completion; excludes result collection and final resource sampling",
+    "limitations": [
+      "client and server share host resources",
+      "closed-loop latency excludes queueing before a worker sends",
+      "two phases share a database; stress runs second",
+      "no warmup; first requests include cold-cache effects",
+      "no performance pass/fail thresholds; compare only equivalent hosts and filesystems"
+    ],
+    "load_model": "closed_loop",
+    "profile": "supplied_binary_unknown",
+    "rss": "server process only; ps samples every approximately 100ms; null when unavailable; sampled peak is not a true peak",
+    "storage": "temporary local directory, SQLite WAL FULL",
+    "transport": "HTTP loopback, uncompressed envelopes, keepalive, no retries"
+  },
+  "phases": [
+    {
+      "measurements": {
+        "acknowledged": 6000,
+        "acknowledged_events_per_second": 1428.15236242336,
+        "completed_requests_per_second": 1428.15236242336,
+        "concurrency": 8,
+        "cpu_quantization_warning": false,
+        "cpu_timer_resolution_seconds": 0.01,
+        "elapsed_seconds": 4.201232416,
+        "errors": 0,
+        "latency_ms_acknowledged": {
+          "max": 14.161750000000001,
+          "method": "nearest_rank",
+          "p50": 4.508208,
+          "p95": 9.278125,
+          "p99": 9.920292
+        },
+        "latency_ms_all": {
+          "max": 14.161750000000001,
+          "method": "nearest_rank",
+          "p50": 4.508208,
+          "p95": 9.278125,
+          "p99": 9.920292
+        },
+        "outcomes": {
+          "200": 6000
+        },
+        "request_body_bytes": 395088000,
+        "requests": 6000,
+        "sampled_peak_rss_bytes": 22675456,
+        "server_cpu_percent_one_core": 59.03029764683221,
+        "server_cpu_seconds": 2.48,
+        "short_phase_warning": false,
+        "storage_bytes_after": 401108536,
+        "storage_bytes_before": 90192,
+        "storage_growth_bytes": 401018344
+      },
+      "name": "baseline"
+    },
+    {
+      "measurements": {
+        "acknowledged": 6000,
+        "acknowledged_events_per_second": 1833.0025463842248,
+        "completed_requests_per_second": 1833.0025463842248,
+        "concurrency": 64,
+        "cpu_quantization_warning": false,
+        "cpu_timer_resolution_seconds": 0.01,
+        "elapsed_seconds": 3.273317875,
+        "errors": 0,
+        "latency_ms_acknowledged": {
+          "max": 117.426459,
+          "method": "nearest_rank",
+          "p50": 27.690834000000002,
+          "p95": 66.497209,
+          "p99": 115.3445
+        },
+        "latency_ms_all": {
+          "max": 117.426459,
+          "method": "nearest_rank",
+          "p50": 27.690834000000002,
+          "p95": 66.497209,
+          "p99": 115.3445
+        },
+        "outcomes": {
+          "200": 6000
+        },
+        "request_body_bytes": 395088000,
+        "requests": 6000,
+        "sampled_peak_rss_bytes": 67371008,
+        "server_cpu_percent_one_core": 96.53813410956916,
+        "server_cpu_seconds": 3.1599999999999997,
+        "short_phase_warning": false,
+        "storage_bytes_after": 798117432,
+        "storage_bytes_before": 401108536,
+        "storage_growth_bytes": 397008896
+      },
+      "name": "stress"
+    }
+  ],
+  "platform": {
+    "arch": "aarch64",
+    "logical_cpus": 12,
+    "os": "macos"
+  },
+  "ready_after_stress": true,
+  "schema_version": 1,
+  "server_binary": {
+    "bytes": 4849088,
+    "sha256": "765a4dd4368e55fe13f659fa31b760b2546aa516bc048bea1c62898d7ff340b4"
+  },
+  "settings": {
+    "concurrency": 8,
+    "overload_concurrency": 64,
+    "padding_bytes": 65536,
+    "request_timeout_seconds": 10,
+    "requests_per_phase": 6000
+  },
+  "started_at": "2026-10-16T04:55:03.929394+00:00",
+  "status": "complete"
+}
