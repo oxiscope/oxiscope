@@ -49,6 +49,9 @@ struct ServeOptions {
     /// Logical bytes per indexing batch; an oversized first event is processed alone.
     #[arg(long, env = "OXISCOPE_INDEX_BATCH_BYTES", default_value_t = 4194304, value_parser = clap::value_parser!(u64).range(1..=4194304))]
     index_batch_bytes: u64,
+    /// Continue bounded indexing batches while making progress, checking receipts between batches.
+    #[arg(long, env = "OXISCOPE_INDEX_CATCH_UP", default_value_t = false, action = clap::ArgAction::Set)]
+    index_catch_up: bool,
 }
 
 #[derive(Subcommand)]
@@ -183,6 +186,7 @@ async fn run(args: Args) -> Result<()> {
             queue_max_bytes: 268435456,
             index_delay_ms: 10,
             index_batch_bytes: oxi_catalog::MAX_INDEX_BATCH_BYTES as u64,
+            index_catch_up: false,
         },
     }) {
         Command::Config => {
@@ -229,6 +233,7 @@ async fn run(args: Args) -> Result<()> {
                     queue_max_bytes,
                     index_delay_ms,
                     index_batch_bytes,
+                    index_catch_up,
                 },
         } => {
             let lock = std::fs::OpenOptions::new()
@@ -253,6 +258,7 @@ async fn run(args: Args) -> Result<()> {
                         max_pending_bytes: queue_max_bytes,
                         index_delay: Duration::from_millis(index_delay_ms),
                         index_batch_bytes: index_batch_bytes as usize,
+                        index_catch_up,
                     },
                 )?),
             )
@@ -274,5 +280,24 @@ async fn shutdown() {
     #[cfg(not(unix))]
     {
         let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catch_up_accepts_explicit_boolean_values_and_defaults_off() {
+        let defaults = ServeOptions::try_parse_from(["oxiscope"]).unwrap();
+        assert!(!defaults.index_catch_up);
+        for (value, expected) in [("true", true), ("false", false)] {
+            let parsed =
+                Args::try_parse_from(["oxiscope", "serve", "--index-catch-up", value]).unwrap();
+            let Some(Command::Serve { options }) = parsed.command else {
+                panic!("expected serve");
+            };
+            assert_eq!(options.index_catch_up, expected);
+        }
     }
 }

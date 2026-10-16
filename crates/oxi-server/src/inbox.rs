@@ -20,6 +20,9 @@ pub struct IngestConfig {
     /// Logical payload budget per indexing transaction. An oversized first receipt
     /// is processed alone for forward progress; this is not a total memory bound.
     pub index_batch_bytes: usize,
+    /// Immediately schedule another bounded batch after making indexing progress.
+    /// Each batch still yields to queued receipts; empty/error results wait normally.
+    pub index_catch_up: bool,
 }
 impl Default for IngestConfig {
     fn default() -> Self {
@@ -27,7 +30,16 @@ impl Default for IngestConfig {
             max_pending_bytes: 256 * 1024 * 1024,
             index_delay: Duration::from_millis(10),
             index_batch_bytes: oxi_catalog::MAX_INDEX_BATCH_BYTES,
+            index_catch_up: false,
         }
+    }
+}
+
+fn index_wait(config: &IngestConfig, indexed: Result<usize, ()>) -> Duration {
+    match indexed {
+        Ok(count) if count > 0 && config.index_catch_up => Duration::ZERO,
+        Ok(_) => config.index_delay,
+        Err(()) => Duration::from_millis(250).max(config.index_delay),
     }
 }
 #[derive(Debug)]
@@ -60,7 +72,20 @@ impl Drop for Inner {
 #[derive(Clone)]
 pub struct Inbox(Arc<Inner>);
 impl Inbox {
-    pub fn start(mut store: Store, config: IngestConfig) -> anyhow::Result<Self> {
+    pub fn start(store: Store, config: IngestConfig) -> anyhow::Result<Self> {
+        Self::start_inner(
+            store,
+            config,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    fn start_inner(
+        mut store: Store,
+        config: IngestConfig,
+        #[cfg(test)] after_index: Option<Box<dyn Fn(usize) + Send>>,
+    ) -> anyhow::Result<Self> {
         anyhow::ensure!(
             config.max_pending_bytes > 0,
             "queue capacity must be positive"
@@ -147,14 +172,19 @@ impl Inbox {
                     } // Unindexed acknowledged data stays durable for next startup.
                     if Instant::now() >= next_index {
                         match store.drain_pending_with_byte_limit(256, config.index_batch_bytes) {
-                            Ok(_) => next_index = Instant::now() + config.index_delay,
+                            Ok(count) => {
+                                next_index = Instant::now() + index_wait(&config, Ok(count));
+                                #[cfg(test)]
+                                if let Some(after_index) = &after_index {
+                                    after_index(count);
+                                }
+                            }
                             Err(error) => {
                                 errors.fetch_add(1, Ordering::Relaxed);
                                 eprintln!(
                                     "inbox indexing failed; retaining pending events: {error}"
                                 );
-                                next_index = Instant::now()
-                                    + Duration::from_millis(250).max(config.index_delay);
+                                next_index = Instant::now() + index_wait(&config, Err(()));
                             }
                         }
                     }
@@ -206,6 +236,99 @@ impl Inbox {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn catch_up_scheduler_waits_when_empty_or_failed_and_defaults_to_fixed_delay() {
+        let mut config = IngestConfig::default();
+        assert!(!config.index_catch_up);
+        assert_eq!(index_wait(&config, Ok(1)), config.index_delay);
+        config.index_catch_up = true;
+        assert_eq!(index_wait(&config, Ok(1)), Duration::ZERO);
+        assert_eq!(index_wait(&config, Ok(256)), Duration::ZERO);
+        assert_eq!(index_wait(&config, Ok(0)), config.index_delay);
+        assert_eq!(index_wait(&config, Err(())), Duration::from_millis(250));
+        config.index_delay = Duration::from_secs(60);
+        assert_eq!(index_wait(&config, Ok(1)), Duration::ZERO);
+        assert_eq!(index_wait(&config, Ok(0)), Duration::from_secs(60));
+        assert_eq!(index_wait(&config, Err(())), Duration::from_secs(60));
+    }
+
+    #[tokio::test]
+    async fn catch_up_replays_backlog_and_services_receipts_between_index_batches() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        store
+            .enqueue_batches(
+                vec![
+                    (1..=16)
+                        .map(|n| json!({"event_id":format!("{n:032x}"),"message":"backlog"}))
+                        .collect(),
+                ],
+                4096,
+            )
+            .unwrap();
+        let (indexed, mut observations) = tokio::sync::mpsc::unbounded_channel();
+        let (resume, paused) = mpsc::channel();
+        let inbox = Inbox::start_inner(
+            store,
+            IngestConfig {
+                index_catch_up: true,
+                index_delay: Duration::from_secs(1),
+                index_batch_bytes: 1,
+                ..IngestConfig::default()
+            },
+            Some(Box::new(move |count| {
+                indexed.send(count).unwrap();
+                // The test controls the first two callbacks, then disconnects to unblock all others.
+                if count > 0 {
+                    let _ = paused.recv_timeout(Duration::from_secs(5));
+                }
+            })),
+        )
+        .unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), observations.recv())
+                .await
+                .unwrap(),
+            Some(1)
+        );
+        // Queue a receipt directly while the writer is paused after its first batch.
+        let (reply, mut acknowledged) = oneshot::channel();
+        let memory = inbox.0.memory.clone().acquire_owned().await.unwrap();
+        inbox
+            .0
+            .sender
+            .as_ref()
+            .unwrap()
+            .send(Work {
+                events: vec![json!({"event_id":format!("{:032x}",17),"message":"during catch-up"})],
+                reply,
+                _memory: memory,
+            })
+            .unwrap();
+        resume.send(()).unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), observations.recv())
+                .await
+                .unwrap(),
+            Some(1)
+        );
+        // The next index callback can only run after servicing the waiting receipt.
+        assert_eq!(acknowledged.try_recv().unwrap().unwrap().accepted, 1);
+        drop(resume); // Further callbacks do not wait; drain the remaining 15 receipts.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for _ in 0..15 {
+                assert_eq!(observations.recv().await, Some(1));
+            }
+        })
+        .await
+        .unwrap();
+        let reader = Store::open(dir.path()).unwrap();
+        assert_eq!(reader.queue_stats().unwrap()["pending_events"], 0);
+        assert_eq!(reader.queue_stats().unwrap()["indexed_events"], 17);
+        assert_eq!(inbox.indexing_errors(), 0);
+        drop(inbox);
+    }
 
     #[tokio::test]
     async fn admission_counts_exact_encoded_bytes_across_events() {
