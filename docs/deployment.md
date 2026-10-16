@@ -209,7 +209,7 @@ nohup oxiscope-lab-monitor >/run/monitor.log 2>&1 </dev/null &
 oxiscope --data-dir /data/oxiscope config
 ```
 
-Use `oxiscope-lab-service stop`, `start [index-delay-ms] [index-batch-bytes]`, `kill`, and `status`
+Use `oxiscope-lab-service stop`, `start [index-delay-ms] [index-batch-bytes] [index-catch-up]`, `kill`, and `status`
 inside the guest for server lifecycle and persisted queue inspection. The
 monitor records service RSS, guest available RAM, filesystem free space and
 allocated data-directory bytes every two seconds in `/run/oxiscope-metrics.csv`.
