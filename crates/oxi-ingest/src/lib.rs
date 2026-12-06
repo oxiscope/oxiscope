@@ -1,6 +1,7 @@
-//! Bounded Sentry envelope, store, and OTLP trace decoder.
-//! Supports error events, APM transactions, sessions, cron check-ins, client reports, and OTLP traces.
+//! Bounded Sentry envelope, store, and OTLP trace/log decoder.
+//! Supports error events, APM transactions, sessions, cron check-ins, structured logs, client reports, and OTLP signals.
 pub mod apm;
+pub mod logs;
 pub mod otlp;
 
 use brotli::Decompressor;
@@ -26,6 +27,7 @@ pub struct Envelope {
     pub sessions: Vec<apm::SessionBucket>,
     pub check_ins: Vec<apm::ExtractedCheckIn>,
     pub client_reports: Vec<apm::ClientReport>,
+    pub logs: Vec<logs::ExtractedLog>,
     pub ignored: Vec<String>,
 }
 
@@ -114,6 +116,7 @@ fn parse(bytes: &[u8]) -> Result<Envelope, DecodeError> {
         sessions: vec![],
         check_ins: vec![],
         client_reports: vec![],
+        logs: vec![],
         ignored: vec![],
     };
     let mut count = 0;
@@ -201,6 +204,14 @@ fn parse(bytes: &[u8]) -> Result<Envelope, DecodeError> {
             "client_report" => {
                 let report = apm::extract_client_report(payload)?;
                 envelope.client_reports.push(report);
+            }
+            "log" | "logs" => {
+                if payload.len() > MAX_TRANSACTION {
+                    return Err(DecodeError("log batch exceeds 4 MiB"));
+                }
+                envelope
+                    .logs
+                    .extend(logs::extract_sentry_logs(payload, &envelope.header)?);
             }
             _ => {
                 envelope.ignored.push(kind.to_owned());
@@ -428,13 +439,16 @@ mod boundary_tests {
                 "{}\n",
                 "{\"type\":\"session\"}\n{\"init\":true,\"status\":\"ok\",\"attrs\":{\"release\":\"next@1\",\"environment\":\"production\"}}\n",
                 "{\"type\":\"sessions\"}\n{\"attrs\":{\"release\":\"rails@1\",\"environment\":\"production\"},\"aggregates\":[{\"exited\":5,\"errored\":1,\"crashed\":0}]}\n",
-                "{\"type\":\"check_in\"}\n{\"monitor_slug\":\"daily-job\",\"status\":\"ok\",\"duration\":0.42}\n"
+                "{\"type\":\"check_in\"}\n{\"monitor_slug\":\"daily-job\",\"status\":\"ok\",\"duration\":0.42}\n",
+                "{\"type\":\"log\"}\n{\"items\":[{\"timestamp\":1764974880.1,\"level\":\"warn\",\"body\":\"Slow query 45ms\",\"trace_id\":\"11111111111111111111111111111111\"}]}\n"
             ).as_bytes(),
             "",
         )
         .unwrap();
         assert_eq!(meta_env.sessions.len(), 2);
         assert_eq!(meta_env.check_ins.len(), 1);
+        assert_eq!(meta_env.logs.len(), 1);
+        assert_eq!(meta_env.logs[0].level, "warn");
         assert_eq!(meta_env.check_ins[0].monitor_slug, "daily-job");
         assert!(decode_store(br#"{"type":"transaction"}"#, "").is_err());
         assert!(decode(b"{}", "zstd").is_err());

@@ -7,6 +7,7 @@ use crate::{
     DecodeError,
     apm::{ExtractedTransaction, MAX_SPANS_PER_TX, SpanMetricInput, compute_span_metrics},
     decompress_if_needed,
+    logs::{ExtractedLog, RawLogInput, build_extracted_log},
 };
 use prost::Message;
 use serde::{Deserialize, Deserializer};
@@ -34,6 +35,70 @@ pub fn encode_otlp_response_proto(rejected_spans: i64) -> Vec<u8> {
         },
     };
     resp.encode_to_vec()
+}
+
+pub fn encode_otlp_logs_response_proto(rejected_log_records: i64) -> Vec<u8> {
+    let resp = wire::ExportLogsServiceResponse {
+        partial_success: if rejected_log_records > 0 {
+            Some(wire::ExportLogsPartialSuccess {
+                rejected_log_records,
+                error_message: String::new(),
+            })
+        } else {
+            None
+        },
+    };
+    resp.encode_to_vec()
+}
+
+pub fn encode_sample_otlp_logs_proto(
+    service_name: &str,
+    trace_id_bytes: &[u8],
+    base_ns: u64,
+    body: &str,
+    severity_number: i32,
+    severity_text: &str,
+) -> Vec<u8> {
+    let kv = |k: &str, v: &str| wire::KeyValue {
+        key: k.to_owned(),
+        value: Some(wire::AnyValue {
+            value: Some(wire::any_value::Value::StringValue(v.to_owned())),
+        }),
+    };
+    wire::ExportLogsServiceRequest {
+        resource_logs: vec![wire::ResourceLogs {
+            resource: Some(wire::Resource {
+                attributes: vec![
+                    kv("service.name", service_name),
+                    kv("deployment.environment.name", "production"),
+                ],
+            }),
+            scope_logs: vec![wire::ScopeLogs {
+                scope: Some(wire::InstrumentationScope {
+                    name: "oxiscope-sample".into(),
+                    version: "1.0.0".into(),
+                }),
+                log_records: vec![wire::LogRecord {
+                    time_unix_nano: base_ns,
+                    severity_number,
+                    severity_text: severity_text.to_owned(),
+                    body: Some(wire::AnyValue {
+                        value: Some(wire::any_value::Value::StringValue(body.to_owned())),
+                    }),
+                    attributes: vec![kv("log.source", "otlp")],
+                    dropped_attributes_count: 0,
+                    flags: 0,
+                    trace_id: trace_id_bytes.to_vec(),
+                    span_id: vec![0x01; 8],
+                    observed_time_unix_nano: base_ns,
+                    event_name: String::new(),
+                }],
+                schema_url: String::new(),
+            }],
+            schema_url: String::new(),
+        }],
+    }
+    .encode_to_vec()
 }
 
 pub fn encode_sample_otlp_trace_proto(
@@ -133,6 +198,167 @@ pub fn decode_otlp_traces(
     };
 
     build_transactions_and_events(normalized_spans)
+}
+
+pub fn decode_otlp_logs(
+    body: &[u8],
+    encoding: &str,
+    content_type: &str,
+) -> Result<Vec<ExtractedLog>, DecodeError> {
+    let decoded = decompress_if_needed(
+        body,
+        encoding,
+        MAX_OTLP_DECODED,
+        "decoded OTLP payload exceeds 16 MiB",
+    )?;
+    let ct = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let is_json =
+        ct.contains("json") || (ct.is_empty() && decoded.trim_ascii_start().starts_with(b"{"));
+
+    if is_json {
+        parse_json_otlp_logs(&decoded)
+    } else {
+        parse_proto_otlp_logs(&decoded)
+    }
+}
+
+fn any_val_to_body_str(val: Option<Value>) -> String {
+    match val {
+        Some(Value::String(s)) => s,
+        Some(Value::Null) | None => String::new(),
+        Some(other) => other.to_string(),
+    }
+}
+
+fn parse_proto_otlp_logs(bytes: &[u8]) -> Result<Vec<ExtractedLog>, DecodeError> {
+    let req = wire::ExportLogsServiceRequest::decode(bytes)
+        .map_err(|_| DecodeError("invalid OTLP logs protobuf"))?;
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let mut out = Vec::new();
+    for rl in req.resource_logs {
+        let res_attrs = rl
+            .resource
+            .map(|r| kvs_to_map(r.attributes))
+            .unwrap_or_default();
+        let (service_name, environment, release, _) = extract_resource_meta(&res_attrs);
+        for sl in rl.scope_logs {
+            let scope_name = sl
+                .scope
+                .as_ref()
+                .map(|s| s.name.clone())
+                .filter(|s| !s.is_empty());
+            for rec in sl.log_records {
+                let ns = if rec.time_unix_nano > 0 {
+                    rec.time_unix_nano
+                } else {
+                    rec.observed_time_unix_nano
+                };
+                let ts_ms = if ns > 0 {
+                    (ns / 1_000_000) as i64
+                } else {
+                    now_ms
+                };
+                let mut attrs = kvs_to_map(rec.attributes);
+                if let Some(ref sn) = scope_name {
+                    attrs
+                        .entry("scope.name".to_owned())
+                        .or_insert_with(|| Value::String(sn.clone()));
+                }
+                if !rec.event_name.is_empty() {
+                    attrs
+                        .entry("event.name".to_owned())
+                        .or_insert_with(|| Value::String(rec.event_name));
+                }
+                let trace_id = if rec.trace_id.is_empty() {
+                    None
+                } else {
+                    Some(hex_lower(&rec.trace_id))
+                };
+                let span_id = if rec.span_id.is_empty() {
+                    None
+                } else {
+                    Some(hex_lower(&rec.span_id))
+                };
+                let body = any_val_to_body_str(rec.body.and_then(any_to_json));
+                let sev_text =
+                    (!rec.severity_text.is_empty()).then_some(rec.severity_text.as_str());
+                let sev_num = (rec.severity_number > 0).then_some(rec.severity_number);
+                let attr_obj: Map<String, Value> = attrs.into_iter().collect();
+                out.push(build_extracted_log(RawLogInput {
+                    timestamp_ms: ts_ms,
+                    level: sev_text,
+                    severity_number: sev_num,
+                    service_name: service_name.clone(),
+                    environment: environment.clone(),
+                    release_name: release.clone(),
+                    trace_id,
+                    span_id,
+                    body,
+                    attributes: Value::Object(attr_obj),
+                }));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn parse_json_otlp_logs(bytes: &[u8]) -> Result<Vec<ExtractedLog>, DecodeError> {
+    let req: json_wire::ExportLogsServiceRequest =
+        serde_json::from_slice(bytes).map_err(|_| DecodeError("invalid OTLP logs JSON"))?;
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let mut out = Vec::new();
+    for rl in req.resource_logs {
+        let res_attrs = rl
+            .resource
+            .map(|r| json_kvs_to_map(r.attributes))
+            .unwrap_or_default();
+        let (service_name, environment, release, _) = extract_resource_meta(&res_attrs);
+        for sl in rl.scope_logs {
+            for rec in sl.log_records {
+                let ns = rec
+                    .time_unix_nano
+                    .or(rec.observed_time_unix_nano)
+                    .map(|t| t.0)
+                    .unwrap_or(0);
+                let ts_ms = if ns > 0 {
+                    (ns / 1_000_000) as i64
+                } else {
+                    now_ms
+                };
+                let attrs = json_kvs_to_map(rec.attributes);
+                let trace_id = rec.trace_id.as_deref().map(clean_hex_id);
+                let span_id = rec.span_id.as_deref().map(clean_hex_id);
+                let body = any_val_to_body_str(rec.body.and_then(json_any_to_value));
+                let sev_text = rec.severity_text.as_deref().filter(|s| !s.is_empty());
+                let sev_num = rec.severity_number.map(|s| s.0).filter(|n| *n > 0);
+                let attr_obj: Map<String, Value> = attrs.into_iter().collect();
+                out.push(build_extracted_log(RawLogInput {
+                    timestamp_ms: ts_ms,
+                    level: sev_text,
+                    severity_number: sev_num,
+                    service_name: service_name.clone(),
+                    environment: environment.clone(),
+                    release_name: release.clone(),
+                    trace_id,
+                    span_id,
+                    body,
+                    attributes: Value::Object(attr_obj),
+                }));
+            }
+        }
+    }
+    Ok(out)
 }
 
 #[derive(Clone)]
@@ -752,6 +978,72 @@ mod wire {
     }
 
     #[derive(Clone, PartialEq, prost::Message)]
+    pub struct ExportLogsServiceRequest {
+        #[prost(message, repeated, tag = "1")]
+        pub resource_logs: Vec<ResourceLogs>,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct ExportLogsServiceResponse {
+        #[prost(message, optional, tag = "1")]
+        pub partial_success: Option<ExportLogsPartialSuccess>,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct ExportLogsPartialSuccess {
+        #[prost(int64, tag = "1")]
+        pub rejected_log_records: i64,
+        #[prost(string, tag = "2")]
+        pub error_message: String,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct ResourceLogs {
+        #[prost(message, optional, tag = "1")]
+        pub resource: Option<Resource>,
+        #[prost(message, repeated, tag = "2")]
+        pub scope_logs: Vec<ScopeLogs>,
+        #[prost(string, tag = "3")]
+        pub schema_url: String,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct ScopeLogs {
+        #[prost(message, optional, tag = "1")]
+        pub scope: Option<InstrumentationScope>,
+        #[prost(message, repeated, tag = "2")]
+        pub log_records: Vec<LogRecord>,
+        #[prost(string, tag = "3")]
+        pub schema_url: String,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct LogRecord {
+        #[prost(fixed64, tag = "1")]
+        pub time_unix_nano: u64,
+        #[prost(int32, tag = "2")]
+        pub severity_number: i32,
+        #[prost(string, tag = "3")]
+        pub severity_text: String,
+        #[prost(message, optional, tag = "5")]
+        pub body: Option<AnyValue>,
+        #[prost(message, repeated, tag = "6")]
+        pub attributes: Vec<KeyValue>,
+        #[prost(uint32, tag = "7")]
+        pub dropped_attributes_count: u32,
+        #[prost(fixed32, tag = "8")]
+        pub flags: u32,
+        #[prost(bytes = "vec", tag = "9")]
+        pub trace_id: Vec<u8>,
+        #[prost(bytes = "vec", tag = "10")]
+        pub span_id: Vec<u8>,
+        #[prost(fixed64, tag = "11")]
+        pub observed_time_unix_nano: u64,
+        #[prost(string, tag = "12")]
+        pub event_name: String,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
     pub struct ExportTraceServiceResponse {
         #[prost(message, optional, tag = "1")]
         pub partial_success: Option<ExportTracePartialSuccess>,
@@ -899,6 +1191,65 @@ mod json_wire {
     pub struct ExportTraceServiceRequest {
         #[serde(default, alias = "resourceSpans", alias = "resource_spans")]
         pub resource_spans: Vec<ResourceSpans>,
+    }
+
+    #[derive(Deserialize)]
+    pub struct ExportLogsServiceRequest {
+        #[serde(default, alias = "resourceLogs", alias = "resource_logs")]
+        pub resource_logs: Vec<ResourceLogs>,
+    }
+
+    #[derive(Deserialize)]
+    pub struct ResourceLogs {
+        pub resource: Option<Resource>,
+        #[serde(default, alias = "scopeLogs", alias = "scope_logs")]
+        pub scope_logs: Vec<ScopeLogs>,
+    }
+
+    #[derive(Deserialize)]
+    pub struct ScopeLogs {
+        #[serde(default, alias = "logRecords", alias = "log_records")]
+        pub log_records: Vec<LogRecord>,
+    }
+
+    #[derive(Deserialize)]
+    pub struct LogRecord {
+        #[serde(alias = "timeUnixNano")]
+        pub time_unix_nano: Option<NanoTime>,
+        #[serde(alias = "observedTimeUnixNano")]
+        pub observed_time_unix_nano: Option<NanoTime>,
+        #[serde(alias = "severityNumber")]
+        pub severity_number: Option<SeverityNumberVal>,
+        #[serde(alias = "severityText")]
+        pub severity_text: Option<String>,
+        pub body: Option<AnyValue>,
+        #[serde(default)]
+        pub attributes: Vec<KeyValue>,
+        #[serde(alias = "traceId")]
+        pub trace_id: Option<String>,
+        #[serde(alias = "spanId")]
+        pub span_id: Option<String>,
+    }
+
+    pub struct SeverityNumberVal(pub i32);
+    impl<'de> Deserialize<'de> for SeverityNumberVal {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            let v = Value::deserialize(deserializer)?;
+            let code = match v {
+                Value::Number(n) => n.as_i64().unwrap_or(0) as i32,
+                Value::String(s) => match s.as_str() {
+                    s if s.contains("TRACE") => 1,
+                    s if s.contains("DEBUG") => 5,
+                    s if s.contains("INFO") => 9,
+                    s if s.contains("WARN") => 13,
+                    s if s.contains("ERROR") => 17,
+                    s if s.contains("FATAL") => 21,
+                    other => other.parse::<i32>().unwrap_or(0),
+                },
+                _ => 0,
+            };
+            Ok(SeverityNumberVal(code))
+        }
     }
 
     #[derive(Deserialize)]
@@ -1324,5 +1675,65 @@ mod tests {
             decode_otlp_traces(&proto_extra.encode_to_vec(), "", "application/x-protobuf").unwrap();
         assert_eq!(dec2.transactions[0].op, "queue.process");
         assert_eq!(dec2.events[0]["extra"]["stacktrace"], "worker.rb:10");
+    }
+
+    #[test]
+    fn decodes_protobuf_and_json_otlp_logs_with_trace_correlation() {
+        let trace_bytes = [0xab; 16];
+        let proto = encode_sample_otlp_logs_proto(
+            "nextjs-web",
+            &trace_bytes,
+            1_764_974_880_000_000_000,
+            "Payment gateway timed out after 302ms on attempt 3",
+            17,
+            "ERROR",
+        );
+        let logs = decode_otlp_logs(&proto, "", "application/x-protobuf").unwrap();
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].level, "error");
+        assert_eq!(logs[0].severity_number, 17);
+        assert_eq!(logs[0].service_name, "nextjs-web");
+        assert_eq!(
+            logs[0].trace_id.as_deref(),
+            Some("abababababababababababababababab")
+        );
+        assert!(
+            logs[0]
+                .pattern_template
+                .contains("after <DUR> on attempt <NUM>")
+        );
+        assert!(encode_otlp_logs_response_proto(0).is_empty());
+        assert!(!encode_otlp_logs_response_proto(2).is_empty());
+
+        let json_logs = serde_json::json!({
+            "resourceLogs": [{
+                "resource": {
+                    "attributes": [
+                        {"key": "service.name", "value": {"stringValue": "rails-shop"}},
+                        {"key": "deployment.environment.name", "value": {"stringValue": "staging"}}
+                    ]
+                },
+                "scopeLogs": [{
+                    "logRecords": [{
+                        "observedTimeUnixNano": "1764974880500000000",
+                        "severityNumber": "SEVERITY_NUMBER_WARN",
+                        "body": {"stringValue": "Retrying job 42"},
+                        "traceId": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+                        "spanId": "1234567890abcdef"
+                    }]
+                }]
+            }]
+        });
+        let dec =
+            decode_otlp_logs(json_logs.to_string().as_bytes(), "", "application/json").unwrap();
+        assert_eq!(dec.len(), 1);
+        assert_eq!(dec[0].level, "warn");
+        assert_eq!(dec[0].environment, "staging");
+        assert_eq!(
+            dec[0].trace_id.as_deref(),
+            Some("cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd")
+        );
+        assert!(decode_otlp_logs(b"{bad", "", "application/json").is_err());
+        assert!(decode_otlp_logs(b"\xff\xff\xff", "", "application/x-protobuf").is_err());
     }
 }
