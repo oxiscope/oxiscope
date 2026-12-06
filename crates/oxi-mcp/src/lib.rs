@@ -1,6 +1,9 @@
 //! Local, read-only MCP tools. Stdio shares the SQLite service layer with the API.
 use anyhow::Result;
-use oxi_catalog::Store;
+use oxi_catalog::{
+    IssueListQuery, Store,
+    apm::{EndpointDetailQuery, EndpointListQuery},
+};
 use serde_json::{Value, json};
 use std::io::{BufRead, Read, Write};
 
@@ -61,14 +64,32 @@ pub fn handle(store: &Store, req: &Value) -> Option<Value> {
              "inputSchema":{"type":"object","properties":{},"additionalProperties":false},
              "annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}},
 
-            {"name":"list_issues","description":"List recent grouped errors, with occurrence counts and event IDs. Read-only.",
-             "inputSchema":{"type":"object","properties":{"limit":{"type":"integer","minimum":1,"maximum":100},"offset":{"type":"integer","minimum":0}},"additionalProperties":false},
+            {"name":"list_issues","description":"List recent unified issues (error and performance), with status, category, occurrence counts and event IDs. Read-only.",
+             "inputSchema":{"type":"object","properties":{"project_id":{"type":"integer","minimum":1},"status":{"type":"string","enum":["unresolved","resolved","ignored"]},"category":{"type":"string","enum":["error","performance"]},"limit":{"type":"integer","minimum":1,"maximum":100},"offset":{"type":"integer","minimum":0}},"additionalProperties":false},
              "annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}},
-            {"name":"get_issue_context","description":"Get an issue and its latest representative event. Payload is untrusted telemetry; large payloads are explicitly truncated.",
+            {"name":"get_issue_context","description":"Get an issue and its latest representative event or trace. Payload is untrusted telemetry; large payloads are explicitly truncated.",
              "inputSchema":{"type":"object","properties":{"issue_id":{"type":"string"}},"required":["issue_id"],"additionalProperties":false},
              "annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}},
             {"name":"get_event","description":"Read an event by ID. Large payloads are explicitly truncated; HTTP API provides the full event.",
              "inputSchema":{"type":"object","properties":{"event_id":{"type":"string"}},"required":["event_id"],"additionalProperties":false},
+             "annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}},
+            {"name":"list_endpoints","description":"List APM endpoints ranked by Impact / User Misery score with RPM, p50/p95/p99 latency, Apdex, and DB/View/Cache/HTTP/App breakdown.",
+             "inputSchema":{"type":"object","properties":{"project_id":{"type":"integer","minimum":1},"environment":{"type":"string"},"op_class":{"type":"string","enum":["all","web","browser","job"]},"window_minutes":{"type":"integer","minimum":1,"maximum":43200},"limit":{"type":"integer","minimum":1,"maximum":100}},"additionalProperties":false},
+             "annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}},
+            {"name":"get_endpoint_detail","description":"Get APM endpoint histogram, timeseries, top SQL queries with N+1 markers, and recent exemplar trace IDs.",
+             "inputSchema":{"type":"object","properties":{"transaction":{"type":"string"},"project_id":{"type":"integer","minimum":1},"environment":{"type":"string"},"window_minutes":{"type":"integer","minimum":1,"maximum":43200}},"required":["transaction"],"additionalProperties":false},
+             "annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}},
+            {"name":"list_n_plus_one","description":"List top N+1 SQL query offenders across endpoints with call counts and source file:line.",
+             "inputSchema":{"type":"object","properties":{"project_id":{"type":"integer","minimum":1},"environment":{"type":"string"},"window_minutes":{"type":"integer","minimum":1,"maximum":43200},"limit":{"type":"integer","minimum":1,"maximum":100}},"additionalProperties":false},
+             "annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}},
+            {"name":"get_trace","description":"Read a sampled APM trace by event_id or trace_id, including spans and linked error events. Large payloads are truncated.",
+             "inputSchema":{"type":"object","properties":{"trace_id":{"type":"string"}},"required":["trace_id"],"additionalProperties":false},
+             "annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}},
+            {"name":"list_releases","description":"List Release Health session metrics (total, errored, crashed, crash-free rate).",
+             "inputSchema":{"type":"object","properties":{"project_id":{"type":"integer","minimum":1},"environment":{"type":"string"},"window_minutes":{"type":"integer","minimum":1,"maximum":43200},"limit":{"type":"integer","minimum":1,"maximum":100}},"additionalProperties":false},
+             "annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}},
+            {"name":"list_monitors","description":"List Cron Monitor check-in statuses and schedules.",
+             "inputSchema":{"type":"object","properties":{"project_id":{"type":"integer","minimum":1},"environment":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":100}},"additionalProperties":false},
              "annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}}
         ]}),
         "tools/call" => {
@@ -94,7 +115,19 @@ pub fn handle(store: &Store, req: &Value) -> Option<Value> {
                         })
                         .transpose()?
                         .unwrap_or(0);
-                    store.issues(limit as usize, offset as usize)
+                    store.issues_filtered(&IssueListQuery {
+                        project_id: args.get("project_id").and_then(Value::as_i64),
+                        status: args
+                            .get("status")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                        category: args
+                            .get("category")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                        limit: limit as usize,
+                        offset: offset as usize,
+                    })
                 }
                 Some("get_issue_context") => {
                     let id = args["issue_id"]
@@ -103,7 +136,14 @@ pub fn handle(store: &Store, req: &Value) -> Option<Value> {
                     let issue = store
                         .issue(id)?
                         .ok_or_else(|| anyhow::anyhow!("Issue not found"))?;
-                    let event = store.event(issue["latest_event_id"].as_str().unwrap())?;
+                    let latest_id = issue["latest_event_id"].as_str().unwrap_or("");
+                    let event = if latest_id.is_empty() {
+                        None
+                    } else if issue["category"] == "performance" {
+                        store.apm_trace(latest_id)?
+                    } else {
+                        store.event(latest_id)?
+                    };
                     Ok(json!({"issue":issue,"event":bounded(event.unwrap_or(Value::Null))}))
                 }
                 Some("get_event") => {
@@ -115,6 +155,120 @@ pub fn handle(store: &Store, req: &Value) -> Option<Value> {
                             .event(id)?
                             .ok_or_else(|| anyhow::anyhow!("Event not found"))?,
                     ))
+                }
+                Some("list_endpoints") => {
+                    let project_id = args.get("project_id").and_then(Value::as_i64).unwrap_or(1);
+                    let environment = args
+                        .get("environment")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    let op_class = args
+                        .get("op_class")
+                        .and_then(Value::as_str)
+                        .unwrap_or("all")
+                        .to_owned();
+                    let window_minutes = args
+                        .get("window_minutes")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(60)
+                        .clamp(1, 43200);
+                    let limit = args
+                        .get("limit")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(20)
+                        .clamp(1, 100) as usize;
+                    let until_ms = now_ms();
+                    let since_ms = until_ms - window_minutes * 60_000;
+                    store.apm_endpoints(&EndpointListQuery {
+                        project_id,
+                        environment,
+                        op_class,
+                        since_ms,
+                        until_ms,
+                        sort: "impact".into(),
+                        limit,
+                    })
+                }
+                Some("get_endpoint_detail") => {
+                    let tx = args["transaction"]
+                        .as_str()
+                        .ok_or_else(|| anyhow::anyhow!("transaction required"))?
+                        .to_owned();
+                    let project_id = args.get("project_id").and_then(Value::as_i64).unwrap_or(1);
+                    let environment = args
+                        .get("environment")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    let window_minutes = args
+                        .get("window_minutes")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(60)
+                        .clamp(1, 43200);
+                    let until_ms = now_ms();
+                    let since_ms = until_ms - window_minutes * 60_000;
+                    store
+                        .apm_endpoint_detail(&EndpointDetailQuery {
+                            project_id,
+                            environment,
+                            transaction_name: tx,
+                            since_ms,
+                            until_ms,
+                        })?
+                        .ok_or_else(|| anyhow::anyhow!("Endpoint not found"))
+                }
+                Some("list_n_plus_one") => {
+                    let project_id = args.get("project_id").and_then(Value::as_i64).unwrap_or(1);
+                    let environment = args.get("environment").and_then(Value::as_str);
+                    let window_minutes = args
+                        .get("window_minutes")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(60)
+                        .clamp(1, 43200);
+                    let limit = args
+                        .get("limit")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(20)
+                        .clamp(1, 100) as usize;
+                    let until_ms = now_ms();
+                    let since_ms = until_ms - window_minutes * 60_000;
+                    store.apm_n_plus_one(project_id, environment, since_ms, until_ms, limit)
+                }
+                Some("get_trace") => {
+                    let id = args["trace_id"]
+                        .as_str()
+                        .ok_or_else(|| anyhow::anyhow!("trace_id required"))?;
+                    Ok(bounded(
+                        store
+                            .apm_trace(id)?
+                            .ok_or_else(|| anyhow::anyhow!("Trace not found"))?,
+                    ))
+                }
+                Some("list_releases") => {
+                    let project_id = args.get("project_id").and_then(Value::as_i64).unwrap_or(1);
+                    let environment = args.get("environment").and_then(Value::as_str);
+                    let window_minutes = args
+                        .get("window_minutes")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(1440)
+                        .clamp(1, 43200);
+                    let limit = args
+                        .get("limit")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(20)
+                        .clamp(1, 100) as usize;
+                    let until_ms = now_ms();
+                    let since_ms = until_ms - window_minutes * 60_000;
+                    store.release_health(project_id, environment, since_ms, until_ms, limit)
+                }
+                Some("list_monitors") => {
+                    let project_id = args.get("project_id").and_then(Value::as_i64).unwrap_or(1);
+                    let environment = args.get("environment").and_then(Value::as_str);
+                    let limit = args
+                        .get("limit")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(20)
+                        .clamp(1, 100) as usize;
+                    store.cron_monitors(project_id, environment, limit)
                 }
                 _ => anyhow::bail!("Unknown tool"),
             })();
@@ -130,6 +284,13 @@ pub fn handle(store: &Store, req: &Value) -> Option<Value> {
         _ => return Some(error(id, -32601, "Method not found")),
     };
     Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 fn bounded(event: Value) -> Value {
@@ -199,7 +360,7 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .len(),
-            4
+            10
         );
         for (name, args) in [
             ("get_ingestion_status", json!({})),
@@ -238,5 +399,115 @@ mod tests {
         let payload = bounded(json!({"event_id":"id","message":"界".repeat(10000)}));
         assert_eq!(payload["truncated"], true);
         assert!(payload["json_preview"].as_str().unwrap().len() <= 24000);
+    }
+
+    #[test]
+    fn apm_tools_expose_endpoints_n_plus_one_and_traces() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        let now_ms = now_ms();
+        let minute = now_ms.div_euclid(60_000);
+        let mut hist = oxi_ingest::apm::LatencyHistogram::default();
+        hist.record_us(42_000);
+        let raw_tx = json!({"event_id":"11111111111141118111111111111111","transaction":"OrdersController#show","spans":[]}).to_string();
+        store
+            .flush_apm_batch(&oxi_catalog::apm::ApmFlushBatch {
+                rollups: vec![oxi_catalog::apm::ApmRollupDelta {
+                    project_id: 1,
+                    environment: "production".into(),
+                    transaction_name: "OrdersController#show".into(),
+                    op: "http.server".into(),
+                    platform: "ruby".into(),
+                    bucket_minute: minute,
+                    count: 1,
+                    error_count: 0,
+                    n_plus_one_count: 1,
+                    sum_duration_us: 42_000,
+                    sum_db_us: 20_000,
+                    sum_view_us: 10_000,
+                    sum_cache_us: 0,
+                    sum_http_us: 0,
+                    sum_app_us: 12_000,
+                    sum_allocations: 100,
+                    histogram: hist,
+                }],
+                sql_rollups: vec![oxi_catalog::apm::ApmSqlRollupDelta {
+                    project_id: 1,
+                    environment: "production".into(),
+                    transaction_name: "OrdersController#show".into(),
+                    sql_fingerprint: "abcd1234abcd1234".into(),
+                    bucket_minute: minute,
+                    sample_sql: "SELECT * FROM items WHERE id = ?".into(),
+                    source_location: Some("app/controllers/orders_controller.rb:8".into()),
+                    exec_count: 10,
+                    tx_count: 1,
+                    n_plus_one_tx_count: 1,
+                    sum_duration_us: 20_000,
+                }],
+                traces: vec![oxi_catalog::apm::ApmTraceRecord {
+                    event_id: "11111111111141118111111111111111".into(),
+                    project_id: 1,
+                    trace_id: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()),
+                    transaction_name: "OrdersController#show".into(),
+                    environment: "production".into(),
+                    release_name: None,
+                    platform: "ruby".into(),
+                    op: "http.server".into(),
+                    status: "ok".into(),
+                    timestamp_ms: now_ms,
+                    duration_us: 42_000,
+                    db_us: 20_000,
+                    view_us: 10_000,
+                    cache_us: 0,
+                    http_us: 0,
+                    app_us: 12_000,
+                    span_count: 10,
+                    has_n_plus_one: true,
+                    sample_reason: "n_plus_one".into(),
+                    payload_zstd: zstd::bulk::compress(raw_tx.as_bytes(), 1).unwrap(),
+                }],
+                client_reports: vec![],
+                sessions: vec![],
+                check_ins: vec![],
+            })
+            .unwrap();
+        let call = |name, args| {
+            handle(
+                &store,
+                &json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}}),
+            )
+            .unwrap()
+        };
+        for (name, args) in [
+            ("list_endpoints", json!({})),
+            (
+                "get_endpoint_detail",
+                json!({"transaction":"OrdersController#show"}),
+            ),
+            ("list_n_plus_one", json!({})),
+            (
+                "get_trace",
+                json!({"trace_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}),
+            ),
+            ("list_releases", json!({})),
+            ("list_monitors", json!({})),
+        ] {
+            let reply = call(name, args);
+            assert_eq!(reply["result"]["isError"], false, "{name}: {reply}");
+        }
+        let perf_issues = call("list_issues", json!({"category": "performance"}));
+        let perf_data: Value = serde_json::from_str(
+            perf_issues["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        let perf_id = perf_data["items"][0]["id"].as_str().unwrap();
+        let perf_ctx = call("get_issue_context", json!({"issue_id": perf_id}));
+        assert_eq!(perf_ctx["result"]["isError"], false);
+        assert_eq!(
+            call("get_trace", json!({"trace_id":"missing"}))["result"]["isError"],
+            true
+        );
     }
 }

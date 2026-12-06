@@ -66,6 +66,30 @@ fn cli_config_queries_and_stdio_protocol() {
     let stats: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(stats["pending_events"], 0);
     assert_eq!(stats["indexed_events"], 1);
+
+    let out = command(dir.path(), 8080)
+        .args(["project-create", "rails-app", "--name", "Rails App"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let created: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(created["project"]["id"], 2);
+    assert!(
+        created["dsn"]
+            .as_str()
+            .unwrap()
+            .ends_with("@localhost:8080/2")
+    );
+
+    let out = command(dir.path(), 8080).arg("projects").output().unwrap();
+    assert!(out.status.success());
+    let projs: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(projs["items"].as_array().unwrap().len(), 2);
+
+    let out = command(dir.path(), 8080).arg("endpoints").output().unwrap();
+    assert!(out.status.success());
+    let eps: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(eps["items"].is_array());
     let mut child = command(dir.path(), 8080)
         .arg("mcp")
         .stdin(Stdio::piped())
@@ -103,6 +127,8 @@ fn agent_errors_are_json_and_queries_do_not_initialize_missing_storage() {
         vec!["event", "missing"],
         vec!["mcp"],
         vec!["queue"],
+        vec!["projects"],
+        vec!["endpoints"],
     ] {
         assert_json_error(
             command(&dir, 8080).args(args).output().unwrap(),
@@ -123,6 +149,9 @@ fn agent_errors_are_json_and_queries_do_not_initialize_missing_storage() {
         vec!["serve", "--index-batch-bytes", "invalid"],
         vec!["serve", "--index-catch-up", "invalid"],
         vec!["serve", "--index-catch-up"],
+        vec!["serve", "--http-slots", "0"],
+        vec!["serve", "--decode-slots", "0"],
+        vec!["serve", "--apm-flush-ms", "10"],
     ] {
         assert_json_error(
             command(&dir, 8080).args(args).output().unwrap(),

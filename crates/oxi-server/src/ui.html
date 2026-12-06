@@ -1,0 +1,433 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Oxiscope — OTel + Sentry Observability</title>
+<style>
+  :root {
+    --bg: #0f1117; --surface: #171a23; --surface2: #1f2430; --border: #2a3140;
+    --text: #e6ebf5; --muted: #8f9bb3; --accent: #5b8cff; --danger: #ff5c77;
+    --warn: #ffb020; --ok: #2ecc71;
+    --db: #5b8cff; --view: #a66bff; --cache: #2ec4b6; --http: #ff9f43; --app: #636e82;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); font-size: 14px; }
+  header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 24px; background: var(--surface); border-bottom: 1px solid var(--border); }
+  .brand { font-weight: 700; font-size: 16px; display: flex; align-items: center; gap: 10px; }
+  .badge { font-size: 11px; padding: 2px 7px; border-radius: 999px; background: rgba(91,140,255,.15); color: var(--accent); border: 1px solid rgba(91,140,255,.3); }
+  .badge.n1 { background: rgba(255,176,32,.15); color: var(--warn); border-color: rgba(255,176,32,.35); }
+  .badge.err { background: rgba(255,92,119,.15); color: var(--danger); border-color: rgba(255,92,119,.35); }
+  .badge.ok { background: rgba(46,204,113,.15); color: var(--ok); border-color: rgba(46,204,113,.35); }
+  .controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  select, input, button { background: var(--surface2); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 6px 10px; font-size: 13px; }
+  button { cursor: pointer; }
+  button.sm { padding: 3px 8px; font-size: 12px; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+  nav { display: flex; flex-wrap: wrap; gap: 4px; padding: 0 24px; background: var(--surface); border-bottom: 1px solid var(--border); }
+  nav button { background: transparent; border: none; border-bottom: 2px solid transparent; border-radius: 0; padding: 12px 14px; color: var(--muted); font-weight: 600; }
+  nav button.active { color: var(--text); border-bottom-color: var(--accent); }
+  main { max-width: 1380px; margin: 0 auto; padding: 20px 24px; }
+  .card { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 16px; margin-bottom: 16px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; margin-bottom: 16px; }
+  .kpi { background: var(--surface2); border: 1px solid var(--border); border-radius: 8px; padding: 12px; }
+  .kpi .label { color: var(--muted); font-size: 12px; }
+  .kpi .val { font-size: 20px; font-weight: 700; margin-top: 4px; }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid var(--border); vertical-align: middle; }
+  th { color: var(--muted); font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: .04em; }
+  tr.click:hover { background: rgba(255,255,255,.03); cursor: pointer; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
+  .bar { display: flex; height: 10px; width: 140px; border-radius: 4px; overflow: hidden; background: var(--surface2); }
+  .seg-db { background: var(--db); } .seg-view { background: var(--view); }
+  .seg-cache { background: var(--cache); } .seg-http { background: var(--http); } .seg-app { background: var(--app); }
+  .legend { display: flex; flex-wrap: wrap; gap: 14px; font-size: 12px; color: var(--muted); margin-bottom: 10px; }
+  .dot { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 5px; vertical-align: middle; }
+  .row-flex { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  @media (max-width: 900px) { .row-flex { grid-template-columns: 1fr; } }
+  .wf-row { display: grid; grid-template-columns: 280px 1fr 70px; gap: 10px; align-items: center; padding: 4px 0; border-bottom: 1px solid rgba(255,255,255,.04); }
+  .wf-track { position: relative; height: 14px; background: var(--surface2); border-radius: 3px; }
+  .wf-fill { position: absolute; top: 1px; height: 12px; border-radius: 2px; min-width: 2px; }
+  .hidden { display: none; }
+  .muted { color: var(--muted); }
+  pre { background: var(--surface2); padding: 12px; border-radius: 8px; overflow: auto; max-height: 360px; font-size: 12px; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">Oxiscope <span class="badge">Apache-2.0</span> <span class="badge">OTel + Sentry APM</span></div>
+  <div class="controls">
+    <select id="projectSel"></select>
+    <select id="windowSel">
+      <option value="15">Last 15m</option>
+      <option value="60" selected>Last 1h</option>
+      <option value="360">Last 6h</option>
+      <option value="1440">Last 24h</option>
+      <option value="10080">Last 7d</option>
+    </select>
+    <select id="opSel">
+      <option value="all">All Traffic</option>
+      <option value="web">Web Requests</option>
+      <option value="browser">Browser / Frontend</option>
+      <option value="job">Background Jobs</option>
+    </select>
+    <input id="envInput" placeholder="env (all)" style="width:110px">
+    <button id="refreshBtn" class="primary">Refresh</button>
+    <button id="tokenBtn">API Token</button>
+  </div>
+</header>
+<nav>
+  <button class="active" data-tab="endpoints">Endpoints (Impact)</button>
+  <button data-tab="n1">N+1 Offenders</button>
+  <button data-tab="issues">Issues (Error + Perf)</button>
+  <button data-tab="releases">Releases</button>
+  <button data-tab="monitors">Cron Monitors</button>
+</nav>
+<main>
+  <div id="authGate" class="card hidden">
+    <h3>API Read Token Required</h3>
+    <p class="muted">Run <code>oxiscope config</code> on your server and paste <code>api_token</code> here (stored only in this browser tab's sessionStorage).</p>
+    <div style="display:flex;gap:8px;max-width:520px">
+      <input id="tokenInput" type="password" placeholder="Paste api_token..." style="flex:1">
+      <button id="saveTokenBtn" class="primary">Connect</button>
+    </div>
+    <p id="authErr" style="color:var(--danger)"></p>
+  </div>
+
+  <section id="tab-endpoints">
+    <div class="card">
+      <div class="legend">
+        <span><i class="dot seg-db"></i>SQL / DB</span>
+        <span><i class="dot seg-view"></i>View / UI</span>
+        <span><i class="dot seg-cache"></i>Cache</span>
+        <span><i class="dot seg-http"></i>HTTP Client</span>
+        <span><i class="dot seg-app"></i>App / Self Time</span>
+      </div>
+      <table>
+        <thead>
+          <tr><th>Endpoint</th><th>RPM</th><th>Count</th><th>p50</th><th>p95</th><th>Apdex</th><th>Misery</th><th>Breakdown</th><th>Errors</th><th>N+1</th><th>Impact</th></tr>
+        </thead>
+        <tbody id="endpointsBody"></tbody>
+      </table>
+    </div>
+    <div id="endpointDetail" class="hidden"></div>
+    <div id="traceDetail" class="hidden"></div>
+  </section>
+
+  <section id="tab-n1" class="hidden">
+    <div class="card">
+      <h3>Top N+1 SQL Offenders</h3>
+      <table>
+        <thead><tr><th>Endpoint</th><th>Avg Calls/Req</th><th>N+1 Requests</th><th>Total SQL Time</th><th>Normalized Query &amp; Source</th></tr></thead>
+        <tbody id="n1Body"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section id="tab-issues" class="hidden">
+    <div class="card">
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:12px">
+        <h3 style="margin:0">Unified Issues (Error &amp; Performance)</h3>
+        <div class="controls">
+          <select id="issueCatSel">
+            <option value="">All Categories</option>
+            <option value="error">Error</option>
+            <option value="performance">Performance</option>
+          </select>
+          <select id="issueStatusSel">
+            <option value="unresolved" selected>Unresolved</option>
+            <option value="resolved">Resolved</option>
+            <option value="ignored">Ignored</option>
+            <option value="">All Statuses</option>
+          </select>
+        </div>
+      </div>
+      <table>
+        <thead><tr><th>Issue</th><th>Category</th><th>Status</th><th>Count</th><th>Last Seen</th><th>Actions</th></tr></thead>
+        <tbody id="issuesBody"></tbody>
+      </table>
+    </div>
+    <div id="eventDetail" class="hidden"></div>
+  </section>
+
+  <section id="tab-releases" class="hidden">
+    <div class="card">
+      <h3>Release Health (Sessions)</h3>
+      <table>
+        <thead><tr><th>Release</th><th>Env</th><th>Total Sessions</th><th>Errored</th><th>Crashed</th><th>Abnormal</th><th>Crash-Free Rate</th></tr></thead>
+        <tbody id="releasesBody"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section id="tab-monitors" class="hidden">
+    <div class="card">
+      <h3>Cron Monitors</h3>
+      <table>
+        <thead><tr><th>Monitor</th><th>Env</th><th>Schedule</th><th>Last Status</th><th>Last Duration</th><th>OK / Error</th><th>Last Check-In</th></tr></thead>
+        <tbody id="monitorsBody"></tbody>
+      </table>
+    </div>
+  </section>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+let token = sessionStorage.getItem('oxiscope_api_token') || '';
+let currentTab = 'endpoints';
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+async function api(path, opts = {}) {
+  const res = await fetch(path, { ...opts, headers: { 'Authorization': 'Bearer ' + token, ...(opts.headers || {}) } });
+  if (res.status === 401) {
+    $('authGate').classList.remove('hidden');
+    throw new Error('Unauthorized');
+  }
+  if (!res.ok) throw new Error(await res.text());
+  return res.json();
+}
+function timeRange() {
+  const mins = Number($('windowSel').value || 60);
+  const until = Date.now();
+  return { since: until - mins * 60000, until };
+}
+function stackedBar(b) {
+  const tot = Math.max(0.01, (b.db||0)+(b.view||0)+(b.cache||0)+(b.http||0)+(b.app||0));
+  const pct = v => ((v||0)/tot*100).toFixed(1) + '%';
+  return `<div class="bar" title="DB ${b.db}ms | View ${b.view}ms | Cache ${b.cache}ms | HTTP ${b.http}ms | App ${b.app}ms">
+    <div class="seg-db" style="width:${pct(b.db)}"></div>
+    <div class="seg-view" style="width:${pct(b.view)}"></div>
+    <div class="seg-cache" style="width:${pct(b.cache)}"></div>
+    <div class="seg-http" style="width:${pct(b.http)}"></div>
+    <div class="seg-app" style="width:${pct(b.app)}"></div>
+  </div>`;
+}
+function histSvg(buckets) {
+  if (!buckets || !buckets.length) return '<div class="muted">No histogram data</div>';
+  const maxC = Math.max(...buckets.map(b => b.count), 1);
+  const w = 480, h = 110, bw = Math.max(4, Math.floor((w - 10) / buckets.length) - 2);
+  const bars = buckets.map((b, i) => {
+    const bh = Math.max(2, Math.round((b.count / maxC) * (h - 24)));
+    const x = 4 + i * (bw + 2), y = h - 18 - bh;
+    return `<rect x="${x}" y="${y}" width="${bw}" height="${bh}" fill="#5b8cff"><title>${b.min_ms}–${b.max_ms ?? '∞'} ms: ${b.count}</title></rect>`;
+  }).join('');
+  return `<svg viewBox="0 0 ${w} ${h}" style="width:100%;max-height:130px">${bars}
+    <text x="4" y="${h-3}" fill="#8f9bb3" font-size="10">${buckets[0].min_ms} ms</text>
+    <text x="${w-75}" y="${h-3}" fill="#8f9bb3" font-size="10">${buckets[buckets.length-1].max_ms ?? '30000+'} ms</text>
+  </svg>`;
+}
+async function loadProjects() {
+  const data = await api('/api/v1/projects');
+  const sel = $('projectSel');
+  const prev = sel.value || '1';
+  sel.innerHTML = data.items.map(p => `<option value="${p.id}">${p.id}: ${esc(p.slug)}</option>`).join('');
+  if ([...sel.options].some(o => o.value === prev)) sel.value = prev;
+}
+async function loadEndpoints() {
+  const { since, until } = timeRange();
+  const env = $('envInput').value.trim();
+  const qs = new URLSearchParams({
+    project_id: $('projectSel').value || '1', op_class: $('opSel').value,
+    since_ms: since, until_ms: until, sort: 'impact', limit: '50'
+  });
+  if (env) qs.set('environment', env);
+  const data = await api('/api/v1/apm/endpoints?' + qs);
+  $('endpointsBody').innerHTML = data.items.map(r => `
+    <tr class="click" data-tx="${esc(r.transaction)}">
+      <td><div class="mono" style="font-weight:600">${esc(r.transaction)}</div><div class="muted" style="font-size:11px"><span class="badge">${esc(r.platform||'unknown')}</span> ${esc(r.op)} (${r.total_time_pct}% time)</div></td>
+      <td>${r.rpm}</td><td>${r.count}</td><td>${r.p50_ms} ms</td><td>${r.p95_ms} ms</td>
+      <td>${(r.apdex ?? 1).toFixed(2)}</td>
+      <td>${((r.user_misery ?? 0)*100).toFixed(1)}%</td>
+      <td>${stackedBar(r.breakdown_ms)}</td>
+      <td>${r.error_count ? `<span class="badge err">${r.error_count}</span>` : '0'}</td>
+      <td>${r.n_plus_one_count ? `<span class="badge n1">${r.n_plus_one_count}</span>` : '0'}</td>
+      <td><strong>${r.impact_score}</strong></td>
+    </tr>`).join('') || '<tr><td colspan="11" class="muted">No transactions in selected window.</td></tr>';
+  document.querySelectorAll('#endpointsBody tr.click').forEach(tr => {
+    tr.onclick = () => loadEndpointDetail(tr.dataset.tx);
+  });
+}
+async function loadEndpointDetail(txName) {
+  const { since, until } = timeRange();
+  const env = $('envInput').value.trim();
+  const qs = new URLSearchParams({ project_id: $('projectSel').value || '1', transaction: txName, since_ms: since, until_ms: until });
+  if (env) qs.set('environment', env);
+  const d = await api('/api/v1/apm/endpoints/detail?' + qs);
+  const el = $('endpointDetail');
+  el.classList.remove('hidden');
+  el.innerHTML = `<div class="card">
+    <div style="display:flex;justify-content:space-between;align-items:center">
+      <h3 class="mono" style="margin:0">${esc(d.transaction)} <span class="badge">${esc(d.platform||'unknown')}</span></h3>
+      <button onclick="document.getElementById('endpointDetail').classList.add('hidden')">Close</button>
+    </div>
+    <div class="grid" style="margin-top:12px">
+      <div class="kpi"><div class="label">Requests / Apdex</div><div class="val">${d.count} / ${(d.apdex??1).toFixed(2)}</div></div>
+      <div class="kpi"><div class="label">p50 / p95 / p99</div><div class="val">${d.p50_ms} / ${d.p95_ms} / ${d.p99_ms} ms</div></div>
+      <div class="kpi"><div class="label">DB / View / App</div><div class="val">${d.breakdown_ms.db} / ${d.breakdown_ms.view} / ${d.breakdown_ms.app} ms</div></div>
+      <div class="kpi"><div class="label">User Misery</div><div class="val">${((d.user_misery??0)*100).toFixed(1)}%</div></div>
+    </div>
+    <div class="row-flex">
+      <div><h4>Latency Distribution</h4>${histSvg(d.histogram)}</div>
+      <div><h4>Recent Exemplar Traces</h4>
+        <table><thead><tr><th>Reason</th><th>Duration</th><th>Spans</th><th>Status</th></tr></thead><tbody>
+        ${d.traces.map(t => `<tr class="click" data-ev="${esc(t.event_id)}">
+          <td><span class="badge ${t.sample_reason==='error'?'err':t.sample_reason==='n_plus_one'?'n1':''}">${esc(t.sample_reason)}</span></td>
+          <td>${t.duration_ms} ms</td><td>${t.span_count}</td><td>${esc(t.status)}</td>
+        </tr>`).join('')}
+        </tbody></table>
+      </div>
+    </div>
+    <h4>Aggregated SQL Queries</h4>
+    <table><thead><tr><th>Calls/Req</th><th>Total ms</th><th>Avg ms</th><th>Normalized SQL &amp; Source</th></tr></thead><tbody>
+      ${d.sql_queries.map(s => `<tr>
+        <td>${s.avg_calls_per_tx}x ${s.is_n_plus_one ? '<span class="badge n1">N+1</span>' : ''}</td>
+        <td>${s.total_ms}</td><td>${s.avg_ms}</td>
+        <td><div class="mono">${esc(s.sample_sql)}</div>${s.source_location ? `<div class="muted mono">${esc(s.source_location)}</div>` : ''}</td>
+      </tr>`).join('') || '<tr><td colspan="4" class="muted">No SQL spans recorded.</td></tr>'}
+    </tbody></table>
+  </div>`;
+  el.querySelectorAll('tr[data-ev]').forEach(tr => tr.onclick = () => loadTrace(tr.dataset.ev));
+}
+async function loadTrace(id) {
+  const t = await api('/api/v1/apm/traces/' + encodeURIComponent(id));
+  const p = t.payload || {};
+  const spans = Array.isArray(p.spans) ? p.spans : [];
+  const txStart = Number(p.start_timestamp || 0);
+  const txEnd = Number(p.timestamp || txStart + 0.001);
+  const txDur = Math.max(0.0001, txEnd - txStart);
+  const colorFor = op => !op ? '#636e82' : (op.startsWith('db')||op.startsWith('redis')) ? '#5b8cff' : op.startsWith('cache') ? '#2ec4b6' : (op.startsWith('http.client')||op.startsWith('fetch')) ? '#ff9f43' : (op.startsWith('template')||op.startsWith('view')||op.startsWith('ui.render')||op.startsWith('rsc.')||op.startsWith('nextjs.')) ? '#a66bff' : '#636e82';
+  const rows = spans.slice(0, 150).map(s => {
+    const ss = Number(s.start_timestamp || txStart), se = Number(s.timestamp || ss);
+    const left = Math.max(0, Math.min(100, ((ss - txStart) / txDur) * 100));
+    const width = Math.max(0.5, Math.min(100 - left, ((se - ss) / txDur) * 100));
+    const durMs = ((se - ss) * 1000).toFixed(2);
+    return `<div class="wf-row">
+      <div class="mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(s.description||'')}"><strong>${esc(s.op||'span')}</strong> ${esc(s.description||'')}</div>
+      <div class="wf-track"><div class="wf-fill" style="left:${left}%;width:${width}%;background:${colorFor(s.op)}"></div></div>
+      <div class="mono" style="text-align:right">${durMs} ms</div>
+    </div>`;
+  }).join('');
+  const errs = (t.linked_errors || []).map(e => `<div class="badge err" style="margin-right:8px">Error: ${esc(e.title)} (${esc(e.event_id)})</div>`).join('');
+  const el = $('traceDetail');
+  el.classList.remove('hidden');
+  el.innerHTML = `<div class="card">
+    <div style="display:flex;justify-content:space-between;align-items:center">
+      <div><strong class="mono">${esc(t.transaction)}</strong> <span class="badge">${esc(t.platform||'unknown')}</span> <span class="muted mono">trace_id=${esc(t.trace_id||'—')}</span></div>
+      <button onclick="document.getElementById('traceDetail').classList.add('hidden')">Close</button>
+    </div>
+    ${errs ? `<div style="margin:10px 0">${errs}</div>` : ''}
+    <div style="margin-top:10px">${rows || '<div class="muted">No child spans captured.</div>'}</div>
+  </div>`;
+}
+async function loadN1() {
+  const { since, until } = timeRange();
+  const env = $('envInput').value.trim();
+  const qs = new URLSearchParams({ project_id: $('projectSel').value || '1', since_ms: since, until_ms: until, limit: '50' });
+  if (env) qs.set('environment', env);
+  const data = await api('/api/v1/apm/n-plus-one?' + qs);
+  $('n1Body').innerHTML = data.items.map(s => `<tr>
+    <td class="mono">${esc(s.transaction)}</td>
+    <td><span class="badge n1">${s.avg_calls_per_tx}x</span></td>
+    <td>${s.n_plus_one_tx_count}</td>
+    <td>${s.total_ms} ms</td>
+    <td><div class="mono">${esc(s.sample_sql)}</div>${s.source_location ? `<div class="muted mono">${esc(s.source_location)}</div>` : ''}</td>
+  </tr>`).join('') || '<tr><td colspan="5" class="muted">No N+1 queries detected.</td></tr>';
+}
+async function setIssueStatus(id, status) {
+  await api('/api/v1/issues/' + encodeURIComponent(id), {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ status })
+  });
+  await loadIssues();
+}
+async function loadIssues() {
+  const qs = new URLSearchParams({ limit: '50', offset: '0', project_id: $('projectSel').value || '1' });
+  const cat = $('issueCatSel').value;
+  const st = $('issueStatusSel').value;
+  if (cat) qs.set('category', cat);
+  if (st) qs.set('status', st);
+  const data = await api('/api/v1/issues?' + qs);
+  $('issuesBody').innerHTML = data.items.map(i => `<tr class="click" data-id="${esc(i.latest_event_id)}" data-cat="${esc(i.category)}">
+    <td><strong>${esc(i.title)}</strong>${i.culprit?`<div class="muted mono">${esc(i.culprit)}</div>`:''}</td>
+    <td><span class="badge ${i.category==='performance'?'n1':'err'}">${esc(i.category||'error')}</span> <span class="badge">${esc(i.platform||'unknown')}</span></td>
+    <td><span class="badge ${i.status==='resolved'?'ok':''}">${esc(i.status||'unresolved')}</span>${i.regression_count?` <span class="badge err">regressed x${i.regression_count}</span>`:''}</td>
+    <td>${i.count}</td>
+    <td class="muted">${new Date(i.last_seen).toISOString()}</td>
+    <td onclick="event.stopPropagation()">
+      ${i.status!=='resolved'?`<button class="sm" onclick="setIssueStatus('${esc(i.id)}','resolved')">Resolve</button>`:''}
+      ${i.status!=='ignored'?`<button class="sm" onclick="setIssueStatus('${esc(i.id)}','ignored')">Ignore</button>`:''}
+      ${i.status!=='unresolved'?`<button class="sm" onclick="setIssueStatus('${esc(i.id)}','unresolved')">Reopen</button>`:''}
+    </td>
+  </tr>`).join('') || '<tr><td colspan="6" class="muted">No matching issues recorded.</td></tr>';
+  document.querySelectorAll('#issuesBody tr.click').forEach(tr => tr.onclick = async () => {
+    if (!tr.dataset.id) return;
+    const path = tr.dataset.cat === 'performance' ? '/api/v1/apm/traces/' : '/api/v1/events/';
+    const ev = await api(path + encodeURIComponent(tr.dataset.id));
+    $('eventDetail').classList.remove('hidden');
+    $('eventDetail').innerHTML = `<div class="card"><div style="display:flex;justify-content:space-between"><strong>Sample ${esc(ev.event_id)}</strong><button onclick="document.getElementById('eventDetail').classList.add('hidden')">Close</button></div><pre>${esc(JSON.stringify(ev, null, 2))}</pre></div>`;
+  });
+}
+async function loadReleases() {
+  const { since, until } = timeRange();
+  const qs = new URLSearchParams({ project_id: $('projectSel').value || '1', since_ms: since, until_ms: until, limit: '50' });
+  const env = $('envInput').value.trim();
+  if (env) qs.set('environment', env);
+  const data = await api('/api/v1/releases?' + qs);
+  $('releasesBody').innerHTML = data.items.map(r => `<tr>
+    <td class="mono"><strong>${esc(r.release)}</strong></td>
+    <td>${esc(r.environment)}</td>
+    <td>${r.total_sessions}</td>
+    <td>${r.errored_sessions}</td>
+    <td>${r.crashed_sessions}</td>
+    <td>${r.abnormal_sessions}</td>
+    <td><span class="badge ${r.crash_free_rate>=0.99?'ok':'err'}">${(r.crash_free_rate*100).toFixed(2)}%</span></td>
+  </tr>`).join('') || '<tr><td colspan="7" class="muted">No sessions recorded.</td></tr>';
+}
+async function loadMonitors() {
+  const qs = new URLSearchParams({ project_id: $('projectSel').value || '1', limit: '50' });
+  const env = $('envInput').value.trim();
+  if (env) qs.set('environment', env);
+  const data = await api('/api/v1/monitors?' + qs);
+  $('monitorsBody').innerHTML = data.items.map(m => `<tr>
+    <td class="mono"><strong>${esc(m.monitor_slug)}</strong></td>
+    <td>${esc(m.environment)}</td>
+    <td class="mono">${esc(m.schedule_value || m.schedule_type || '—')}</td>
+    <td><span class="badge ${m.last_status==='ok'?'ok':m.last_status==='in_progress'?'n1':'err'}">${esc(m.last_status)}</span></td>
+    <td>${m.last_duration_ms != null ? m.last_duration_ms.toFixed(1) + ' ms' : '—'}</td>
+    <td>${m.ok_count} / ${m.error_count}</td>
+    <td class="muted">${new Date(m.last_checkin_ms).toISOString()}</td>
+  </tr>`).join('') || '<tr><td colspan="7" class="muted">No cron check-ins recorded.</td></tr>';
+}
+async function refresh() {
+  if (!token) { $('authGate').classList.remove('hidden'); return; }
+  $('authGate').classList.add('hidden');
+  await loadProjects();
+  if (currentTab === 'endpoints') await loadEndpoints();
+  else if (currentTab === 'n1') await loadN1();
+  else if (currentTab === 'issues') await loadIssues();
+  else if (currentTab === 'releases') await loadReleases();
+  else await loadMonitors();
+}
+document.querySelectorAll('nav button').forEach(b => b.onclick = () => {
+  document.querySelectorAll('nav button').forEach(x => x.classList.remove('active'));
+  b.classList.add('active');
+  currentTab = b.dataset.tab;
+  ['endpoints', 'n1', 'issues', 'releases', 'monitors'].forEach(t => $('tab-' + t).classList.toggle('hidden', t !== currentTab));
+  refresh();
+});
+$('issueCatSel').onchange = () => loadIssues();
+$('issueStatusSel').onchange = () => loadIssues();
+$('refreshBtn').onclick = refresh;
+$('tokenBtn').onclick = () => $('authGate').classList.toggle('hidden');
+$('saveTokenBtn').onclick = async () => {
+  token = $('tokenInput').value.trim();
+  sessionStorage.setItem('oxiscope_api_token', token);
+  $('authErr').textContent = '';
+  try { await refresh(); } catch (e) { $('authErr').textContent = e.message; }
+};
+refresh().catch(() => {});
+</script>
+</body>
+</html>

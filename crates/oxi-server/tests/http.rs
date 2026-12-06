@@ -434,3 +434,772 @@ async fn acknowledged_event_survives_restart_before_indexing() {
     assert_eq!(event["event_id"], id);
     assert_eq!(event["message"], "durable before indexing");
 }
+
+#[tokio::test]
+async fn sentry_apm_transactions_n_plus_one_projects_store_ui_and_trace_linking() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let keys = store.credentials().unwrap();
+    let app = oxi_server::router(oxi_server::App::new(store).unwrap());
+
+    // UI endpoint serves HTML
+    let ui = app
+        .clone()
+        .oneshot(Request::get("/ui").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(ui.status(), StatusCode::OK);
+    assert!(
+        ui.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .contains("text/html")
+    );
+
+    // Create project 2 via API
+    let created = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/projects")
+                .header("authorization", format!("Bearer {}", keys.api_token))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"slug":"rails-shop","name":"Rails Shop","base_url":"http://localhost:8080"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created_json: Value =
+        serde_json::from_slice(&to_bytes(created.into_body(), 10000).await.unwrap()).unwrap();
+    let p2_key = created_json["project"]["ingest_key"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(created_json["dsn"].as_str().unwrap().ends_with("/2"));
+
+    // Legacy /store/ endpoint with Authorization: Sentry header
+    let store_res = app
+        .clone()
+        .oneshot(
+            Request::post("/api/2/store/")
+                .header(
+                    "authorization",
+                    format!("Sentry sentry_version=7, sentry_secret=ignored, sentry_key={p2_key}"),
+                )
+                .body(Body::from(
+                    json!({
+                        "event_id": "44444444444444448444444444444444",
+                        "message": "CheckoutGatewayError: timeout",
+                        "contexts": {"trace": {"trace_id": "1234567890abcdef1234567890abcdef"}}
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(store_res.status(), StatusCode::OK);
+
+    // Transaction envelope without trailing slash + N+1 spans + shared trace_id
+    let mut spans = Vec::new();
+    let now_s = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64();
+    for i in 0..6 {
+        let s = now_s - 0.100 + (i as f64) * 0.010;
+        spans.push(json!({
+            "op": "db.sql.active_record",
+            "description": format!("SELECT \"products\".* FROM \"products\" WHERE \"products\".\"id\" = {}", i + 1),
+            "start_timestamp": s,
+            "timestamp": s + 0.005,
+            "data": {"filepath": "app/controllers/orders_controller.rb", "lineno": 22}
+        }));
+    }
+    let tx_id = "55555555555545558555555555555555";
+    let env_body = format!(
+        "{{\"event_id\":\"{tx_id}\"}}\n{{\"type\":\"transaction\"}}\n{}",
+        json!({
+            "event_id": tx_id,
+            "type": "transaction",
+            "transaction": "OrdersController#show",
+            "environment": "production",
+            "start_timestamp": now_s - 0.100,
+            "timestamp": now_s,
+            "contexts": {
+                "trace": {
+                    "trace_id": "1234567890abcdef1234567890abcdef",
+                    "op": "http.server",
+                    "status": "internal_error"
+                }
+            },
+            "spans": spans
+        })
+    );
+    let tx_res = app
+        .clone()
+        .oneshot(
+            Request::post("/api/2/envelope")
+                .header(
+                    "x-sentry-auth",
+                    format!("Sentry sentry_key={p2_key}, sentry_version=7"),
+                )
+                .body(Body::from(env_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(tx_res.status(), StatusCode::OK);
+    let tx_ack: Value =
+        serde_json::from_slice(&to_bytes(tx_res.into_body(), 10000).await.unwrap()).unwrap();
+    assert_eq!(tx_ack["transactions_accepted"], 1);
+
+    wait_for_indexing(&app, &keys.api_token).await;
+    let flush_res = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/apm/flush")
+                .header("authorization", format!("Bearer {}", keys.api_token))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(flush_res.status(), StatusCode::OK);
+
+    let endpoints = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/apm/endpoints?project_id=2")
+                .header("authorization", format!("Bearer {}", keys.api_token))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(endpoints.status(), StatusCode::OK);
+    let endpoints_json: Value =
+        serde_json::from_slice(&to_bytes(endpoints.into_body(), 20000).await.unwrap()).unwrap();
+    assert_eq!(
+        endpoints_json["items"][0]["transaction"],
+        "OrdersController#show"
+    );
+    assert_eq!(endpoints_json["items"][0]["n_plus_one_count"], 1);
+
+    let detail = app
+        .clone()
+        .oneshot(
+            Request::get(
+                "/api/v1/apm/endpoints/detail?project_id=2&transaction=OrdersController%23show",
+            )
+            .header("authorization", format!("Bearer {}", keys.api_token))
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(detail.status(), StatusCode::OK);
+
+    let n1 = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/apm/n-plus-one?project_id=2")
+                .header("authorization", format!("Bearer {}", keys.api_token))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let n1_json: Value =
+        serde_json::from_slice(&to_bytes(n1.into_body(), 20000).await.unwrap()).unwrap();
+    assert_eq!(n1_json["items"][0]["n_plus_one_tx_count"], 1);
+
+    let trace = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/api/v1/apm/traces/{tx_id}"))
+                .header("authorization", format!("Bearer {}", keys.api_token))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(trace.status(), StatusCode::OK);
+    let trace_json: Value =
+        serde_json::from_slice(&to_bytes(trace.into_body(), 65536).await.unwrap()).unwrap();
+    assert_eq!(trace_json["linked_errors"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        trace_json["linked_errors"][0]["title"],
+        "CheckoutGatewayError: timeout"
+    );
+}
+
+#[tokio::test]
+async fn apm_overload_returns_429_rate_limits_while_errors_still_succeed() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let keys = store.credentials().unwrap();
+    let app = oxi_server::router(
+        oxi_server::App::with_configs(
+            store,
+            oxi_server::IngestConfig::default(),
+            oxi_server::ApmConfig {
+                max_active_endpoints: 16,
+                flush_interval: std::time::Duration::from_secs(60),
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
+
+    // Fill APM map up to hard cap (16 * 4 = 64 unique keys: unique environment/tx pairs)
+    for i in 0..64 {
+        let env = format!(
+            "{{}}\n{{\"type\":\"transaction\"}}\n{}",
+            json!({
+                "transaction": format!("Ep{i}#index"),
+                "environment": format!("env-{i}"),
+                "start_timestamp": 1764974880.0,
+                "timestamp": 1764974880.01,
+                "spans": []
+            })
+        );
+        let res = app
+            .clone()
+            .oneshot(
+                Request::post(format!("/api/1/envelope/?sentry_key={}", keys.ingest_key))
+                    .body(Body::from(env))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    // 65th transaction triggers 429 X-Sentry-Rate-Limits
+    let res = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/1/envelope/?sentry_key={}", keys.ingest_key))
+                .body(Body::from(
+                    "{}\n{\"type\":\"transaction\"}\n{\"transaction\":\"Overflow#run\",\"spans\":[]}",
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        res.headers()["x-sentry-rate-limits"],
+        "60:transaction:project"
+    );
+
+    // Error events STILL succeed under APM overload!
+    let err_res = app
+        .oneshot(
+            Request::post(format!("/api/1/envelope/?sentry_key={}", keys.ingest_key))
+                .body(Body::from(
+                    "{}\n{\"type\":\"event\"}\n{\"message\":\"critical error during apm burst\"}",
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(err_res.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn error_forwarder_mirrors_errors_to_upstream_sentry_dsn() {
+    let upstream_dir = tempfile::tempdir().unwrap();
+    let upstream_store = Store::open(upstream_dir.path()).unwrap();
+    let upstream_keys = upstream_store.credentials().unwrap();
+    let upstream_app = oxi_server::router(oxi_server::App::new(upstream_store).unwrap());
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let upstream_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, upstream_app).await;
+    });
+
+    let primary_dir = tempfile::tempdir().unwrap();
+    let primary_store = Store::open(primary_dir.path()).unwrap();
+    let primary_keys = primary_store.credentials().unwrap();
+    let upstream_dsn = format!(
+        "http://{}@127.0.0.1:{}/1",
+        upstream_keys.ingest_key,
+        addr.port()
+    );
+    let primary_app = oxi_server::router(
+        oxi_server::App::with_configs(
+            primary_store,
+            oxi_server::IngestConfig::default(),
+            oxi_server::ApmConfig {
+                forward_errors_dsn: Some(upstream_dsn),
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
+
+    let event_id = "66666666666646668666666666666666";
+    let res = primary_app
+        .clone()
+        .oneshot(
+            Request::post(format!(
+                "/api/1/envelope/?sentry_key={}",
+                primary_keys.ingest_key
+            ))
+            .body(Body::from(format!(
+                "{{}}\n{{\"type\":\"event\"}}\n{}",
+                json!({"event_id": event_id, "message": "forwarded error"})
+            )))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    wait_for_indexing(&primary_app, &primary_keys.api_token).await;
+
+    let client = reqwest::Client::new();
+    let upstream_event = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let r = client
+                .get(format!(
+                    "http://127.0.0.1:{}/api/v1/events/{event_id}",
+                    addr.port()
+                ))
+                .bearer_auth(&upstream_keys.api_token)
+                .send()
+                .await
+                .unwrap();
+            if r.status() == reqwest::StatusCode::OK {
+                let bytes = r.bytes().await.unwrap();
+                break serde_json::from_slice::<Value>(&bytes).unwrap();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("forwarded error must appear in upstream store");
+    assert_eq!(upstream_event["message"], "forwarded error");
+    upstream_handle.abort();
+}
+
+#[tokio::test]
+async fn tunnel_otlp_sessions_check_ins_regression_and_webhook_alerts() {
+    use axum::Router;
+    use axum::routing::post;
+    use std::sync::{Arc, Mutex};
+
+    let alerts: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let alerts_sink = alerts.clone();
+    let webhook_app = Router::new().route(
+        "/hook",
+        post(move |axum::Json(payload): axum::Json<Value>| {
+            let sink = alerts_sink.clone();
+            async move {
+                sink.lock().unwrap().push(payload);
+                StatusCode::OK
+            }
+        }),
+    );
+    let wh_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let wh_addr = wh_listener.local_addr().unwrap();
+    let wh_handle = tokio::spawn(async move {
+        let _ = axum::serve(wh_listener, webhook_app).await;
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path()).unwrap();
+    let web_proj = store.create_project("nextjs-web", "Next.js Web").unwrap();
+    let keys = store.credentials().unwrap();
+    let app = oxi_server::router(
+        oxi_server::App::with_configs(
+            store,
+            oxi_server::IngestConfig::default(),
+            oxi_server::ApmConfig {
+                alert_webhook_url: Some(format!("http://127.0.0.1:{}/hook", wh_addr.port())),
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
+
+    // 1. Browser / Next.js tunnel with pageload transaction + session item
+    let tunnel_body = format!(
+        "{}\n{}\n{}\n{}\n{}",
+        json!({"dsn": format!("http://{}@localhost/{}", web_proj.ingest_key, web_proj.id)}),
+        json!({"type": "transaction"}),
+        json!({
+            "event_id": "77777777777747778777777777777771",
+            "platform": "javascript",
+            "transaction": "/products/[id]",
+            "environment": "production",
+            "release": "nextjs-web@3.0.0",
+            "start_timestamp": 1764974880.000,
+            "timestamp": 1764974880.095,
+            "contexts": {"trace": {"op": "pageload", "status": "ok"}},
+            "spans": [
+                {"op": "ui.react.mount", "description": "ProductDetail", "start_timestamp": 1764974880.020, "timestamp": 1764974880.055},
+                {"op": "fetch", "description": "GET /api/products", "start_timestamp": 1764974880.055, "timestamp": 1764974880.080}
+            ]
+        }),
+        json!({"type": "session"}),
+        json!({"init": true, "status": "ok", "attrs": {"release": "nextjs-web@3.0.0", "environment": "production"}})
+    );
+    let res = app
+        .clone()
+        .oneshot(
+            Request::post("/api/tunnel")
+                .body(Body::from(tunnel_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    // 2. Sidekiq / Rails check_in + OTLP JSON trace on /v1/traces with N+1 SQL & exception
+    let now_s = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let now_ns = now_s * 1_000_000_000;
+    let otlp_json = json!({
+        "resourceSpans": [{
+            "resource": {"attributes": [
+                {"key": "service.name", "value": {"stringValue": "nextjs-api"}},
+                {"key": "telemetry.sdk.language", "value": {"stringValue": "nodejs"}},
+                {"key": "service.version", "value": {"stringValue": "nextjs-web@3.0.0"}}
+            ]},
+            "scopeSpans": [{
+                "spans": [
+                    {
+                        "traceId": "ccccddddccccddddccccddddccccdddd",
+                        "spanId": "1111111111111111",
+                        "name": "GET /api/orders",
+                        "kind": 2,
+                        "startTimeUnixNano": now_ns.to_string(),
+                        "endTimeUnixNano": (now_ns + 90_000_000).to_string(),
+                        "attributes": [
+                            {"key": "http.request.method", "value": {"stringValue": "GET"}},
+                            {"key": "http.route", "value": {"stringValue": "/api/orders"}}
+                        ],
+                        "events": [{
+                            "timeUnixNano": (now_ns + 80_000_000).to_string(),
+                            "name": "exception",
+                            "attributes": [
+                                {"key": "exception.type", "value": {"stringValue": "OtelOrdersError"}},
+                                {"key": "exception.message", "value": {"stringValue": "pool exhausted"}}
+                            ]
+                        }],
+                        "status": {"code": 2}
+                    },
+                    {"traceId": "ccccddddccccddddccccddddccccdddd", "spanId": "2222222222222221", "parentSpanId": "1111111111111111", "name": "SELECT", "kind": 3, "startTimeUnixNano": (now_ns + 5_000_000).to_string(), "endTimeUnixNano": (now_ns + 6_000_000).to_string(), "attributes": [{"key": "db.system", "value": {"stringValue": "postgresql"}}, {"key": "db.query.text", "value": {"stringValue": "SELECT * FROM items WHERE id = 1"}}]},
+                    {"traceId": "ccccddddccccddddccccddddccccdddd", "spanId": "2222222222222222", "parentSpanId": "1111111111111111", "name": "SELECT", "kind": 3, "startTimeUnixNano": (now_ns + 7_000_000).to_string(), "endTimeUnixNano": (now_ns + 8_000_000).to_string(), "attributes": [{"key": "db.system", "value": {"stringValue": "postgresql"}}, {"key": "db.query.text", "value": {"stringValue": "SELECT * FROM items WHERE id = 2"}}]},
+                    {"traceId": "ccccddddccccddddccccddddccccdddd", "spanId": "2222222222222223", "parentSpanId": "1111111111111111", "name": "SELECT", "kind": 3, "startTimeUnixNano": (now_ns + 9_000_000).to_string(), "endTimeUnixNano": (now_ns + 10_000_000).to_string(), "attributes": [{"key": "db.system", "value": {"stringValue": "postgresql"}}, {"key": "db.query.text", "value": {"stringValue": "SELECT * FROM items WHERE id = 3"}}]},
+                    {"traceId": "ccccddddccccddddccccddddccccdddd", "spanId": "2222222222222224", "parentSpanId": "1111111111111111", "name": "SELECT", "kind": 3, "startTimeUnixNano": (now_ns + 11_000_000).to_string(), "endTimeUnixNano": (now_ns + 12_000_000).to_string(), "attributes": [{"key": "db.system", "value": {"stringValue": "postgresql"}}, {"key": "db.query.text", "value": {"stringValue": "SELECT * FROM items WHERE id = 4"}}]},
+                    {"traceId": "ccccddddccccddddccccddddccccdddd", "spanId": "2222222222222225", "parentSpanId": "1111111111111111", "name": "SELECT", "kind": 3, "startTimeUnixNano": (now_ns + 13_000_000).to_string(), "endTimeUnixNano": (now_ns + 14_000_000).to_string(), "attributes": [{"key": "db.system", "value": {"stringValue": "postgresql"}}, {"key": "db.query.text", "value": {"stringValue": "SELECT * FROM items WHERE id = 5"}}]}
+                ]
+            }]
+        }]
+    });
+    let res = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/traces")
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {}", web_proj.ingest_key))
+                .body(Body::from(otlp_json.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    let checkin_env = format!(
+        "{{}}\n{{\"type\":\"check_in\"}}\n{}",
+        json!({
+            "monitor_slug": "sidekiq-nightly-reconcile",
+            "status": "ok",
+            "duration": 0.75,
+            "environment": "production",
+            "monitor_config": {"schedule": {"type": "crontab", "value": "0 3 * * *"}}
+        })
+    );
+    let res = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/{}/envelope/", web_proj.id))
+                .header(
+                    "x-sentry-auth",
+                    format!("Sentry sentry_key={}", web_proj.ingest_key),
+                )
+                .body(Body::from(checkin_env))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    // Flush APM + wait for error indexing
+    let _ = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/apm/flush")
+                .header("authorization", format!("Bearer {}", keys.api_token))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    wait_for_indexing(&app, &keys.api_token).await;
+
+    // Verify Releases and Monitors endpoints
+    let rel_res = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/api/v1/releases?project_id={}", web_proj.id))
+                .header("authorization", format!("Bearer {}", keys.api_token))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let rel_json: Value =
+        serde_json::from_slice(&to_bytes(rel_res.into_body(), 20000).await.unwrap()).unwrap();
+    assert_eq!(rel_json["items"][0]["release"], "nextjs-web@3.0.0");
+
+    let mon_res = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/api/v1/monitors?project_id={}", web_proj.id))
+                .header("authorization", format!("Bearer {}", keys.api_token))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let mon_json: Value =
+        serde_json::from_slice(&to_bytes(mon_res.into_body(), 20000).await.unwrap()).unwrap();
+    assert_eq!(
+        mon_json["items"][0]["monitor_slug"],
+        "sidekiq-nightly-reconcile"
+    );
+
+    // Verify Error Issue Lifecycle (Resolve -> Regression -> Webhook alert!)
+    let issues_res = app
+        .clone()
+        .oneshot(
+            Request::get(format!(
+                "/api/v1/issues?project_id={}&category=error",
+                web_proj.id
+            ))
+            .header("authorization", format!("Bearer {}", keys.api_token))
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let issues_json: Value =
+        serde_json::from_slice(&to_bytes(issues_res.into_body(), 20000).await.unwrap()).unwrap();
+    let err_issue_id = issues_json["items"][0]["id"].as_str().unwrap().to_owned();
+
+    let patch_res = app
+        .clone()
+        .oneshot(
+            Request::patch(format!("/api/v1/issues/{err_issue_id}"))
+                .header("authorization", format!("Bearer {}", keys.api_token))
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"status":"resolved"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(patch_res.status(), StatusCode::OK);
+
+    // Send another matching error event with a new event_id -> must regress back to unresolved!
+    let repeat_env = format!(
+        "{{}}\n{{\"type\":\"event\"}}\n{}",
+        json!({
+            "event_id": "88888888888848888888888888888882",
+            "platform": "node",
+            "exception": {"values": [{"type": "OtelOrdersError", "value": "pool exhausted"}]}
+        })
+    );
+    let rep_res = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/{}/envelope/", web_proj.id))
+                .header(
+                    "x-sentry-auth",
+                    format!("Sentry sentry_key={}", web_proj.ingest_key),
+                )
+                .body(Body::from(repeat_env))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rep_res.status(), StatusCode::OK);
+    wait_for_indexing(&app, &keys.api_token).await;
+
+    let regressed_res = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/api/v1/issues/{err_issue_id}"))
+                .header("authorization", format!("Bearer {}", keys.api_token))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let regressed_json: Value =
+        serde_json::from_slice(&to_bytes(regressed_res.into_body(), 20000).await.unwrap()).unwrap();
+    assert_eq!(regressed_json["status"], "unresolved");
+    assert_eq!(regressed_json["regression_count"], 1);
+
+    // Ignored status stays ignored on subsequent occurrences; invalid status returns 400.
+    let ign_res = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/v1/issues/{err_issue_id}/status"))
+                .header("authorization", format!("Bearer {}", keys.api_token))
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"status":"ignored"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ign_res.status(), StatusCode::OK);
+
+    let bad_status = app
+        .clone()
+        .oneshot(
+            Request::patch(format!("/api/v1/issues/{err_issue_id}"))
+                .header("authorization", format!("Bearer {}", keys.api_token))
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"status":"bogus"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_status.status(), StatusCode::BAD_REQUEST);
+
+    let repeat_env2 = format!(
+        "{{}}\n{{\"type\":\"event\"}}\n{}",
+        json!({
+            "event_id": "88888888888848888888888888888883",
+            "platform": "node",
+            "exception": {"values": [{"type": "OtelOrdersError", "value": "pool exhausted"}]}
+        })
+    );
+    assert_eq!(
+        app.clone()
+            .oneshot(
+                Request::post(format!("/api/{}/envelope/", web_proj.id))
+                    .header(
+                        "x-sentry-auth",
+                        format!("Sentry sentry_key={}", web_proj.ingest_key),
+                    )
+                    .body(Body::from(repeat_env2))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    wait_for_indexing(&app, &keys.api_token).await;
+    let still_ignored = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/api/v1/issues/{err_issue_id}"))
+                .header("authorization", format!("Bearer {}", keys.api_token))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let still_ignored_json: Value =
+        serde_json::from_slice(&to_bytes(still_ignored.into_body(), 20000).await.unwrap()).unwrap();
+    assert_eq!(still_ignored_json["status"], "ignored");
+
+    // Tunnel auth errors & OTLP protobuf endpoint response contract
+    for (body, expected_status) in [
+        ("{}\n", StatusCode::UNAUTHORIZED),
+        (
+            "{\"dsn\":\"http://bad@localhost/999\"}\n",
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            &format!(
+                "{{\"dsn\":\"http://wrongkey@localhost/{}\"}}\n",
+                web_proj.id
+            ),
+            StatusCode::UNAUTHORIZED,
+        ),
+    ] {
+        let r = app
+            .clone()
+            .oneshot(
+                Request::post("/api/tunnel")
+                    .body(Body::from(body.to_owned()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), expected_status);
+    }
+
+    // Valid protobuf OTLP ExportTraceServiceRequest (empty ExportTraceServiceRequest = 0 bytes)
+    let proto_res = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/{}/integration/otlp/v1/traces", web_proj.id))
+                .header("content-type", "application/x-protobuf")
+                .header("x-oxiscope-key", &web_proj.ingest_key)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(proto_res.status(), StatusCode::OK);
+    assert_eq!(
+        proto_res.headers()["content-type"],
+        "application/x-protobuf"
+    );
+
+    let ui_res = app
+        .clone()
+        .oneshot(Request::get("/ui").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(ui_res.status(), StatusCode::OK);
+    let ui_html = String::from_utf8(
+        to_bytes(ui_res.into_body(), 200_000)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(ui_html.contains("OTel + Sentry APM"));
+
+    let received_regression = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if alerts
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|a| a["event"] == "issue.regression")
+            {
+                break true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(received_regression);
+    wh_handle.abort();
+}

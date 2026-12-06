@@ -1,21 +1,27 @@
+mod apm;
 mod inbox;
+pub use apm::ApmConfig;
 use axum::{
     Json, Router,
     body::{Body, Bytes, to_bytes},
     extract::{DefaultBodyLimit, Path, Query, Request, State},
-    http::{HeaderMap, Method, StatusCode, header},
+    http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
-    response::{IntoResponse, Response},
-    routing::get,
+    response::{Html, IntoResponse, Response},
+    routing::{get, post},
 };
+use dashmap::DashMap;
 pub use inbox::IngestConfig;
-use oxi_catalog::{Credentials, Store};
+use oxi_catalog::{
+    Credentials, IssueListQuery, Store,
+    apm::{EndpointDetailQuery, EndpointListQuery},
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::Semaphore;
 use tower_http::{
@@ -27,30 +33,75 @@ use tower_http::{
 pub struct App {
     store: Arc<Mutex<Store>>,
     keys: Credentials,
+    projects: Arc<DashMap<String, (i64, String)>>,
+    ingest_keys: Arc<DashMap<String, i64>>,
     slots: Arc<Semaphore>,
     control_slots: Arc<Semaphore>,
     db_slots: Arc<Semaphore>,
     decode_slots: Arc<Semaphore>,
     inbox: inbox::Inbox,
+    apm: apm::ApmAggregator,
     ingest_config: IngestConfig,
+    apm_config: ApmConfig,
+    forwarder: Option<apm::ErrorForwarder>,
 }
 
 impl App {
     pub fn new(store: Store) -> anyhow::Result<Self> {
-        Self::with_config(store, IngestConfig::default())
+        Self::with_configs(store, IngestConfig::default(), ApmConfig::default())
     }
     pub fn with_config(store: Store, config: IngestConfig) -> anyhow::Result<Self> {
+        Self::with_configs(store, config, ApmConfig::default())
+    }
+    pub fn with_configs(
+        store: Store,
+        ingest_config: IngestConfig,
+        apm_config: ApmConfig,
+    ) -> anyhow::Result<Self> {
         let keys = store.credentials()?;
-        let inbox = inbox::Inbox::start(Store::open(store.directory())?, config.clone())?;
+        let projects_map = DashMap::new();
+        let keys_map = DashMap::new();
+        for p in store.projects()? {
+            projects_map.insert(p.id.to_string(), (p.id, p.ingest_key.clone()));
+            projects_map.insert(p.slug, (p.id, p.ingest_key.clone()));
+            keys_map.insert(p.ingest_key, p.id);
+        }
+        let notifier = apm_config
+            .alert_webhook_url
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(apm::AlertNotifier::start)
+            .transpose()?;
+        let inbox = inbox::Inbox::start_with_notifier(
+            Store::open(store.directory())?,
+            ingest_config.clone(),
+            notifier.clone(),
+        )?;
+        let apm = apm::ApmAggregator::start(
+            Store::open(store.directory())?,
+            apm_config.clone(),
+            notifier,
+        )?;
+        let forwarder = apm_config
+            .forward_errors_dsn
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(apm::ErrorForwarder::start)
+            .transpose()?;
         Ok(Self {
             store: Arc::new(Mutex::new(store)),
             keys,
-            slots: Arc::new(Semaphore::new(128)),
+            projects: Arc::new(projects_map),
+            ingest_keys: Arc::new(keys_map),
+            slots: Arc::new(Semaphore::new(apm_config.http_slots)),
             control_slots: Arc::new(Semaphore::new(16)),
             db_slots: Arc::new(Semaphore::new(16)),
-            decode_slots: Arc::new(Semaphore::new(8)),
+            decode_slots: Arc::new(Semaphore::new(apm_config.decode_slots)),
             inbox,
-            ingest_config: config,
+            apm,
+            ingest_config,
+            apm_config,
+            forwarder,
         })
     }
     async fn db<T: Send + 'static>(
@@ -79,9 +130,32 @@ impl App {
     }
 }
 
+fn is_ingest_path(path: &str) -> bool {
+    path == "/api/tunnel"
+        || path == "/api/tunnel/"
+        || path == "/v1/traces"
+        || (path.starts_with("/api/")
+            && (path.ends_with("/envelope/")
+                || path.ends_with("/envelope")
+                || path.ends_with("/store/")
+                || path.ends_with("/store")
+                || path.ends_with("/otlp/v1/traces")))
+}
+
 pub fn router(app: App) -> Router {
     let ingest = Router::new()
-        .route("/api/{project}/envelope/", axum::routing::post(envelope))
+        .route("/api/{project}/envelope/", post(envelope))
+        .route("/api/{project}/envelope", post(envelope))
+        .route("/api/{project}/store/", post(store_endpoint))
+        .route("/api/{project}/store", post(store_endpoint))
+        .route("/api/tunnel", post(tunnel))
+        .route("/api/tunnel/", post(tunnel))
+        .route("/v1/traces", post(otlp_traces_root))
+        .route("/api/{project}/otlp/v1/traces", post(otlp_traces_project))
+        .route(
+            "/api/{project}/integration/otlp/v1/traces",
+            post(otlp_traces_project),
+        )
         .layer(
             CorsLayer::new()
                 .allow_origin(Any)
@@ -89,21 +163,36 @@ pub fn router(app: App) -> Router {
                 .allow_headers([
                     header::CONTENT_TYPE,
                     header::CONTENT_ENCODING,
-                    axum::http::HeaderName::from_static("x-sentry-auth"),
+                    header::AUTHORIZATION,
+                    HeaderName::from_static("x-sentry-auth"),
+                    HeaderName::from_static("x-oxiscope-key"),
                 ])
                 .expose_headers([
                     header::RETRY_AFTER,
-                    axum::http::HeaderName::from_static("x-sentry-rate-limits"),
+                    HeaderName::from_static("x-sentry-rate-limits"),
                 ]),
         );
-    Router::new().merge(ingest)
-        .route("/", get(|| async { Json(json!({"name":"oxiscope","status":"poc","project_id":1,"capabilities":"/api/v1/capabilities"})) }))
+    Router::new()
+        .merge(ingest)
+        .route("/", get(|| async { Json(json!({"name":"oxiscope","status":"apm+errors+otlp","project_id":1,"ui":"/ui","capabilities":"/api/v1/capabilities"})) }))
+        .route("/ui", get(|| async { Html(include_str!("ui.html")) }))
+        .route("/ui/", get(|| async { Html(include_str!("ui.html")) }))
         .route("/health/live", get(|| async { Json(json!({"status":"ok"})) }))
         .route("/health/ready", get(ready))
-        .route("/api/v1/capabilities", get(|| async { Json(json!({"schema_version":1,"signals":["errors"],"projects":1,"mcp":"stdio","max_event_bytes":oxi_ingest::MAX_EVENT,"unsupported":["source_maps","traces","logs","replay","profiles","attachments"],"durability":"SQLite inbox WAL synchronous=FULL before HTTP success; asynchronous indexing","ingest_receipt":"durable_queue","queue_status":"/api/v1/queue"})) }))
-        .route("/api/v1/queue", get(queue)).route("/api/v1/issues", get(issues))
-        .route("/api/v1/issues/{id}", get(issue))
+        .route("/api/v1/capabilities", get(|| async { Json(json!({"schema_version":4,"signals":["errors","transactions","sessions","check_ins","client_reports","otlp_traces"],"projects":"multi","tunnel":"/api/tunnel","otlp":"/v1/traces","mcp":"stdio","ui":"/ui","max_event_bytes":oxi_ingest::MAX_EVENT,"max_transaction_bytes":oxi_ingest::MAX_TRANSACTION,"unsupported":["source_maps","replay","profiles","attachments"],"durability":"SQLite inbox WAL synchronous=FULL for errors; sharded 1m rollups + Zstd exemplars for APM","ingest_receipt":"durable_queue","queue_status":"/api/v1/queue"})) }))
+        .route("/api/v1/queue", get(queue))
+        .route("/api/v1/projects", get(list_projects).post(create_project))
+        .route("/api/v1/issues", get(issues))
+        .route("/api/v1/issues/{id}", get(issue).patch(update_issue_status))
+        .route("/api/v1/issues/{id}/status", post(update_issue_status))
         .route("/api/v1/events/{id}", get(event))
+        .route("/api/v1/apm/endpoints", get(apm_endpoints))
+        .route("/api/v1/apm/endpoints/detail", get(apm_endpoint_detail))
+        .route("/api/v1/apm/n-plus-one", get(apm_n_plus_one))
+        .route("/api/v1/apm/traces/{id}", get(apm_trace))
+        .route("/api/v1/apm/flush", post(apm_flush))
+        .route("/api/v1/releases", get(releases))
+        .route("/api/v1/monitors", get(monitors))
         .layer(DefaultBodyLimit::max(oxi_ingest::MAX_BODY))
         .layer(TimeoutLayer::with_status_code(StatusCode::REQUEST_TIMEOUT, Duration::from_secs(15)))
         .layer(middleware::from_fn_with_state(app.clone(), capacity))
@@ -114,9 +203,8 @@ pub fn router(app: App) -> Router {
 // Normalize framework rejections as well as application errors. Keep status and
 // headers (including CORS) intact; do not expose parser internals to clients.
 async fn error_contract(request: Request, next: Next) -> Response {
-    let ingest_origin = request.uri().path().starts_with("/api/")
-        && request.uri().path().ends_with("/envelope/")
-        && request.headers().contains_key(header::ORIGIN);
+    let ingest_origin =
+        is_ingest_path(request.uri().path()) && request.headers().contains_key(header::ORIGIN);
     let response = next.run(request).await;
     let status = response.status();
     if !status.is_client_error() && !status.is_server_error() {
@@ -175,9 +263,7 @@ async fn error_contract(request: Request, next: Next) -> Response {
 }
 
 async fn capacity(State(app): State<App>, request: Request, next: Next) -> Response {
-    let slots = if request.uri().path().starts_with("/api/")
-        && request.uri().path().ends_with("/envelope/")
-    {
+    let slots = if is_ingest_path(request.uri().path()) {
         &app.slots
     } else {
         &app.control_slots
@@ -232,7 +318,7 @@ fn secret_equal(a: &str, b: &str) -> bool {
 }
 
 async fn ready(State(app): State<App>) -> Result<Json<Value>, ApiError> {
-    if !app.inbox.alive() {
+    if !app.inbox.alive() || !app.apm.alive() {
         return Err(ApiError::unavailable());
     }
     app.db(|s| s.ready()).await?;
@@ -247,20 +333,153 @@ async fn queue(State(app): State<App>, headers: HeaderMap) -> Result<Json<Value>
     stats["index_delay_ms"] = json!(app.ingest_config.index_delay.as_millis());
     stats["index_catch_up"] = json!(app.ingest_config.index_catch_up);
     stats["worker_alive"] = json!(app.inbox.alive());
+    stats["apm_alive"] = json!(app.apm.alive());
+    stats["apm_flush_ms"] = json!(app.apm_config.flush_interval.as_millis());
     stats["indexing_errors_since_start"] = json!(app.inbox.indexing_errors());
     Ok(Json(stats))
 }
 
-async fn envelope(
-    State(app): State<App>,
-    Path(project): Path<String>,
-    Query(query): Query<HashMap<String, String>>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Result<Json<Value>, ApiError> {
-    if project != "1" {
-        return Err(ApiError(StatusCode::NOT_FOUND, "unknown project"));
+fn parse_sentry_auth_header(raw: &str) -> Result<String, ApiError> {
+    let body = raw
+        .strip_prefix("Sentry ")
+        .ok_or(ApiError(StatusCode::UNAUTHORIZED, "invalid Sentry auth"))?;
+    body.split(',')
+        .find_map(|s| s.trim().strip_prefix("sentry_key="))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .ok_or(ApiError(StatusCode::UNAUTHORIZED, "missing Sentry key"))
+}
+
+fn authorize_ingest(
+    project: &str,
+    query: &HashMap<String, String>,
+    headers: &HeaderMap,
+    envelope_dsn: Option<&Value>,
+    expected_key: &str,
+) -> Result<(), ApiError> {
+    let mut supplied = Vec::new();
+    if let Some(key) = query.get("sentry_key") {
+        supplied.push(key.clone());
     }
+    if let Some(auth) = headers.get("x-sentry-auth") {
+        let auth = auth
+            .to_str()
+            .map_err(|_| ApiError(StatusCode::UNAUTHORIZED, "invalid Sentry auth"))?;
+        supplied.push(parse_sentry_auth_header(auth)?);
+    }
+    if let Some(auth) = headers.get(header::AUTHORIZATION)
+        && let Ok(s) = auth.to_str()
+        && s.starts_with("Sentry ")
+    {
+        supplied.push(parse_sentry_auth_header(s)?);
+    }
+    if let Some(dsn) = envelope_dsn {
+        let dsn = dsn
+            .as_str()
+            .and_then(|s| url::Url::parse(s).ok())
+            .ok_or(ApiError(StatusCode::UNAUTHORIZED, "invalid envelope DSN"))?;
+        if dsn.path().trim_matches('/') != project {
+            return Err(ApiError(StatusCode::UNAUTHORIZED, "DSN project mismatch"));
+        }
+        supplied.push(dsn.username().to_owned());
+    }
+    if supplied.is_empty() || supplied.iter().any(|k| !secret_equal(k, expected_key)) {
+        return Err(ApiError(StatusCode::UNAUTHORIZED, "invalid Sentry key"));
+    }
+    Ok(())
+}
+
+fn rate_limited_transactions_response() -> Response {
+    let mut response = (
+        StatusCode::TOO_MANY_REQUESTS,
+        Json(json!({"error":"transaction rate limit exceeded"})),
+    )
+        .into_response();
+    response
+        .headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
+    response.headers_mut().insert(
+        HeaderName::from_static("x-sentry-rate-limits"),
+        HeaderValue::from_static("60:transaction:project"),
+    );
+    response
+}
+
+async fn process_decoded_envelope(
+    app: &App,
+    project_id: i64,
+    decoded: oxi_ingest::Envelope,
+) -> Response {
+    // Validate UUIDs at the edge so bad requests are 400, not storage errors.
+    for event in &decoded.events {
+        if let Some(id) = event.get("event_id")
+            && !oxi_catalog::valid_event_id(id)
+        {
+            return ApiError(StatusCode::BAD_REQUEST, "invalid event_id").into_response();
+        }
+    }
+
+    let mut accepted = 0usize;
+    let mut duplicates = 0usize;
+    let mut event_ids = Vec::new();
+    if !decoded.events.is_empty() {
+        let forward_payload = app.forwarder.as_ref().map(|_| decoded.events.clone());
+        match app.inbox.enqueue_project(project_id, decoded.events).await {
+            Ok(result) => {
+                accepted = result.accepted;
+                duplicates = result.duplicates;
+                event_ids = result.event_ids;
+                if let (Some(fwd), Some(events)) = (app.forwarder.as_ref(), forward_payload) {
+                    fwd.forward(events);
+                }
+            }
+            Err(inbox::Failure::Capacity) => {
+                return ApiError(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "ingest queue capacity exhausted",
+                )
+                .into_response();
+            }
+            Err(inbox::Failure::Storage) => return ApiError::unavailable().into_response(),
+        }
+    }
+
+    let tx_count = decoded.transactions.len();
+    let sess_count = decoded.sessions.len();
+    let ci_count = decoded.check_ins.len();
+    if (tx_count > 0 || sess_count > 0 || ci_count > 0 || !decoded.client_reports.is_empty())
+        && let Err(apm::ApmOverload) = app.apm.record_telemetry(
+            project_id,
+            decoded.transactions,
+            decoded.sessions,
+            decoded.check_ins,
+            decoded.client_reports,
+        )
+    {
+        return rate_limited_transactions_response();
+    }
+
+    Json(json!({
+        "id": event_ids.first(),
+        "accepted": accepted,
+        "duplicates": duplicates,
+        "event_ids": event_ids,
+        "transactions_accepted": tx_count,
+        "sessions_accepted": sess_count,
+        "check_ins_accepted": ci_count,
+        "ignored_items": decoded.ignored,
+        "queued": true,
+        "durability": "sqlite_wal_full"
+    }))
+    .into_response()
+}
+
+async fn decode_envelope_body(
+    app: &App,
+    headers: &HeaderMap,
+    body: Bytes,
+) -> Result<oxi_ingest::Envelope, ApiError> {
     let encoding = headers
         .get(header::CONTENT_ENCODING)
         .and_then(|v| v.to_str().ok())
@@ -272,58 +491,268 @@ async fn envelope(
         .acquire_owned()
         .await
         .map_err(|_| ApiError::unavailable())?;
-    let decoded = tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         let _slot = decode_slot;
         oxi_ingest::decode(&body, &encoding)
     })
     .await
     .map_err(|_| ApiError::unavailable())?
-    .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e.0))?;
-    let mut supplied = Vec::new();
-    if let Some(key) = query.get("sentry_key") {
-        supplied.push(key.clone());
+    .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e.0))
+}
+
+async fn envelope(
+    State(app): State<App>,
+    Path(project): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Some(proj) = app.projects.get(&project) else {
+        return ApiError(StatusCode::NOT_FOUND, "unknown project").into_response();
+    };
+    let (project_id, expected_key) = proj.value().clone();
+    drop(proj);
+
+    let decoded = match decode_envelope_body(&app, &headers, body).await {
+        Ok(d) => d,
+        Err(err) => return err.into_response(),
+    };
+
+    if let Err(err) = authorize_ingest(
+        &project,
+        &query,
+        &headers,
+        decoded.header.get("dsn"),
+        &expected_key,
+    ) {
+        return err.into_response();
     }
-    if let Some(auth) = headers.get("x-sentry-auth") {
-        let auth = auth
-            .to_str()
-            .map_err(|_| ApiError(StatusCode::UNAUTHORIZED, "invalid Sentry auth"))?;
-        let auth = auth
-            .strip_prefix("Sentry ")
-            .ok_or(ApiError(StatusCode::UNAUTHORIZED, "invalid Sentry auth"))?;
-        let key = auth
-            .split(',')
-            .find_map(|s| s.trim().strip_prefix("sentry_key="))
-            .ok_or(ApiError(StatusCode::UNAUTHORIZED, "missing Sentry key"))?;
-        supplied.push(key.to_owned());
+
+    process_decoded_envelope(&app, project_id, decoded).await
+}
+
+async fn tunnel(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Response {
+    let decoded = match decode_envelope_body(&app, &headers, body).await {
+        Ok(d) => d,
+        Err(err) => return err.into_response(),
+    };
+    let Some(dsn_val) = decoded.header.get("dsn").and_then(Value::as_str) else {
+        return ApiError(StatusCode::UNAUTHORIZED, "tunnel envelope missing dsn").into_response();
+    };
+    let Ok(dsn) = url::Url::parse(dsn_val) else {
+        return ApiError(StatusCode::UNAUTHORIZED, "invalid envelope DSN").into_response();
+    };
+    let project = dsn.path().trim_matches('/').to_owned();
+    let Some(proj) = app.projects.get(&project) else {
+        return ApiError(StatusCode::NOT_FOUND, "unknown project").into_response();
+    };
+    let (project_id, expected_key) = proj.value().clone();
+    drop(proj);
+    if dsn.username().is_empty() || !secret_equal(dsn.username(), &expected_key) {
+        return ApiError(StatusCode::UNAUTHORIZED, "invalid Sentry key").into_response();
     }
-    if let Some(dsn) = decoded.header.get("dsn") {
-        let dsn = dsn
-            .as_str()
-            .and_then(|s| url::Url::parse(s).ok())
-            .ok_or(ApiError(StatusCode::UNAUTHORIZED, "invalid envelope DSN"))?;
-        if dsn.path().trim_matches('/') != project {
-            return Err(ApiError(StatusCode::UNAUTHORIZED, "DSN project mismatch"));
-        }
-        supplied.push(dsn.username().to_owned());
+    process_decoded_envelope(&app, project_id, decoded).await
+}
+
+fn extract_otlp_key(query: &HashMap<String, String>, headers: &HeaderMap) -> Option<String> {
+    if let Some(k) = query.get("sentry_key").filter(|s| !s.is_empty()) {
+        return Some(k.clone());
     }
-    if supplied.is_empty()
-        || supplied
-            .iter()
-            .any(|k| !secret_equal(k, &app.keys.ingest_key))
+    if let Some(k) = headers
+        .get("x-oxiscope-key")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
     {
-        return Err(ApiError(StatusCode::UNAUTHORIZED, "invalid Sentry key"));
+        return Some(k.to_owned());
     }
-    // Validate UUIDs at the edge so bad requests are 400, not storage errors.
-    for event in &decoded.events {
-        if let Some(id) = event.get("event_id")
-            && !oxi_catalog::valid_event_id(id)
+    if let Some(auth) = headers.get("x-sentry-auth").and_then(|v| v.to_str().ok())
+        && let Ok(k) = parse_sentry_auth_header(auth)
+    {
+        return Some(k);
+    }
+    if let Some(auth) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    {
+        if let Some(bearer) = auth
+            .strip_prefix("Bearer ")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
         {
-            return Err(ApiError(StatusCode::BAD_REQUEST, "invalid event_id"));
+            return Some(bearer.to_owned());
+        }
+        if auth.starts_with("Sentry ")
+            && let Ok(k) = parse_sentry_auth_header(auth)
+        {
+            return Some(k);
         }
     }
+    None
+}
+
+async fn otlp_traces_root(
+    State(app): State<App>,
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    ingest_otlp_traces(app, None, query, headers, body).await
+}
+
+async fn otlp_traces_project(
+    State(app): State<App>,
+    Path(project): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    ingest_otlp_traces(app, Some(project), query, headers, body).await
+}
+
+async fn ingest_otlp_traces(
+    app: App,
+    project: Option<String>,
+    query: HashMap<String, String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Some(supplied_key) = extract_otlp_key(&query, &headers) else {
+        return ApiError(StatusCode::UNAUTHORIZED, "missing ingest key").into_response();
+    };
+    let project_id = if let Some(proj_ref) = project {
+        let Some(proj) = app.projects.get(&proj_ref) else {
+            return ApiError(StatusCode::NOT_FOUND, "unknown project").into_response();
+        };
+        let (pid, expected_key) = proj.value().clone();
+        drop(proj);
+        if !secret_equal(&supplied_key, &expected_key) {
+            return ApiError(StatusCode::UNAUTHORIZED, "invalid ingest key").into_response();
+        }
+        pid
+    } else {
+        let Some(entry) = app.ingest_keys.get(&supplied_key) else {
+            return ApiError(StatusCode::UNAUTHORIZED, "invalid ingest key").into_response();
+        };
+        let pid = *entry.value();
+        drop(entry);
+        let Some(proj) = app.projects.get(&pid.to_string()) else {
+            return ApiError(StatusCode::UNAUTHORIZED, "invalid ingest key").into_response();
+        };
+        if !secret_equal(&supplied_key, &proj.value().1) {
+            return ApiError(StatusCode::UNAUTHORIZED, "invalid ingest key").into_response();
+        }
+        pid
+    };
+
+    let encoding = headers
+        .get(header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_owned();
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_owned();
+    let is_json = content_type.to_ascii_lowercase().contains("json");
+
+    let Ok(decode_slot) = app.decode_slots.clone().acquire_owned().await else {
+        return ApiError::unavailable().into_response();
+    };
+    let decoded = match tokio::task::spawn_blocking(move || {
+        let _slot = decode_slot;
+        oxi_ingest::otlp::decode_otlp_traces(&body, &encoding, &content_type)
+    })
+    .await
+    {
+        Ok(Ok(d)) => d,
+        Ok(Err(e)) => return ApiError(StatusCode::BAD_REQUEST, e.0).into_response(),
+        Err(_) => return ApiError::unavailable().into_response(),
+    };
+
+    if !decoded.events.is_empty() {
+        let forward_payload = app.forwarder.as_ref().map(|_| decoded.events.clone());
+        match app.inbox.enqueue_project(project_id, decoded.events).await {
+            Ok(_) => {
+                if let (Some(fwd), Some(events)) = (app.forwarder.as_ref(), forward_payload) {
+                    fwd.forward(events);
+                }
+            }
+            Err(inbox::Failure::Capacity) => {
+                return ApiError(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "ingest queue capacity exhausted",
+                )
+                .into_response();
+            }
+            Err(inbox::Failure::Storage) => return ApiError::unavailable().into_response(),
+        }
+    }
+
+    if !decoded.transactions.is_empty()
+        && let Err(apm::ApmOverload) =
+            app.apm
+                .record_telemetry(project_id, decoded.transactions, vec![], vec![], vec![])
+    {
+        return rate_limited_transactions_response();
+    }
+
+    if is_json {
+        (StatusCode::OK, Json(json!({"partialSuccess":{}}))).into_response()
+    } else {
+        (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/x-protobuf")],
+            oxi_ingest::otlp::encode_otlp_response_proto(0),
+        )
+            .into_response()
+    }
+}
+
+async fn store_endpoint(
+    State(app): State<App>,
+    Path(project): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    let Some(proj) = app.projects.get(&project) else {
+        return Err(ApiError(StatusCode::NOT_FOUND, "unknown project"));
+    };
+    let (project_id, expected_key) = proj.value().clone();
+    drop(proj);
+    authorize_ingest(&project, &query, &headers, None, &expected_key)?;
+
+    let encoding = headers
+        .get(header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_owned();
+    let decode_slot = app
+        .decode_slots
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| ApiError::unavailable())?;
+    let event = tokio::task::spawn_blocking(move || {
+        let _slot = decode_slot;
+        oxi_ingest::decode_store(&body, &encoding)
+    })
+    .await
+    .map_err(|_| ApiError::unavailable())?
+    .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e.0))?;
+
+    if let Some(id) = event.get("event_id")
+        && !oxi_catalog::valid_event_id(id)
+    {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "invalid event_id"));
+    }
+
+    let forward_payload = app.forwarder.as_ref().map(|_| vec![event.clone()]);
     let result = app
         .inbox
-        .enqueue(decoded.events)
+        .enqueue_project(project_id, vec![event])
         .await
         .map_err(|e| match e {
             inbox::Failure::Capacity => ApiError(
@@ -332,10 +761,10 @@ async fn envelope(
             ),
             inbox::Failure::Storage => ApiError::unavailable(),
         })?;
-    Ok(Json(
-        json!({"id":result.event_ids.first(),"accepted":result.accepted,"duplicates":result.duplicates,
-        "event_ids":result.event_ids,"ignored_items":decoded.ignored,"queued":true,"durability":"sqlite_wal_full"}),
-    ))
+    if let (Some(fwd), Some(events)) = (app.forwarder.as_ref(), forward_payload) {
+        fwd.forward(events);
+    }
+    Ok(Json(json!({"id": result.event_ids.first()})))
 }
 
 #[derive(Deserialize)]
@@ -344,6 +773,9 @@ struct Page {
     limit: usize,
     #[serde(default)]
     offset: usize,
+    project_id: Option<i64>,
+    status: Option<String>,
+    category: Option<String>,
 }
 fn default_limit() -> usize {
     20
@@ -358,9 +790,35 @@ async fn issues(
     if !(1..=100).contains(&page.limit) || page.offset > 1_000_000 {
         return Err(ApiError(StatusCode::BAD_REQUEST, "invalid pagination"));
     }
-    Ok(Json(
-        app.db(move |s| s.issues(page.limit, page.offset)).await?,
-    ))
+    let query = IssueListQuery {
+        project_id: page.project_id,
+        status: page.status.filter(|s| !s.is_empty()),
+        category: page.category.filter(|s| !s.is_empty()),
+        limit: page.limit,
+        offset: page.offset,
+    };
+    Ok(Json(app.db(move |s| s.issues_filtered(&query)).await?))
+}
+
+#[derive(Deserialize)]
+struct UpdateIssueStatusReq {
+    status: String,
+}
+
+async fn update_issue_status(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateIssueStatusReq>,
+) -> Result<Json<Value>, ApiError> {
+    read_auth(&headers, &app.keys.api_token)?;
+    if !matches!(req.status.as_str(), "unresolved" | "resolved" | "ignored") {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "invalid issue status"));
+    }
+    app.db(move |s| s.update_issue_status(&id, &req.status))
+        .await?
+        .map(Json)
+        .ok_or(ApiError(StatusCode::NOT_FOUND, "issue not found"))
 }
 async fn issue(
     State(app): State<App>,
@@ -383,6 +841,259 @@ async fn event(
         .await?
         .map(Json)
         .ok_or(ApiError(StatusCode::NOT_FOUND, "event not found"))
+}
+
+async fn list_projects(
+    State(app): State<App>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    read_auth(&headers, &app.keys.api_token)?;
+    let items = app.db(|s| s.projects()).await?;
+    Ok(Json(json!({"items": items})))
+}
+
+#[derive(Deserialize)]
+struct CreateProjectReq {
+    slug: String,
+    #[serde(default)]
+    name: String,
+    base_url: Option<String>,
+}
+
+async fn create_project(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(req): Json<CreateProjectReq>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    read_auth(&headers, &app.keys.api_token)?;
+    let slug = req.slug;
+    let name = req.name;
+    let project = app
+        .db(move |s| s.create_project(&slug, &name))
+        .await
+        .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "invalid or duplicate project"))?;
+    app.projects.insert(
+        project.id.to_string(),
+        (project.id, project.ingest_key.clone()),
+    );
+    app.projects.insert(
+        project.slug.clone(),
+        (project.id, project.ingest_key.clone()),
+    );
+    app.ingest_keys
+        .insert(project.ingest_key.clone(), project.id);
+    let dsn = req.base_url.and_then(|base| {
+        let mut url = url::Url::parse(&base).ok()?;
+        url.set_username(&project.ingest_key).ok()?;
+        url.set_path(&format!("/{}", project.id));
+        Some(url.to_string())
+    });
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "project": project,
+            "dsn": dsn,
+        })),
+    ))
+}
+
+fn default_project_id() -> i64 {
+    1
+}
+
+fn now_ms_u64() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+#[derive(Deserialize)]
+struct EndpointsQueryParams {
+    #[serde(default = "default_project_id")]
+    project_id: i64,
+    environment: Option<String>,
+    #[serde(default = "default_op_class")]
+    op_class: String,
+    since_ms: Option<i64>,
+    until_ms: Option<i64>,
+    #[serde(default = "default_sort")]
+    sort: String,
+    #[serde(default = "default_limit")]
+    limit: usize,
+}
+fn default_op_class() -> String {
+    "all".into()
+}
+fn default_sort() -> String {
+    "impact".into()
+}
+
+async fn apm_endpoints(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Query(q): Query<EndpointsQueryParams>,
+) -> Result<Json<Value>, ApiError> {
+    read_auth(&headers, &app.keys.api_token)?;
+    if !(1..=100).contains(&q.limit) {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "invalid pagination"));
+    }
+    let now = now_ms_u64();
+    let until_ms = q.until_ms.unwrap_or(now);
+    let since_ms = q.since_ms.unwrap_or(until_ms - 3_600_000);
+    let query = EndpointListQuery {
+        project_id: q.project_id,
+        environment: q.environment.filter(|s| !s.is_empty()),
+        op_class: q.op_class,
+        since_ms,
+        until_ms,
+        sort: q.sort,
+        limit: q.limit,
+    };
+    Ok(Json(app.db(move |s| s.apm_endpoints(&query)).await?))
+}
+
+#[derive(Deserialize)]
+struct EndpointDetailParams {
+    #[serde(default = "default_project_id")]
+    project_id: i64,
+    environment: Option<String>,
+    transaction: String,
+    since_ms: Option<i64>,
+    until_ms: Option<i64>,
+}
+
+async fn apm_endpoint_detail(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Query(q): Query<EndpointDetailParams>,
+) -> Result<Json<Value>, ApiError> {
+    read_auth(&headers, &app.keys.api_token)?;
+    let now = now_ms_u64();
+    let until_ms = q.until_ms.unwrap_or(now);
+    let since_ms = q.since_ms.unwrap_or(until_ms - 3_600_000);
+    let query = EndpointDetailQuery {
+        project_id: q.project_id,
+        environment: q.environment.filter(|s| !s.is_empty()),
+        transaction_name: q.transaction,
+        since_ms,
+        until_ms,
+    };
+    app.db(move |s| s.apm_endpoint_detail(&query))
+        .await?
+        .map(Json)
+        .ok_or(ApiError(StatusCode::NOT_FOUND, "endpoint not found"))
+}
+
+#[derive(Deserialize)]
+struct NPlusOneParams {
+    #[serde(default = "default_project_id")]
+    project_id: i64,
+    environment: Option<String>,
+    since_ms: Option<i64>,
+    until_ms: Option<i64>,
+    #[serde(default = "default_limit")]
+    limit: usize,
+}
+
+async fn apm_n_plus_one(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Query(q): Query<NPlusOneParams>,
+) -> Result<Json<Value>, ApiError> {
+    read_auth(&headers, &app.keys.api_token)?;
+    if !(1..=100).contains(&q.limit) {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "invalid pagination"));
+    }
+    let now = now_ms_u64();
+    let until_ms = q.until_ms.unwrap_or(now);
+    let since_ms = q.since_ms.unwrap_or(until_ms - 3_600_000);
+    let env = q.environment.filter(|s| !s.is_empty());
+    Ok(Json(
+        app.db(move |s| {
+            s.apm_n_plus_one(q.project_id, env.as_deref(), since_ms, until_ms, q.limit)
+        })
+        .await?,
+    ))
+}
+
+async fn apm_trace(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    read_auth(&headers, &app.keys.api_token)?;
+    app.db(move |s| s.apm_trace(&id))
+        .await?
+        .map(Json)
+        .ok_or(ApiError(StatusCode::NOT_FOUND, "trace not found"))
+}
+
+async fn apm_flush(State(app): State<App>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
+    read_auth(&headers, &app.keys.api_token)?;
+    let stats = app
+        .apm
+        .flush_now()
+        .await
+        .map_err(|_| ApiError::unavailable())?;
+    Ok(Json(json!(stats)))
+}
+
+#[derive(Deserialize)]
+struct ReleasesParams {
+    #[serde(default = "default_project_id")]
+    project_id: i64,
+    environment: Option<String>,
+    since_ms: Option<i64>,
+    until_ms: Option<i64>,
+    #[serde(default = "default_limit")]
+    limit: usize,
+}
+
+async fn releases(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Query(q): Query<ReleasesParams>,
+) -> Result<Json<Value>, ApiError> {
+    read_auth(&headers, &app.keys.api_token)?;
+    if !(1..=100).contains(&q.limit) {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "invalid pagination"));
+    }
+    let now = now_ms_u64();
+    let until_ms = q.until_ms.unwrap_or(now);
+    let since_ms = q.since_ms.unwrap_or(until_ms - 86_400_000);
+    let env = q.environment.filter(|s| !s.is_empty());
+    Ok(Json(
+        app.db(move |s| {
+            s.release_health(q.project_id, env.as_deref(), since_ms, until_ms, q.limit)
+        })
+        .await?,
+    ))
+}
+
+#[derive(Deserialize)]
+struct MonitorsParams {
+    #[serde(default = "default_project_id")]
+    project_id: i64,
+    environment: Option<String>,
+    #[serde(default = "default_limit")]
+    limit: usize,
+}
+
+async fn monitors(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Query(q): Query<MonitorsParams>,
+) -> Result<Json<Value>, ApiError> {
+    read_auth(&headers, &app.keys.api_token)?;
+    if !(1..=100).contains(&q.limit) {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "invalid pagination"));
+    }
+    let env = q.environment.filter(|s| !s.is_empty());
+    Ok(Json(
+        app.db(move |s| s.cron_monitors(q.project_id, env.as_deref(), q.limit))
+            .await?,
+    ))
 }
 
 #[cfg(test)]

@@ -1,4 +1,5 @@
 //! Development tooling only; never linked into the deployed server.
+mod apm_bench;
 mod benchmark;
 mod burst;
 mod capacity;
@@ -18,6 +19,8 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Task {
+    /// Open-loop Rails APM + Error ingestion benchmark with reconciliation.
+    ApmBench(apm_bench::Options),
     /// Open-loop burst load, kill/restart recovery and capacity verification.
     Burst(burst::Options),
     /// Measure a running remote server with bounded open-loop load and queue samples.
@@ -47,6 +50,7 @@ async fn main() -> Result<()> {
         .unwrap()
         .to_owned();
     match Args::parse().command {
+        Task::ApmBench(options) => apm_bench::run(&root, options).await,
         Task::Capacity(options) => capacity::run(&root, options).await,
         Task::Burst(options) => burst::run(&root, options).await,
         Task::Benchmark(options) => benchmark::run(&root, options).await,

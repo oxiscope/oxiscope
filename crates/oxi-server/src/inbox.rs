@@ -1,4 +1,5 @@
 //! Bounded admission and group commits. The in-memory channel is never an acknowledgment.
+use crate::apm::AlertNotifier;
 use oxi_catalog::{IngestResult, Store, serialized_size};
 use serde_json::Value;
 use std::{
@@ -48,6 +49,7 @@ pub enum Failure {
     Storage,
 }
 struct Work {
+    project_id: i64,
     events: Vec<Value>,
     reply: oneshot::Sender<Result<IngestResult, Failure>>,
     _memory: OwnedSemaphorePermit,
@@ -72,10 +74,20 @@ impl Drop for Inner {
 #[derive(Clone)]
 pub struct Inbox(Arc<Inner>);
 impl Inbox {
+    #[cfg(test)]
     pub fn start(store: Store, config: IngestConfig) -> anyhow::Result<Self> {
+        Self::start_with_notifier(store, config, None)
+    }
+
+    pub fn start_with_notifier(
+        store: Store,
+        config: IngestConfig,
+        notifier: Option<AlertNotifier>,
+    ) -> anyhow::Result<Self> {
         Self::start_inner(
             store,
             config,
+            notifier,
             #[cfg(test)]
             None,
         )
@@ -84,6 +96,7 @@ impl Inbox {
     fn start_inner(
         mut store: Store,
         config: IngestConfig,
+        notifier: Option<AlertNotifier>,
         #[cfg(test)] after_index: Option<Box<dyn Fn(usize) + Send>>,
     ) -> anyhow::Result<Self> {
         anyhow::ensure!(
@@ -151,9 +164,9 @@ impl Inbox {
                     if !work.is_empty() {
                         let batches = work
                             .iter_mut()
-                            .map(|w| std::mem::take(&mut w.events))
+                            .map(|w| (w.project_id, std::mem::take(&mut w.events)))
                             .collect();
-                        match store.enqueue_batches(batches, config.max_pending_bytes) {
+                        match store.enqueue_project_batches(batches, config.max_pending_bytes) {
                             Ok(results) => {
                                 for (item, result) in work.into_iter().zip(results) {
                                     let _ = item.reply.send(result.map_err(|_| Failure::Capacity));
@@ -171,8 +184,13 @@ impl Inbox {
                         break;
                     } // Unindexed acknowledged data stays durable for next startup.
                     if Instant::now() >= next_index {
-                        match store.drain_pending_with_byte_limit(256, config.index_batch_bytes) {
-                            Ok(count) => {
+                        match store.drain_pending_with_alerts(256, config.index_batch_bytes) {
+                            Ok((count, alerts)) => {
+                                if let Some(ref n) = notifier
+                                    && !alerts.is_empty()
+                                {
+                                    n.notify_all(alerts);
+                                }
                                 next_index = Instant::now() + index_wait(&config, Ok(count));
                                 #[cfg(test)]
                                 if let Some(after_index) = &after_index {
@@ -198,7 +216,15 @@ impl Inbox {
             indexing_errors,
         })))
     }
+    #[cfg(test)]
     pub async fn enqueue(&self, events: Vec<Value>) -> Result<IngestResult, Failure> {
+        self.enqueue_project(1, events).await
+    }
+    pub async fn enqueue_project(
+        &self,
+        project_id: i64,
+        events: Vec<Value>,
+    ) -> Result<IngestResult, Failure> {
         let size = events.iter().try_fold(0usize, |total, event| {
             total
                 .checked_add(serialized_size(event).map_err(|_| Failure::Capacity)?)
@@ -217,6 +243,7 @@ impl Inbox {
             .as_ref()
             .unwrap()
             .try_send(Work {
+                project_id,
                 events,
                 reply,
                 _memory: memory,
@@ -277,6 +304,7 @@ mod tests {
                 index_batch_bytes: 1,
                 ..IngestConfig::default()
             },
+            None,
             Some(Box::new(move |count| {
                 indexed.send(count).unwrap();
                 // The test controls the first two callbacks, then disconnects to unblock all others.
@@ -301,6 +329,7 @@ mod tests {
             .as_ref()
             .unwrap()
             .send(Work {
+                project_id: 1,
                 events: vec![json!({"event_id":format!("{:032x}",17),"message":"during catch-up"})],
                 reply,
                 _memory: memory,
@@ -451,6 +480,7 @@ mod tests {
             .as_ref()
             .unwrap()
             .try_send(Work {
+                project_id: 1,
                 events: vec![
                     json!({"event_id":"22222222222242228222222222222222","message":"client gone"}),
                 ],

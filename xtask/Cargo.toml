@@ -9,6 +9,7 @@ publish = false
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+oxi-ingest.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 chrono.workspace = true

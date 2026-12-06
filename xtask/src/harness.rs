@@ -255,7 +255,12 @@ async fn exercise(
         let bytes = output(&mut local.cmd("mcp"),Some(input)).await?;
         let replies = std::str::from_utf8(&bytes)?.lines().map(serde_json::from_str::<Value>).collect::<Result<Vec<_>,_>>()?;
         ensure!(replies.len()==4,"incorrect MCP response count");
-        ensure!(replies[1]["result"]["tools"].as_array().is_some_and(|a| a.len()==4),"incorrect MCP tool list");
+        ensure!(
+            replies[1]["result"]["tools"]
+                .as_array()
+                .is_some_and(|a| a.len() == 10 && a.iter().any(|t| t["name"] == "list_endpoints")),
+            "incorrect MCP tool list"
+        );
         let context:Value = serde_json::from_str(replies[2]["result"]["content"][0]["text"].as_str().context("missing MCP context")?)?;
         ensure!(context["issue"]["id"]==rows[0]["id"] && context["event"]["data"]["event_id"]==rows[0]["latest_event_id"],"MCP context mismatch");
         let queue:Value = serde_json::from_str(replies[3]["result"]["content"][0]["text"].as_str().context("missing MCP ingestion status")?)?;
