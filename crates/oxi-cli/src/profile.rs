@@ -15,6 +15,8 @@ pub struct Profile {
     pub token: String,
     #[serde(default = "default_project_id")]
     pub default_project: i64,
+    #[serde(default)]
+    pub ca_cert: Option<String>,
 }
 
 fn default_project_id() -> i64 {

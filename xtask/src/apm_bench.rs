@@ -22,7 +22,7 @@ use tokio::{
     time::{Instant, sleep, sleep_until},
 };
 
-#[derive(Args)]
+#[derive(Args, Clone)]
 pub struct Options {
     #[arg(long)]
     pub base_url: String,
@@ -46,6 +46,8 @@ pub struct Options {
     #[arg(long, default_value_t = 120)]
     pub drain_timeout_secs: u64,
     #[arg(long)]
+    pub ca_cert: Option<PathBuf>,
+    #[arg(long)]
     pub report: Option<PathBuf>,
 }
 
@@ -67,8 +69,39 @@ impl Options {
             (1..=60).contains(&self.timeout_secs),
             "timeout-secs must be 1..=60"
         );
+        if self.ca_cert.is_some() {
+            ensure!(
+                self.base_url.trim_start().starts_with("https://"),
+                "--ca-cert requires an https:// --base-url"
+            );
+        }
         Ok(())
     }
+}
+
+fn build_http_client(options: &Options) -> Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
+        .timeout(Duration::from_secs(options.timeout_secs))
+        .pool_max_idle_per_host(options.concurrency.min(1024));
+    if let Some(ca_path) = &options.ca_cert {
+        ensure!(
+            options.base_url.trim_start().starts_with("https://"),
+            "--ca-cert requires an https:// --base-url"
+        );
+        let pem = std::fs::read(ca_path)
+            .with_context(|| format!("read CA cert {}", ca_path.display()))?;
+        let certs = reqwest::Certificate::from_pem_bundle(&pem)
+            .with_context(|| format!("parse CA cert bundle {}", ca_path.display()))?;
+        ensure!(
+            !certs.is_empty(),
+            "CA cert bundle {} contains no certificates",
+            ca_path.display()
+        );
+        for cert in certs {
+            builder = builder.add_root_certificate(cert);
+        }
+    }
+    builder.build().context("init benchmark http client")
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -500,10 +533,7 @@ pub async fn run(root: &Path, options: Options) -> Result<()> {
         reqwest::Url::parse(&base)?.authority()
     );
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(options.timeout_secs))
-        .pool_max_idle_per_host(options.concurrency.min(1024))
-        .build()?;
+    let client = build_http_client(&options)?;
 
     // Baseline indexed count before benchmark
     let pre_queue: Value = client
@@ -768,6 +798,7 @@ pub async fn run(root: &Path, options: Options) -> Result<()> {
             "seconds": options.seconds,
             "concurrency": options.concurrency,
             "error_every": options.error_every,
+            "tls_custom_ca": options.ca_cert.is_some(),
             "monthly_equivalent_requests": (options.rate as f64) * 30.0 * 86_400.0,
             "baseline_1x_ratio": ((options.rate as f64) * 30.0 * 86_400.0) / 130_000_000.0,
         },
@@ -889,10 +920,27 @@ mod tests {
             error_every: 500,
             timeout_secs: 10,
             drain_timeout_secs: 60,
+            ca_cert: None,
             report: None,
         };
         assert!(valid.validate().is_ok());
-        let bad = Options { rate: 0, ..valid };
+        let bad = Options {
+            rate: 0,
+            ..valid.clone()
+        };
         assert!(bad.validate().is_err());
+
+        let bad_ca = Options {
+            ca_cert: Some(PathBuf::from("/tmp/ca.crt")),
+            ..valid.clone()
+        };
+        assert!(bad_ca.validate().is_err());
+
+        let good_ca = Options {
+            base_url: "https://example.invalid".into(),
+            ca_cert: Some(PathBuf::from("/tmp/ca.crt")),
+            ..valid
+        };
+        assert!(good_ca.validate().is_ok());
     }
 }

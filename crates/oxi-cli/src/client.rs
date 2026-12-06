@@ -47,6 +47,7 @@ pub enum Backend {
         url: String,
         token: String,
         profile_name: Option<String>,
+        ca_cert: Option<String>,
         client: reqwest::Client,
     },
 }
@@ -56,17 +57,26 @@ pub fn resolve_backend(
     url: Option<&str>,
     token: Option<&str>,
     profile: Option<&str>,
+    ca_cert: Option<&Path>,
 ) -> Result<Backend> {
     if let Some(raw_url) = url.filter(|s| !s.trim().is_empty()) {
         let base = normalize_server_url(raw_url)?;
-        let tok = if let Some(t) = token.filter(|s| !s.trim().is_empty()) {
-            t.trim().to_owned()
-        } else {
-            let store = load_profiles()?;
-            store
+        let token_opt = token
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.trim().to_owned());
+        let matched_profile = if token_opt.is_none() || ca_cert.is_none() {
+            load_profiles()?
                 .profiles
-                .values()
+                .into_values()
                 .find(|p| p.url == base)
+        } else {
+            None
+        };
+        let tok = if let Some(t) = token_opt {
+            t
+        } else {
+            matched_profile
+                .as_ref()
                 .map(|p| p.token.clone())
                 .ok_or_else(|| {
                     CliError::new(
@@ -75,11 +85,16 @@ pub fn resolve_backend(
                     )
                 })?
         };
+        let effective_ca = ca_cert
+            .map(PathBuf::from)
+            .or_else(|| matched_profile.and_then(|p| p.ca_cert).map(PathBuf::from));
+        let client = build_http_client(&base, effective_ca.as_deref())?;
         return Ok(Backend::Remote {
             url: base,
             token: tok,
             profile_name: None,
-            client: build_http_client()?,
+            ca_cert: effective_ca.map(|p| p.display().to_string()),
+            client,
         });
     }
 
@@ -91,6 +106,10 @@ pub fn resolve_backend(
                 format!("profile '{prof_name}' not found; run `oxi auth login` first"),
             )
         })?;
+        let effective_ca = ca_cert
+            .map(PathBuf::from)
+            .or_else(|| prof.ca_cert.as_deref().map(PathBuf::from));
+        let client = build_http_client(&prof.url, effective_ca.as_deref())?;
         return Ok(Backend::Remote {
             url: prof.url.clone(),
             token: token
@@ -98,7 +117,8 @@ pub fn resolve_backend(
                 .unwrap_or(&prof.token)
                 .to_owned(),
             profile_name: Some(prof_name.to_owned()),
-            client: build_http_client()?,
+            ca_cert: effective_ca.map(|p| p.display().to_string()),
+            client,
         });
     }
 
@@ -118,6 +138,10 @@ pub fn resolve_backend(
     if let Ok(store) = load_profiles()
         && let Some(prof) = store.profiles.get(&store.active)
     {
+        let effective_ca = ca_cert
+            .map(PathBuf::from)
+            .or_else(|| prof.ca_cert.as_deref().map(PathBuf::from));
+        let client = build_http_client(&prof.url, effective_ca.as_deref())?;
         return Ok(Backend::Remote {
             url: prof.url.clone(),
             token: token
@@ -125,7 +149,8 @@ pub fn resolve_backend(
                 .unwrap_or(&prof.token)
                 .to_owned(),
             profile_name: Some(store.active),
-            client: build_http_client()?,
+            ca_cert: effective_ca.map(|p| p.display().to_string()),
+            client,
         });
     }
 
@@ -134,11 +159,27 @@ pub fn resolve_backend(
     })
 }
 
-fn build_http_client() -> Result<reqwest::Client> {
-    reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .build()
-        .context("init http client")
+pub fn build_http_client(base_url: &str, ca_cert: Option<&Path>) -> Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(15));
+    if let Some(ca_path) = ca_cert {
+        anyhow::ensure!(
+            base_url.trim_start().starts_with("https://"),
+            "--ca-cert requires an https:// --url"
+        );
+        let pem = std::fs::read(ca_path)
+            .with_context(|| format!("read CA cert {}", ca_path.display()))?;
+        let certs = reqwest::Certificate::from_pem_bundle(&pem)
+            .with_context(|| format!("parse CA cert bundle {}", ca_path.display()))?;
+        anyhow::ensure!(
+            !certs.is_empty(),
+            "CA cert bundle {} contains no certificates",
+            ca_path.display()
+        );
+        for cert in certs {
+            builder = builder.add_root_certificate(cert);
+        }
+    }
+    builder.build().context("init http client")
 }
 
 impl Backend {
@@ -697,4 +738,39 @@ pub fn format_dsn(
         .map_err(|_| anyhow::anyhow!("invalid base URL"))?;
     dsn.set_path(&format!("/{project_id}"));
     Ok(dsn.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TEST_CA_PEM: &str = "-----BEGIN CERTIFICATE-----\n\
+MIIBWDCB/qADAgECAhQncIR8ce5QZxxqLfJ4R8IRHsdBrDAKBggqhkjOPQQDAjAS\n\
+MRAwDgYDVQQDDAd0ZXN0LWNhMB4XDTI2MTIwNjAzMjgyOFoXDTM2MTIwMzAzMjgy\n\
+OFowEjEQMA4GA1UEAwwHdGVzdC1jYTBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IA\n\
+BPEMqBsQ2EjtlwcCqsVLZDp/urtWCrJPESIXzIDdWqacxZG+OCtOJJpOjxYq0wfw\n\
+euJOPjpsm8tkrbPJjqhJ9TCjMjAwMB0GA1UdDgQWBBRNcqa1tj6NYm3q3ibKSDoM\n\
+w+BskTAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0kAMEYCIQCSLQqmrvvz\n\
+bomPo0Farqs1mCx+jWAgOpwWoHIpUzm+DAIhAOBe1oTF/edQ7F39Wg3O4FXWMYEU\n\
+gLpJ4JKuNpCO/O9V\n\
+-----END CERTIFICATE-----\n";
+
+    #[test]
+    fn build_http_client_validates_ca_cert_bundle_and_scheme() {
+        let dir = tempfile::tempdir().unwrap();
+        let pem_path = dir.path().join("ca.crt");
+        std::fs::write(&pem_path, TEST_CA_PEM).unwrap();
+
+        assert!(build_http_client("https://127.0.0.1:8443", Some(&pem_path)).is_ok());
+
+        let http_err = build_http_client("http://127.0.0.1:8080", Some(&pem_path)).unwrap_err();
+        assert!(http_err.to_string().contains("https://"));
+
+        let missing = dir.path().join("missing.crt");
+        assert!(build_http_client("https://127.0.0.1:8443", Some(&missing)).is_err());
+
+        let empty_path = dir.path().join("empty.crt");
+        std::fs::write(&empty_path, "not a certificate\n").unwrap();
+        assert!(build_http_client("https://127.0.0.1:8443", Some(&empty_path)).is_err());
+    }
 }

@@ -5,14 +5,14 @@ pub mod format;
 pub mod profile;
 
 use crate::{
-    client::{Backend, CliError, format_dsn, resolve_backend},
+    client::{Backend, CliError, build_http_client, format_dsn, resolve_backend},
     format::{OutputFormat, RenderView, render_output},
     profile::{
         Profile, load_profiles, normalize_server_url, profiles_path, redact_token, save_profiles,
         validate_profile_name,
     },
 };
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
 use oxi_catalog::{
     IssueListQuery,
@@ -54,6 +54,9 @@ pub struct GlobalArgs {
     /// Named remote connection profile from `profiles.json`.
     #[arg(long, global = true, env = "OXISCOPE_PROFILE")]
     pub profile: Option<String>,
+    /// Custom PEM root CA bundle for TLS verification against private/self-signed HTTPS endpoints.
+    #[arg(long, global = true, env = "OXISCOPE_CA_CERT")]
+    pub ca_cert: Option<PathBuf>,
     /// Output format (`json`, `jsonl`, or token-compact `md`).
     #[arg(long, global = true, value_enum, default_value_t = OutputFormat::Json)]
     pub format: OutputFormat,
@@ -72,6 +75,7 @@ impl GlobalArgs {
             self.url.as_deref(),
             self.token.as_deref(),
             self.profile.as_deref(),
+            self.ca_cert.as_deref(),
         )
     }
 
@@ -214,6 +218,8 @@ pub enum AuthAction {
         name: String,
         #[arg(long, default_value_t = 1)]
         project: i64,
+        #[arg(long)]
+        ca_cert: Option<PathBuf>,
     },
     /// Show the resolved connection target (local vs remote profile) and active config path.
     Status,
@@ -718,9 +724,19 @@ async fn run_auth(global: &GlobalArgs, action: AuthAction) -> Result<()> {
             token,
             name,
             project,
+            ca_cert,
         } => {
             validate_profile_name(&name)?;
             let clean_url = normalize_server_url(&url)?;
+            let effective_ca = ca_cert.as_deref().or(global.ca_cert.as_deref());
+            let ca_cert_str = if let Some(path) = effective_ca {
+                let abs = std::fs::canonicalize(path)
+                    .with_context(|| format!("resolve CA cert {}", path.display()))?;
+                let _ = build_http_client(&clean_url, Some(&abs))?;
+                Some(abs.display().to_string())
+            } else {
+                None
+            };
             let mut store = load_profiles()?;
             store.profiles.insert(
                 name.clone(),
@@ -728,6 +744,7 @@ async fn run_auth(global: &GlobalArgs, action: AuthAction) -> Result<()> {
                     url: clean_url.clone(),
                     token: token.trim().to_owned(),
                     default_project: project.max(1),
+                    ca_cert: ca_cert_str.clone(),
                 },
             );
             store.active = name.clone();
@@ -737,6 +754,7 @@ async fn run_auth(global: &GlobalArgs, action: AuthAction) -> Result<()> {
                 "profile": name,
                 "url": clean_url,
                 "default_project": project.max(1),
+                "ca_cert": ca_cert_str,
                 "config_path": saved_path,
             });
             print_rendered(&val, RenderView::Auth, global)
@@ -756,12 +774,14 @@ async fn run_auth(global: &GlobalArgs, action: AuthAction) -> Result<()> {
                     url,
                     token,
                     profile_name,
+                    ca_cert,
                     ..
                 } => json!({
                     "mode": "remote",
                     "url": url,
                     "profile": profile_name,
                     "token": redact_token(&token),
+                    "ca_cert": ca_cert,
                     "config_path": profiles_path().ok(),
                 }),
             };
@@ -779,6 +799,7 @@ async fn run_auth(global: &GlobalArgs, action: AuthAction) -> Result<()> {
                         "url": p.url,
                         "token": redact_token(&p.token),
                         "default_project": p.default_project,
+                        "ca_cert": p.ca_cert,
                     })
                 })
                 .collect();
@@ -1128,7 +1149,7 @@ pub fn schema_document() -> Value {
             "remote": "Selected via `--url` (`OXISCOPE_URL`), `--profile` (`OXISCOPE_PROFILE`), or active profile from `oxi auth login` when no local `--data-dir` is active.",
             "local": "Selected via `--data-dir` (`OXISCOPE_DATA_DIR`) or `./oxiscope-data/oxiscope.sqlite`."
         },
-        "global_flags": ["--data-dir", "--url", "--token", "--profile", "--format <json|jsonl|md>", "--max-bytes <N>", "--full"],
+        "global_flags": ["--data-dir", "--url", "--token", "--profile", "--ca-cert <PATH>", "--format <json|jsonl|md>", "--max-bytes <N>", "--full"],
         "window_formats": ["30s", "15m", "1h", "24h", "7d", "<rfc3339_or_epoch_ms>..<rfc3339_or_epoch_ms>"],
         "level_filters": ["trace", "debug", "info", "warn", "error", "fatal", "info+", "warn+", "error+"],
         "error_codes": ["invalid_arguments", "storage_not_initialized", "missing_credentials", "profile_not_found", "unauthorized", "event_not_found", "issue_not_found", "trace_not_found", "endpoint_not_found", "operation_failed"],
