@@ -172,8 +172,9 @@ impl Store {
         if version > 5 {
             bail!("database schema is newer than this binary");
         }
-        let tx = conn.transaction()?;
-        tx.execute_batch("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        if version < 5 {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            tx.execute_batch("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS issues (
                 id TEXT PRIMARY KEY, title TEXT NOT NULL, count INTEGER NOT NULL,
                 first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL, latest_event_id TEXT NOT NULL,
@@ -331,65 +332,66 @@ impl Store {
                 count INTEGER NOT NULL,
                 PRIMARY KEY(project_id, environment, service_name, level, pattern_fingerprint, bucket_minute));
             CREATE INDEX IF NOT EXISTS log_rollups_time ON log_rollups_1m(project_id, bucket_minute DESC);")?;
-        ensure_column(&tx, "events", "trace_id", "TEXT")?;
-        ensure_column(&tx, "events", "project_id", "INTEGER NOT NULL DEFAULT 1")?;
-        ensure_column(&tx, "inbox", "project_id", "INTEGER NOT NULL DEFAULT 1")?;
-        ensure_column(&tx, "issues", "project_id", "INTEGER NOT NULL DEFAULT 1")?;
-        ensure_column(&tx, "issues", "category", "TEXT NOT NULL DEFAULT 'error'")?;
-        ensure_column(
-            &tx,
-            "issues",
-            "status",
-            "TEXT NOT NULL DEFAULT 'unresolved'",
-        )?;
-        ensure_column(&tx, "issues", "level", "TEXT NOT NULL DEFAULT 'error'")?;
-        ensure_column(&tx, "issues", "platform", "TEXT NOT NULL DEFAULT 'unknown'")?;
-        ensure_column(&tx, "issues", "culprit", "TEXT")?;
-        ensure_column(
-            &tx,
-            "issues",
-            "regression_count",
-            "INTEGER NOT NULL DEFAULT 0",
-        )?;
-        ensure_column(
-            &tx,
-            "apm_rollups_1m",
-            "platform",
-            "TEXT NOT NULL DEFAULT 'unknown'",
-        )?;
-        ensure_column(
-            &tx,
-            "apm_traces",
-            "platform",
-            "TEXT NOT NULL DEFAULT 'unknown'",
-        )?;
-        rename_column_if_exists(&tx, "apm_rollups_1m", "sum_ruby_us", "sum_app_us")?;
-        rename_column_if_exists(&tx, "apm_traces", "ruby_us", "app_us")?;
-        tx.execute_batch(
+            ensure_column(&tx, "events", "trace_id", "TEXT")?;
+            ensure_column(&tx, "events", "project_id", "INTEGER NOT NULL DEFAULT 1")?;
+            ensure_column(&tx, "inbox", "project_id", "INTEGER NOT NULL DEFAULT 1")?;
+            ensure_column(&tx, "issues", "project_id", "INTEGER NOT NULL DEFAULT 1")?;
+            ensure_column(&tx, "issues", "category", "TEXT NOT NULL DEFAULT 'error'")?;
+            ensure_column(
+                &tx,
+                "issues",
+                "status",
+                "TEXT NOT NULL DEFAULT 'unresolved'",
+            )?;
+            ensure_column(&tx, "issues", "level", "TEXT NOT NULL DEFAULT 'error'")?;
+            ensure_column(&tx, "issues", "platform", "TEXT NOT NULL DEFAULT 'unknown'")?;
+            ensure_column(&tx, "issues", "culprit", "TEXT")?;
+            ensure_column(
+                &tx,
+                "issues",
+                "regression_count",
+                "INTEGER NOT NULL DEFAULT 0",
+            )?;
+            ensure_column(
+                &tx,
+                "apm_rollups_1m",
+                "platform",
+                "TEXT NOT NULL DEFAULT 'unknown'",
+            )?;
+            ensure_column(
+                &tx,
+                "apm_traces",
+                "platform",
+                "TEXT NOT NULL DEFAULT 'unknown'",
+            )?;
+            rename_column_if_exists(&tx, "apm_rollups_1m", "sum_ruby_us", "sum_app_us")?;
+            rename_column_if_exists(&tx, "apm_traces", "ruby_us", "app_us")?;
+            tx.execute_batch(
             "CREATE INDEX IF NOT EXISTS events_trace ON events(trace_id) WHERE trace_id IS NOT NULL;
              CREATE INDEX IF NOT EXISTS issues_filter ON issues(project_id, status, category, last_seen DESC);
              PRAGMA user_version=5;",
         )?;
-        for key in ["ingest_key", "api_token"] {
-            let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
-            tx.execute(
-                "INSERT OR IGNORE INTO settings VALUES (?1, ?2)",
-                params![key, token],
+            for key in ["ingest_key", "api_token"] {
+                let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+                tx.execute(
+                    "INSERT OR IGNORE INTO settings VALUES (?1, ?2)",
+                    params![key, token],
+                )?;
+            }
+            let default_ingest_key: String = tx.query_row(
+                "SELECT value FROM settings WHERE key='ingest_key'",
+                [],
+                |r| r.get(0),
             )?;
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_millis() as i64;
+            tx.execute(
+                "INSERT OR IGNORE INTO projects (id, slug, name, ingest_key, created_at) VALUES (1, 'default', 'Default', ?1, ?2)",
+                params![default_ingest_key, now_ms],
+            )?;
+            tx.commit()?;
         }
-        let default_ingest_key: String = tx.query_row(
-            "SELECT value FROM settings WHERE key='ingest_key'",
-            [],
-            |r| r.get(0),
-        )?;
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_millis() as i64;
-        tx.execute(
-            "INSERT OR IGNORE INTO projects (id, slug, name, ingest_key, created_at) VALUES (1, 'default', 'Default', ?1, ?2)",
-            params![default_ingest_key, now_ms],
-        )?;
-        tx.commit()?;
         Ok(Self {
             conn,
             directory: dir.to_path_buf(),
