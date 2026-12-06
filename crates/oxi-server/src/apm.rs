@@ -8,9 +8,11 @@ use oxi_catalog::{
         ApmFlushBatch, ApmFlushStats, ApmRollupDelta, ApmSqlRollupDelta, ApmTraceRecord,
         CheckInRecord, ClientReportDelta, SessionRollupDelta,
     },
+    logs::{LogEntry, LogRollupDelta},
 };
-use oxi_ingest::apm::{
-    ClientReport, ExtractedCheckIn, ExtractedTransaction, LatencyHistogram, SessionBucket,
+use oxi_ingest::{
+    apm::{ClientReport, ExtractedCheckIn, ExtractedTransaction, LatencyHistogram, SessionBucket},
+    logs::ExtractedLog,
 };
 use serde_json::{Value, json};
 use std::{
@@ -34,6 +36,7 @@ pub struct ApmConfig {
     pub rollup_retention_days: u32,
     pub forward_errors_dsn: Option<String>,
     pub alert_webhook_url: Option<String>,
+    pub max_logs_per_sec: usize,
 }
 
 impl Default for ApmConfig {
@@ -48,6 +51,7 @@ impl Default for ApmConfig {
             rollup_retention_days: 90,
             forward_errors_dsn: None,
             alert_webhook_url: None,
+            max_logs_per_sec: 2000,
         }
     }
 }
@@ -168,6 +172,23 @@ struct ClientReportKey {
     category: String,
 }
 
+#[derive(Clone, Hash, PartialEq, Eq)]
+struct LogRollupKey {
+    project_id: i64,
+    environment: String,
+    service_name: String,
+    level: String,
+    pattern_fingerprint: String,
+    bucket_minute: i64,
+}
+
+struct LogRollupAcc {
+    sample_template: String,
+    sample_body: String,
+    sample_trace_id: Option<String>,
+    count: u64,
+}
+
 enum ControlMsg {
     Flush(oneshot::Sender<anyhow::Result<ApmFlushStats>>),
     Shutdown,
@@ -180,10 +201,13 @@ struct SharedState {
     sql_rollups: DashMap<SqlRollupKey, SqlRollupAcc>,
     client_reports: DashMap<ClientReportKey, u64>,
     sessions: DashMap<SessionKey, SessionAcc>,
+    log_rollups: DashMap<LogRollupKey, LogRollupAcc>,
     check_ins: Mutex<Vec<CheckInRecord>>,
     traces: Mutex<Vec<ApmTraceRecord>>,
+    logs: Mutex<Vec<LogEntry>>,
     sample_seq: AtomicU64,
     exemplar_window: AtomicU64,
+    log_window: AtomicU64,
     alive: AtomicBool,
 }
 
@@ -233,10 +257,13 @@ impl ApmAggregator {
             sql_rollups: DashMap::with_shard_amount(64),
             client_reports: DashMap::new(),
             sessions: DashMap::new(),
+            log_rollups: DashMap::with_shard_amount(32),
             check_ins: Mutex::new(Vec::with_capacity(64)),
             traces: Mutex::new(Vec::with_capacity(64)),
+            logs: Mutex::new(Vec::with_capacity(128)),
             sample_seq: AtomicU64::new(0),
             exemplar_window: AtomicU64::new(0),
+            log_window: AtomicU64::new(0),
             alive: AtomicBool::new(true),
         });
         let mut store = store;
@@ -472,6 +499,61 @@ impl ApmAggregator {
         Ok(())
     }
 
+    pub fn record_logs(&self, project_id: i64, logs: Vec<ExtractedLog>) -> Result<(), ApmOverload> {
+        if logs.is_empty() {
+            return Ok(());
+        }
+        let shared = &self.0.shared;
+        let cap = shared.config.max_active_endpoints.saturating_mul(8);
+        if shared.log_rollups.len() >= cap {
+            return Err(ApmOverload);
+        }
+        let mut store_candidates = Vec::new();
+        for log in logs {
+            let bucket_minute = log.timestamp_ms.div_euclid(60_000);
+            let key = LogRollupKey {
+                project_id,
+                environment: log.environment.clone(),
+                service_name: log.service_name.clone(),
+                level: log.level.clone(),
+                pattern_fingerprint: log.pattern_fingerprint.clone(),
+                bucket_minute,
+            };
+            {
+                let mut acc = shared
+                    .log_rollups
+                    .entry(key)
+                    .or_insert_with(|| LogRollupAcc {
+                        sample_template: log.pattern_template.clone(),
+                        sample_body: log.body.chars().take(240).collect(),
+                        sample_trace_id: log.trace_id.clone(),
+                        count: 0,
+                    });
+                acc.count = acc.count.saturating_add(1);
+                if acc.sample_trace_id.is_none() && log.trace_id.is_some() {
+                    acc.sample_trace_id = log.trace_id.clone();
+                }
+            }
+            let high_priority = log.severity_number >= 17 || log.trace_id.is_some();
+            if high_priority
+                || take_per_sec_slot(&shared.log_window, shared.config.max_logs_per_sec as u32)
+            {
+                store_candidates.push(LogEntry { project_id, log });
+            }
+        }
+        if !store_candidates.is_empty()
+            && let Ok(mut guard) = shared.logs.lock()
+        {
+            for entry in store_candidates {
+                if guard.len() >= 8192 {
+                    break;
+                }
+                guard.push(entry);
+            }
+        }
+        Ok(())
+    }
+
     pub async fn flush_now(&self) -> anyhow::Result<ApmFlushStats> {
         let (tx, rx) = oneshot::channel();
         self.0
@@ -482,6 +564,29 @@ impl ApmAggregator {
             .map_err(|_| anyhow::anyhow!("apm flusher unavailable"))?;
         rx.await
             .map_err(|_| anyhow::anyhow!("apm flusher dropped"))?
+    }
+}
+
+fn take_per_sec_slot(window: &AtomicU64, cap: u32) -> bool {
+    let cap = cap.max(1);
+    let sec = (now_millis() / 1000).max(0) as u32;
+    let mut cur = window.load(Ordering::Relaxed);
+    loop {
+        let cur_sec = (cur >> 32) as u32;
+        let cur_cnt = (cur & 0xFFFF_FFFF) as u32;
+        let next_cnt = if cur_sec == sec {
+            if cur_cnt >= cap {
+                return false;
+            }
+            cur_cnt + 1
+        } else {
+            1
+        };
+        let next = (u64::from(sec) << 32) | u64::from(next_cnt);
+        match window.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return true,
+            Err(observed) => cur = observed,
+        }
     }
 }
 
@@ -498,35 +603,12 @@ fn choose_sample_reason(shared: &SharedState, tx: &ExtractedTransaction) -> Opti
         return None;
     };
 
-    let sec = (now_millis() / 1000).max(0) as u32;
     let limit = if tx.is_error {
         (shared.config.max_exemplars_per_sec * 2) as u32
     } else {
         shared.config.max_exemplars_per_sec as u32
     };
-    let mut cur = shared.exemplar_window.load(Ordering::Relaxed);
-    loop {
-        let cur_sec = (cur >> 32) as u32;
-        let cur_cnt = (cur & 0xFFFF_FFFF) as u32;
-        let next_cnt = if cur_sec == sec {
-            if cur_cnt >= limit {
-                return None;
-            }
-            cur_cnt + 1
-        } else {
-            1
-        };
-        let next = (u64::from(sec) << 32) | u64::from(next_cnt);
-        match shared.exemplar_window.compare_exchange_weak(
-            cur,
-            next,
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-        ) {
-            Ok(_) => return Some(reason),
-            Err(observed) => cur = observed,
-        }
-    }
+    take_per_sec_slot(&shared.exemplar_window, limit).then_some(reason)
 }
 
 fn flush_once(store: &mut Store, shared: &SharedState) -> anyhow::Result<ApmFlushStats> {
@@ -623,6 +705,30 @@ fn flush_once(store: &mut Store, shared: &SharedState) -> anyhow::Result<ApmFlus
         && !guard.is_empty()
     {
         batch.traces = std::mem::take(&mut *guard);
+    }
+
+    let log_keys: Vec<LogRollupKey> = shared.log_rollups.iter().map(|r| r.key().clone()).collect();
+    for k in log_keys {
+        if let Some((key, acc)) = shared.log_rollups.remove(&k) {
+            batch.log_rollups.push(LogRollupDelta {
+                project_id: key.project_id,
+                environment: key.environment,
+                service_name: key.service_name,
+                level: key.level,
+                pattern_fingerprint: key.pattern_fingerprint,
+                bucket_minute: key.bucket_minute,
+                sample_template: acc.sample_template,
+                sample_body: acc.sample_body,
+                sample_trace_id: acc.sample_trace_id,
+                count: acc.count,
+            });
+        }
+    }
+
+    if let Ok(mut guard) = shared.logs.lock()
+        && !guard.is_empty()
+    {
+        batch.logs = std::mem::take(&mut *guard);
     }
 
     let stats = store.flush_apm_batch(&batch)?;

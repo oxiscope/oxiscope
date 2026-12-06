@@ -15,6 +15,7 @@ pub use inbox::IngestConfig;
 use oxi_catalog::{
     Credentials, IssueListQuery, Store,
     apm::{EndpointDetailQuery, EndpointListQuery},
+    logs::{DiagnoseQuery, LogListQuery, LogPatternQuery, LogStatsQuery},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -134,12 +135,14 @@ fn is_ingest_path(path: &str) -> bool {
     path == "/api/tunnel"
         || path == "/api/tunnel/"
         || path == "/v1/traces"
+        || path == "/v1/logs"
         || (path.starts_with("/api/")
             && (path.ends_with("/envelope/")
                 || path.ends_with("/envelope")
                 || path.ends_with("/store/")
                 || path.ends_with("/store")
-                || path.ends_with("/otlp/v1/traces")))
+                || path.ends_with("/otlp/v1/traces")
+                || path.ends_with("/otlp/v1/logs")))
 }
 
 pub fn router(app: App) -> Router {
@@ -155,6 +158,12 @@ pub fn router(app: App) -> Router {
         .route(
             "/api/{project}/integration/otlp/v1/traces",
             post(otlp_traces_project),
+        )
+        .route("/v1/logs", post(otlp_logs_root))
+        .route("/api/{project}/otlp/v1/logs", post(otlp_logs_project))
+        .route(
+            "/api/{project}/integration/otlp/v1/logs",
+            post(otlp_logs_project),
         )
         .layer(
             CorsLayer::new()
@@ -179,13 +188,19 @@ pub fn router(app: App) -> Router {
         .route("/ui/", get(|| async { Html(include_str!("ui.html")) }))
         .route("/health/live", get(|| async { Json(json!({"status":"ok"})) }))
         .route("/health/ready", get(ready))
-        .route("/api/v1/capabilities", get(|| async { Json(json!({"schema_version":4,"signals":["errors","transactions","sessions","check_ins","client_reports","otlp_traces"],"projects":"multi","tunnel":"/api/tunnel","otlp":"/v1/traces","mcp":"stdio","ui":"/ui","max_event_bytes":oxi_ingest::MAX_EVENT,"max_transaction_bytes":oxi_ingest::MAX_TRANSACTION,"unsupported":["source_maps","replay","profiles","attachments"],"durability":"SQLite inbox WAL synchronous=FULL for errors; sharded 1m rollups + Zstd exemplars for APM","ingest_receipt":"durable_queue","queue_status":"/api/v1/queue"})) }))
+        .route("/api/v1/capabilities", get(|| async { Json(json!({"schema_version":5,"signals":["errors","transactions","sessions","check_ins","client_reports","logs","otlp_traces","otlp_logs"],"projects":"multi","tunnel":"/api/tunnel","otlp":"/v1/traces","otlp_logs":"/v1/logs","diagnose":"/api/v1/diagnose","mcp":"stdio","ui":"/ui","max_event_bytes":oxi_ingest::MAX_EVENT,"max_transaction_bytes":oxi_ingest::MAX_TRANSACTION,"unsupported":["source_maps","replay","profiles","attachments"],"durability":"SQLite inbox WAL synchronous=FULL for errors; sharded 1m rollups + Zstd exemplars for APM & logs","ingest_receipt":"durable_queue","queue_status":"/api/v1/queue"})) }))
         .route("/api/v1/queue", get(queue))
+        .route("/api/v1/diagnose", get(diagnose))
         .route("/api/v1/projects", get(list_projects).post(create_project))
         .route("/api/v1/issues", get(issues))
         .route("/api/v1/issues/{id}", get(issue).patch(update_issue_status))
+        .route("/api/v1/issues/{id}/context", get(issue_context))
         .route("/api/v1/issues/{id}/status", post(update_issue_status))
         .route("/api/v1/events/{id}", get(event))
+        .route("/api/v1/logs", get(logs_query))
+        .route("/api/v1/logs/patterns", get(logs_patterns))
+        .route("/api/v1/logs/stats", get(logs_stats))
+        .route("/api/v1/logs/ingest", post(cli_logs_ingest))
         .route("/api/v1/apm/endpoints", get(apm_endpoints))
         .route("/api/v1/apm/endpoints/detail", get(apm_endpoint_detail))
         .route("/api/v1/apm/n-plus-one", get(apm_n_plus_one))
@@ -448,6 +463,7 @@ async fn process_decoded_envelope(
     let tx_count = decoded.transactions.len();
     let sess_count = decoded.sessions.len();
     let ci_count = decoded.check_ins.len();
+    let log_count = decoded.logs.len();
     if (tx_count > 0 || sess_count > 0 || ci_count > 0 || !decoded.client_reports.is_empty())
         && let Err(apm::ApmOverload) = app.apm.record_telemetry(
             project_id,
@@ -456,6 +472,11 @@ async fn process_decoded_envelope(
             decoded.check_ins,
             decoded.client_reports,
         )
+    {
+        return rate_limited_transactions_response();
+    }
+    if log_count > 0
+        && let Err(apm::ApmOverload) = app.apm.record_logs(project_id, decoded.logs)
     {
         return rate_limited_transactions_response();
     }
@@ -468,6 +489,7 @@ async fn process_decoded_envelope(
         "transactions_accepted": tx_count,
         "sessions_accepted": sess_count,
         "check_ins_accepted": ci_count,
+        "logs_accepted": log_count,
         "ignored_items": decoded.ignored,
         "queued": true,
         "durability": "sqlite_wal_full"
@@ -610,6 +632,115 @@ async fn otlp_traces_project(
     ingest_otlp_traces(app, Some(project), query, headers, body).await
 }
 
+async fn otlp_logs_root(
+    State(app): State<App>,
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    ingest_otlp_logs(app, None, query, headers, body).await
+}
+
+async fn otlp_logs_project(
+    State(app): State<App>,
+    Path(project): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    ingest_otlp_logs(app, Some(project), query, headers, body).await
+}
+
+fn resolve_otlp_project(
+    app: &App,
+    project: Option<String>,
+    query: &HashMap<String, String>,
+    headers: &HeaderMap,
+) -> Result<i64, ApiError> {
+    let supplied_key = extract_otlp_key(query, headers)
+        .ok_or(ApiError(StatusCode::UNAUTHORIZED, "missing ingest key"))?;
+    if let Some(proj_ref) = project {
+        let proj = app
+            .projects
+            .get(&proj_ref)
+            .ok_or(ApiError(StatusCode::NOT_FOUND, "unknown project"))?;
+        let (pid, expected_key) = proj.value().clone();
+        drop(proj);
+        if !secret_equal(&supplied_key, &expected_key) {
+            return Err(ApiError(StatusCode::UNAUTHORIZED, "invalid ingest key"));
+        }
+        Ok(pid)
+    } else {
+        let entry = app
+            .ingest_keys
+            .get(&supplied_key)
+            .ok_or(ApiError(StatusCode::UNAUTHORIZED, "invalid ingest key"))?;
+        let pid = *entry.value();
+        drop(entry);
+        let proj = app
+            .projects
+            .get(&pid.to_string())
+            .ok_or(ApiError(StatusCode::UNAUTHORIZED, "invalid ingest key"))?;
+        if !secret_equal(&supplied_key, &proj.value().1) {
+            return Err(ApiError(StatusCode::UNAUTHORIZED, "invalid ingest key"));
+        }
+        Ok(pid)
+    }
+}
+
+async fn ingest_otlp_logs(
+    app: App,
+    project: Option<String>,
+    query: HashMap<String, String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let project_id = match resolve_otlp_project(&app, project, &query, &headers) {
+        Ok(pid) => pid,
+        Err(err) => return err.into_response(),
+    };
+    let encoding = headers
+        .get(header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_owned();
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_owned();
+    let is_json = content_type.to_ascii_lowercase().contains("json");
+
+    let Ok(decode_slot) = app.decode_slots.clone().acquire_owned().await else {
+        return ApiError::unavailable().into_response();
+    };
+    let logs = match tokio::task::spawn_blocking(move || {
+        let _slot = decode_slot;
+        oxi_ingest::otlp::decode_otlp_logs(&body, &encoding, &content_type)
+    })
+    .await
+    {
+        Ok(Ok(l)) => l,
+        Ok(Err(e)) => return ApiError(StatusCode::BAD_REQUEST, e.0).into_response(),
+        Err(_) => return ApiError::unavailable().into_response(),
+    };
+
+    if let Err(apm::ApmOverload) = app.apm.record_logs(project_id, logs) {
+        return rate_limited_transactions_response();
+    }
+
+    if is_json {
+        (StatusCode::OK, Json(json!({"partialSuccess":{}}))).into_response()
+    } else {
+        (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/x-protobuf")],
+            oxi_ingest::otlp::encode_otlp_logs_response_proto(0),
+        )
+            .into_response()
+    }
+}
+
 async fn ingest_otlp_traces(
     app: App,
     project: Option<String>,
@@ -617,32 +748,9 @@ async fn ingest_otlp_traces(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let Some(supplied_key) = extract_otlp_key(&query, &headers) else {
-        return ApiError(StatusCode::UNAUTHORIZED, "missing ingest key").into_response();
-    };
-    let project_id = if let Some(proj_ref) = project {
-        let Some(proj) = app.projects.get(&proj_ref) else {
-            return ApiError(StatusCode::NOT_FOUND, "unknown project").into_response();
-        };
-        let (pid, expected_key) = proj.value().clone();
-        drop(proj);
-        if !secret_equal(&supplied_key, &expected_key) {
-            return ApiError(StatusCode::UNAUTHORIZED, "invalid ingest key").into_response();
-        }
-        pid
-    } else {
-        let Some(entry) = app.ingest_keys.get(&supplied_key) else {
-            return ApiError(StatusCode::UNAUTHORIZED, "invalid ingest key").into_response();
-        };
-        let pid = *entry.value();
-        drop(entry);
-        let Some(proj) = app.projects.get(&pid.to_string()) else {
-            return ApiError(StatusCode::UNAUTHORIZED, "invalid ingest key").into_response();
-        };
-        if !secret_equal(&supplied_key, &proj.value().1) {
-            return ApiError(StatusCode::UNAUTHORIZED, "invalid ingest key").into_response();
-        }
-        pid
+    let project_id = match resolve_otlp_project(&app, project, &query, &headers) {
+        Ok(pid) => pid,
+        Err(err) => return err.into_response(),
     };
 
     let encoding = headers
@@ -1093,6 +1201,228 @@ async fn monitors(
     Ok(Json(
         app.db(move |s| s.cron_monitors(q.project_id, env.as_deref(), q.limit))
             .await?,
+    ))
+}
+
+async fn issue_context(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    read_auth(&headers, &app.keys.api_token)?;
+    app.db(move |s| s.issue_context(&id))
+        .await?
+        .map(Json)
+        .ok_or(ApiError(StatusCode::NOT_FOUND, "issue not found"))
+}
+
+#[derive(Deserialize)]
+struct DiagnoseParams {
+    #[serde(default = "default_project_id")]
+    project_id: i64,
+    environment: Option<String>,
+    since_ms: Option<i64>,
+    until_ms: Option<i64>,
+    window_minutes: Option<i64>,
+}
+
+async fn diagnose(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Query(q): Query<DiagnoseParams>,
+) -> Result<Json<Value>, ApiError> {
+    read_auth(&headers, &app.keys.api_token)?;
+    let now = now_ms_u64();
+    let until_ms = q.until_ms.unwrap_or(now);
+    let win_ms = q.window_minutes.unwrap_or(60).clamp(1, 43200) * 60_000;
+    let since_ms = q.since_ms.unwrap_or(until_ms - win_ms);
+    let query = DiagnoseQuery {
+        project_id: q.project_id,
+        environment: q.environment.filter(|s| !s.is_empty()),
+        since_ms,
+        until_ms,
+    };
+    Ok(Json(app.db(move |s| s.diagnose(&query)).await?))
+}
+
+#[derive(Deserialize)]
+struct LogsQueryParams {
+    #[serde(default = "default_project_id")]
+    project_id: i64,
+    environment: Option<String>,
+    service: Option<String>,
+    level: Option<String>,
+    trace_id: Option<String>,
+    span_id: Option<String>,
+    pattern: Option<String>,
+    search: Option<String>,
+    since_ms: Option<i64>,
+    until_ms: Option<i64>,
+    #[serde(default = "default_limit")]
+    limit: usize,
+    #[serde(default)]
+    offset: usize,
+}
+
+async fn logs_query(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Query(q): Query<LogsQueryParams>,
+) -> Result<Json<Value>, ApiError> {
+    read_auth(&headers, &app.keys.api_token)?;
+    if !(1..=200).contains(&q.limit) || q.offset > 1_000_000 {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "invalid pagination"));
+    }
+    let now = now_ms_u64();
+    let until_ms = q.until_ms.unwrap_or(now);
+    let since_ms = q.since_ms.unwrap_or(until_ms - 3_600_000);
+    let query = LogListQuery {
+        project_id: q.project_id,
+        environment: q.environment.filter(|s| !s.is_empty()),
+        service_name: q.service.filter(|s| !s.is_empty()),
+        level: q.level.filter(|s| !s.is_empty()),
+        trace_id: q.trace_id.filter(|s| !s.is_empty()),
+        span_id: q.span_id.filter(|s| !s.is_empty()),
+        pattern_fingerprint: q.pattern.filter(|s| !s.is_empty()),
+        search: q.search.filter(|s| !s.is_empty()),
+        since_ms,
+        until_ms,
+        limit: q.limit,
+        offset: q.offset,
+    };
+    app.db(move |s| s.query_logs(&query)).await.map(Json)
+}
+
+#[derive(Deserialize)]
+struct LogPatternsParams {
+    #[serde(default = "default_project_id")]
+    project_id: i64,
+    environment: Option<String>,
+    service: Option<String>,
+    level: Option<String>,
+    since_ms: Option<i64>,
+    until_ms: Option<i64>,
+    #[serde(default = "default_limit")]
+    limit: usize,
+}
+
+async fn logs_patterns(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Query(q): Query<LogPatternsParams>,
+) -> Result<Json<Value>, ApiError> {
+    read_auth(&headers, &app.keys.api_token)?;
+    if !(1..=100).contains(&q.limit) {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "invalid pagination"));
+    }
+    let now = now_ms_u64();
+    let until_ms = q.until_ms.unwrap_or(now);
+    let since_ms = q.since_ms.unwrap_or(until_ms - 3_600_000);
+    let query = LogPatternQuery {
+        project_id: q.project_id,
+        environment: q.environment.filter(|s| !s.is_empty()),
+        service_name: q.service.filter(|s| !s.is_empty()),
+        level: q.level.filter(|s| !s.is_empty()),
+        since_ms,
+        until_ms,
+        limit: q.limit,
+    };
+    Ok(Json(app.db(move |s| s.log_patterns(&query)).await?))
+}
+
+#[derive(Deserialize)]
+struct LogStatsParams {
+    #[serde(default = "default_project_id")]
+    project_id: i64,
+    environment: Option<String>,
+    service: Option<String>,
+    since_ms: Option<i64>,
+    until_ms: Option<i64>,
+}
+
+async fn logs_stats(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Query(q): Query<LogStatsParams>,
+) -> Result<Json<Value>, ApiError> {
+    read_auth(&headers, &app.keys.api_token)?;
+    let now = now_ms_u64();
+    let until_ms = q.until_ms.unwrap_or(now);
+    let since_ms = q.since_ms.unwrap_or(until_ms - 3_600_000);
+    let query = LogStatsQuery {
+        project_id: q.project_id,
+        environment: q.environment.filter(|s| !s.is_empty()),
+        service_name: q.service.filter(|s| !s.is_empty()),
+        since_ms,
+        until_ms,
+    };
+    Ok(Json(app.db(move |s| s.log_stats(&query)).await?))
+}
+
+fn default_service_name() -> String {
+    "app".into()
+}
+fn default_env_name() -> String {
+    "production".into()
+}
+fn default_log_level() -> String {
+    "info".into()
+}
+
+#[derive(Deserialize)]
+struct CliLogsIngestReq {
+    project_id: Option<i64>,
+    #[serde(default = "default_service_name")]
+    service: String,
+    #[serde(default = "default_env_name")]
+    environment: String,
+    release: Option<String>,
+    #[serde(default = "default_log_level")]
+    level: String,
+    trace_id: Option<String>,
+    #[serde(default)]
+    lines: Vec<String>,
+    #[serde(default)]
+    logs: Vec<oxi_ingest::logs::ExtractedLog>,
+}
+
+async fn cli_logs_ingest(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(req): Json<CliLogsIngestReq>,
+) -> Result<Json<Value>, ApiError> {
+    let project_id = if read_auth(&headers, &app.keys.api_token).is_ok() {
+        req.project_id.unwrap_or(1)
+    } else if let Some(key) = extract_otlp_key(&HashMap::new(), &headers)
+        && let Some(pid) = app.ingest_keys.get(&key).map(|r| *r.value())
+    {
+        pid
+    } else {
+        return Err(ApiError(StatusCode::UNAUTHORIZED, "unauthorized"));
+    };
+
+    let now_ms = now_ms_u64();
+    let defaults = oxi_ingest::logs::CliLogDefaults {
+        service_name: req.service,
+        environment: req.environment,
+        release_name: req.release,
+        default_level: req.level,
+        trace_id: req.trace_id,
+    };
+    let mut batch = Vec::with_capacity((req.lines.len() + req.logs.len()).min(4096));
+    for line in req.lines.into_iter().take(4096) {
+        if let Some(parsed) = oxi_ingest::logs::parse_cli_log_line(&line, &defaults, now_ms) {
+            batch.push(parsed);
+        }
+    }
+    for log in req.logs {
+        if batch.len() >= 4096 {
+            break;
+        }
+        batch.push(log);
+    }
+    Ok(Json(
+        app.db(move |s| s.ingest_logs(project_id, &batch)).await?,
     ))
 }
 

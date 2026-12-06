@@ -3,6 +3,7 @@ use anyhow::Result;
 use oxi_catalog::{
     IssueListQuery, Store,
     apm::{EndpointDetailQuery, EndpointListQuery},
+    logs::{DiagnoseQuery, LogListQuery, LogPatternQuery},
 };
 use serde_json::{Value, json};
 use std::io::{BufRead, Read, Write};
@@ -90,6 +91,15 @@ pub fn handle(store: &Store, req: &Value) -> Option<Value> {
              "annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}},
             {"name":"list_monitors","description":"List Cron Monitor check-in statuses and schedules.",
              "inputSchema":{"type":"object","properties":{"project_id":{"type":"integer","minimum":1},"environment":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":100}},"additionalProperties":false},
+             "annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}},
+            {"name":"diagnose","description":"One-shot cross-signal root-cause diagnosis synthesizing errors, N+1 performance issues, APM endpoint latency breakdown, structured log spikes, releases, and cron monitors.",
+             "inputSchema":{"type":"object","properties":{"project_id":{"type":"integer","minimum":1},"environment":{"type":"string"},"window_minutes":{"type":"integer","minimum":1,"maximum":43200}},"additionalProperties":false},
+             "annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}},
+            {"name":"query_logs","description":"Search structured application logs (OTLP /v1/logs, Sentry logs, CLI shipped logs) filtered by service, level (e.g. warn+, error+), trace_id, pattern, or substring search.",
+             "inputSchema":{"type":"object","properties":{"project_id":{"type":"integer","minimum":1},"environment":{"type":"string"},"service":{"type":"string"},"level":{"type":"string"},"trace_id":{"type":"string"},"pattern":{"type":"string"},"search":{"type":"string"},"window_minutes":{"type":"integer","minimum":1,"maximum":43200},"limit":{"type":"integer","minimum":1,"maximum":200}},"additionalProperties":false},
+             "annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}},
+            {"name":"list_log_patterns","description":"List clustered log message templates ranked by severity and frequency, including spike delta_pct vs previous window and is_new flag.",
+             "inputSchema":{"type":"object","properties":{"project_id":{"type":"integer","minimum":1},"environment":{"type":"string"},"service":{"type":"string"},"level":{"type":"string"},"window_minutes":{"type":"integer","minimum":1,"maximum":43200},"limit":{"type":"integer","minimum":1,"maximum":100}},"additionalProperties":false},
              "annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}}
         ]}),
         "tools/call" => {
@@ -133,18 +143,20 @@ pub fn handle(store: &Store, req: &Value) -> Option<Value> {
                     let id = args["issue_id"]
                         .as_str()
                         .ok_or_else(|| anyhow::anyhow!("issue_id required"))?;
-                    let issue = store
-                        .issue(id)?
+                    let mut ctx = store
+                        .issue_context(id)?
                         .ok_or_else(|| anyhow::anyhow!("Issue not found"))?;
-                    let latest_id = issue["latest_event_id"].as_str().unwrap_or("");
-                    let event = if latest_id.is_empty() {
-                        None
-                    } else if issue["category"] == "performance" {
-                        store.apm_trace(latest_id)?
+                    let raw_ev = ctx
+                        .as_object_mut()
+                        .and_then(|m| m.remove("event"))
+                        .unwrap_or(Value::Null);
+                    let bounded_ev = if raw_ev.is_null() {
+                        bounded(Value::Null)
                     } else {
-                        store.event(latest_id)?
+                        bounded(raw_ev)
                     };
-                    Ok(json!({"issue":issue,"event":bounded(event.unwrap_or(Value::Null))}))
+                    ctx["event"] = bounded_ev;
+                    Ok(ctx)
                 }
                 Some("get_event") => {
                     let id = args["event_id"]
@@ -270,6 +282,100 @@ pub fn handle(store: &Store, req: &Value) -> Option<Value> {
                         .clamp(1, 100) as usize;
                     store.cron_monitors(project_id, environment, limit)
                 }
+                Some("diagnose") => {
+                    let project_id = args.get("project_id").and_then(Value::as_i64).unwrap_or(1);
+                    let environment = args
+                        .get("environment")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    let window_minutes = args
+                        .get("window_minutes")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(60)
+                        .clamp(1, 43200);
+                    let until_ms = now_ms();
+                    let since_ms = until_ms - window_minutes * 60_000;
+                    store.diagnose(&DiagnoseQuery {
+                        project_id,
+                        environment,
+                        since_ms,
+                        until_ms,
+                    })
+                }
+                Some("query_logs") => {
+                    let project_id = args.get("project_id").and_then(Value::as_i64).unwrap_or(1);
+                    let window_minutes = args
+                        .get("window_minutes")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(60)
+                        .clamp(1, 43200);
+                    let limit = args
+                        .get("limit")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(50)
+                        .clamp(1, 200) as usize;
+                    let until_ms = now_ms();
+                    let since_ms = until_ms - window_minutes * 60_000;
+                    store.query_logs(&LogListQuery {
+                        project_id,
+                        environment: args
+                            .get("environment")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                        service_name: args
+                            .get("service")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                        level: args.get("level").and_then(Value::as_str).map(str::to_owned),
+                        trace_id: args
+                            .get("trace_id")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                        span_id: None,
+                        pattern_fingerprint: args
+                            .get("pattern")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                        search: args
+                            .get("search")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                        since_ms,
+                        until_ms,
+                        limit,
+                        offset: 0,
+                    })
+                }
+                Some("list_log_patterns") => {
+                    let project_id = args.get("project_id").and_then(Value::as_i64).unwrap_or(1);
+                    let window_minutes = args
+                        .get("window_minutes")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(60)
+                        .clamp(1, 43200);
+                    let limit = args
+                        .get("limit")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(20)
+                        .clamp(1, 100) as usize;
+                    let until_ms = now_ms();
+                    let since_ms = until_ms - window_minutes * 60_000;
+                    store.log_patterns(&LogPatternQuery {
+                        project_id,
+                        environment: args
+                            .get("environment")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                        service_name: args
+                            .get("service")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                        level: args.get("level").and_then(Value::as_str).map(str::to_owned),
+                        since_ms,
+                        until_ms,
+                        limit,
+                    })
+                }
                 _ => anyhow::bail!("Unknown tool"),
             })();
             match call {
@@ -360,7 +466,7 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .len(),
-            10
+            13
         );
         for (name, args) in [
             ("get_ingestion_status", json!({})),
@@ -469,7 +575,27 @@ mod tests {
                 client_reports: vec![],
                 sessions: vec![],
                 check_ins: vec![],
+                ..Default::default()
             })
+            .unwrap();
+        store
+            .ingest_logs(
+                1,
+                &[oxi_ingest::logs::build_extracted_log(
+                    oxi_ingest::logs::RawLogInput {
+                        timestamp_ms: now_ms,
+                        level: Some("error"),
+                        severity_number: Some(17),
+                        service_name: "rails-shop".into(),
+                        environment: "production".into(),
+                        release_name: None,
+                        trace_id: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()),
+                        span_id: None,
+                        body: "DB deadlock waiting on order 77".into(),
+                        attributes: json!({}),
+                    },
+                )],
+            )
             .unwrap();
         let call = |name, args| {
             handle(
@@ -491,6 +617,9 @@ mod tests {
             ),
             ("list_releases", json!({})),
             ("list_monitors", json!({})),
+            ("diagnose", json!({})),
+            ("query_logs", json!({"level":"error+"})),
+            ("list_log_patterns", json!({})),
         ] {
             let reply = call(name, args);
             assert_eq!(reply["result"]["isError"], false, "{name}: {reply}");

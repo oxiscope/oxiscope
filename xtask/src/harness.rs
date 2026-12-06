@@ -258,7 +258,10 @@ async fn exercise(
         ensure!(
             replies[1]["result"]["tools"]
                 .as_array()
-                .is_some_and(|a| a.len() == 10 && a.iter().any(|t| t["name"] == "list_endpoints")),
+                .is_some_and(|a| a.len() == 13
+                    && a.iter().any(|t| t["name"] == "list_endpoints")
+                    && a.iter().any(|t| t["name"] == "diagnose")
+                    && a.iter().any(|t| t["name"] == "query_logs")),
             "incorrect MCP tool list"
         );
         let context:Value = serde_json::from_str(replies[2]["result"]["content"][0]["text"].as_str().context("missing MCP context")?)?;

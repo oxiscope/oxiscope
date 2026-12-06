@@ -80,6 +80,7 @@
   <button class="active" data-tab="endpoints">Endpoints (Impact)</button>
   <button data-tab="n1">N+1 Offenders</button>
   <button data-tab="issues">Issues (Error + Perf)</button>
+  <button data-tab="logs">Logs (Stream + Patterns)</button>
   <button data-tab="releases">Releases</button>
   <button data-tab="monitors">Cron Monitors</button>
 </nav>
@@ -148,6 +149,31 @@
       </table>
     </div>
     <div id="eventDetail" class="hidden"></div>
+  </section>
+
+  <section id="tab-logs" class="hidden">
+    <div class="card">
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:12px">
+        <h3 style="margin:0">Structured Application Logs</h3>
+        <div class="controls">
+          <select id="logModeSel">
+            <option value="stream" selected>Log Stream</option>
+            <option value="patterns">Clustered Patterns</option>
+          </select>
+          <select id="logLevelSel">
+            <option value="">All Levels</option>
+            <option value="info+">info+</option>
+            <option value="warn+">warn+</option>
+            <option value="error+">error+</option>
+          </select>
+          <input id="logSearchInput" placeholder="search message or trace_id..." style="width:200px">
+        </div>
+      </div>
+      <table>
+        <thead id="logsHead"></thead>
+        <tbody id="logsBody"></tbody>
+      </table>
+    </div>
   </section>
 
   <section id="tab-releases" class="hidden">
@@ -400,6 +426,45 @@ async function loadMonitors() {
     <td class="muted">${new Date(m.last_checkin_ms).toISOString()}</td>
   </tr>`).join('') || '<tr><td colspan="7" class="muted">No cron check-ins recorded.</td></tr>';
 }
+async function loadLogs() {
+  const { since, until } = timeRange();
+  const mode = $('logModeSel').value;
+  const lvl = $('logLevelSel').value;
+  const q = $('logSearchInput').value.trim();
+  const env = $('envInput').value.trim();
+  const qs = new URLSearchParams({ project_id: $('projectSel').value || '1', since_ms: since, until_ms: until, limit: '50' });
+  if (lvl) qs.set('level', lvl);
+  if (env) qs.set('environment', env);
+  if (mode === 'patterns') {
+    const data = await api('/api/v1/logs/patterns?' + qs);
+    $('logsHead').innerHTML = '<tr><th>Level</th><th>Service</th><th>Count</th><th>Template</th><th>Sample Trace</th></tr>';
+    $('logsBody').innerHTML = data.items.map(p => `<tr>
+      <td><span class="badge ${p.level==='error'||p.level==='fatal'?'err':p.level==='warn'?'n1':''}">${esc(p.level)}</span>${p.is_new?' <span class="badge">NEW</span>':''}</td>
+      <td class="mono">${esc(p.service)}</td>
+      <td><strong>${p.count}</strong>${p.delta_pct!=null?` <span class="muted">(${p.delta_pct>=0?'+':''}${p.delta_pct}%)</span>`:''}</td>
+      <td class="mono">${esc(p.pattern_template)}</td>
+      <td>${p.sample_trace_id?`<span class="badge click" data-trace="${esc(p.sample_trace_id)}">${esc(p.sample_trace_id.slice(0,12))}</span>`:'—'}</td>
+    </tr>`).join('') || '<tr><td colspan="5" class="muted">No log patterns in selected window.</td></tr>';
+  } else {
+    if (q) {
+      if (/^[0-9a-fA-F]{16,32}$/.test(q)) qs.set('trace_id', q);
+      else qs.set('search', q);
+    }
+    const data = await api('/api/v1/logs?' + qs);
+    $('logsHead').innerHTML = '<tr><th>Time</th><th>Level</th><th>Service</th><th>Message</th><th>Trace</th></tr>';
+    $('logsBody').innerHTML = data.items.map(l => `<tr>
+      <td class="muted mono">${new Date(l.timestamp_ms).toISOString().slice(11,23)}</td>
+      <td><span class="badge ${l.level==='error'||l.level==='fatal'?'err':l.level==='warn'?'n1':''}">${esc(l.level)}</span></td>
+      <td class="mono">${esc(l.service)}</td>
+      <td class="mono">${esc(l.body)}</td>
+      <td>${l.trace_id?`<span class="badge click" data-trace="${esc(l.trace_id)}">${esc(l.trace_id.slice(0,12))}</span>`:'—'}</td>
+    </tr>`).join('') || '<tr><td colspan="5" class="muted">No logs in selected window.</td></tr>';
+  }
+  $('logsBody').querySelectorAll('[data-trace]').forEach(el => el.onclick = () => {
+    document.querySelector('nav button[data-tab="endpoints"]').click();
+    loadTrace(el.dataset.trace).catch(() => {});
+  });
+}
 async function refresh() {
   if (!token) { $('authGate').classList.remove('hidden'); return; }
   $('authGate').classList.add('hidden');
@@ -407,6 +472,7 @@ async function refresh() {
   if (currentTab === 'endpoints') await loadEndpoints();
   else if (currentTab === 'n1') await loadN1();
   else if (currentTab === 'issues') await loadIssues();
+  else if (currentTab === 'logs') await loadLogs();
   else if (currentTab === 'releases') await loadReleases();
   else await loadMonitors();
 }
@@ -414,9 +480,12 @@ document.querySelectorAll('nav button').forEach(b => b.onclick = () => {
   document.querySelectorAll('nav button').forEach(x => x.classList.remove('active'));
   b.classList.add('active');
   currentTab = b.dataset.tab;
-  ['endpoints', 'n1', 'issues', 'releases', 'monitors'].forEach(t => $('tab-' + t).classList.toggle('hidden', t !== currentTab));
+  ['endpoints', 'n1', 'issues', 'logs', 'releases', 'monitors'].forEach(t => $('tab-' + t).classList.toggle('hidden', t !== currentTab));
   refresh();
 });
+$('logModeSel').onchange = () => loadLogs();
+$('logLevelSel').onchange = () => loadLogs();
+$('logSearchInput').onchange = () => loadLogs();
 $('issueCatSel').onchange = () => loadIssues();
 $('issueStatusSel').onchange = () => loadIssues();
 $('refreshBtn').onclick = refresh;

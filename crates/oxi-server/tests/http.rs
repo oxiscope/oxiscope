@@ -1243,3 +1243,265 @@ async fn tunnel_otlp_sessions_check_ins_regression_and_webhook_alerts() {
     assert!(received_regression);
     wh_handle.abort();
 }
+
+#[tokio::test]
+async fn structured_logs_otlp_patterns_issue_context_and_diagnose() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let keys = store.credentials().unwrap();
+    let app = oxi_server::router(oxi_server::App::new(store).unwrap());
+
+    let trace_id = "abababababababababababababababab";
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let base_secs = (now_ms as f64) / 1000.0;
+
+    // 1. Ship an error event sharing trace_id
+    let ev_id = "88888888888848888888888888888881";
+    let err_env = format!(
+        "{{}}\n{{\"type\":\"event\"}}\n{}",
+        json!({
+            "event_id": ev_id,
+            "level": "error",
+            "contexts": {"trace": {"trace_id": trace_id}},
+            "exception": {"values": [{
+                "type": "ActiveRecord::ConnectionTimeoutError",
+                "value": "could not obtain a connection from the pool",
+                "stacktrace": {"frames": [{"filename": "app/models/order.rb", "function": "reserve!", "lineno": 42, "in_app": true}]}
+            }]}
+        })
+    );
+    let r = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/1/envelope/?sentry_key={}", keys.ingest_key))
+                .body(Body::from(err_env))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    wait_for_indexing(&app, &keys.api_token).await;
+
+    // 2. Ship Sentry Structured Logs (`"type": "log"`)
+    let sentry_log_env = format!(
+        "{}\n{}\n{}",
+        json!({"sdk": {"name": "sentry.ruby.rails"}}),
+        json!({"type": "log"}),
+        json!({
+            "items": [
+                {
+                    "timestamp": base_secs,
+                    "level": "error",
+                    "trace_id": trace_id,
+                    "body": "Pool timeout waiting 5000ms for connection 12",
+                    "attributes": {"service.name": {"value": "rails-shop", "type": "string"}}
+                },
+                {
+                    "timestamp": base_secs + 0.05,
+                    "level": "error",
+                    "trace_id": trace_id,
+                    "body": "Pool timeout waiting 5020ms for connection 19",
+                    "attributes": {"service.name": {"value": "rails-shop", "type": "string"}}
+                }
+            ]
+        })
+    );
+    let r = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/1/envelope/?sentry_key={}", keys.ingest_key))
+                .body(Body::from(sentry_log_env))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let b: Value = serde_json::from_slice(&to_bytes(r.into_body(), 10000).await.unwrap()).unwrap();
+    assert_eq!(b["logs_accepted"], 2);
+
+    // 3. Ship OTLP Protobuf `/v1/logs` and OTLP JSON `/api/1/otlp/v1/logs`
+    let proto_logs = oxi_ingest::otlp::encode_sample_otlp_logs_proto(
+        "nextjs-web",
+        &[0xab; 16],
+        (now_ms as u64) * 1_000_000,
+        "SSR render retry on /checkout after 120ms",
+        13,
+        "WARN",
+    );
+    let r = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/logs")
+                .header("content-type", "application/x-protobuf")
+                .header("authorization", format!("Bearer {}", keys.ingest_key))
+                .body(Body::from(proto_logs))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(r.headers()["content-type"], "application/x-protobuf");
+
+    let json_logs = json!({
+        "resourceLogs": [{
+            "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "edge"}}]},
+            "scopeLogs": [{"logRecords": [{"timeUnixNano": ((now_ms as u64) * 1_000_000).to_string(), "severityNumber": 17, "body": {"stringValue": "Edge gateway 502"}, "traceId": trace_id}]}]
+        }]
+    });
+    let r = app
+        .clone()
+        .oneshot(
+            Request::post("/api/1/otlp/v1/logs")
+                .header("content-type", "application/json")
+                .header("x-oxiscope-key", &keys.ingest_key)
+                .body(Body::from(json_logs.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+
+    // Flush sharded log rollups + buffered logs
+    let flush = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/apm/flush")
+                .header("authorization", format!("Bearer {}", keys.api_token))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(flush.status(), StatusCode::OK);
+
+    // 4. Synchronous CLI ingest endpoint
+    let cli_res = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/logs/ingest")
+                .header("authorization", format!("Bearer {}", keys.api_token))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "project_id": 1,
+                        "service": "worker",
+                        "trace_id": trace_id,
+                        "lines": [
+                            "ERROR Failed job 42 trace_id=abababababababababababababababab",
+                            "{\"level\":\"info\",\"msg\":\"Worker shutdown completed\"}"
+                        ]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cli_res.status(), StatusCode::OK);
+    let cli_b: Value =
+        serde_json::from_slice(&to_bytes(cli_res.into_body(), 10000).await.unwrap()).unwrap();
+    assert_eq!(cli_b["accepted"], 2);
+
+    // 5. Query /api/v1/logs, /patterns, /stats, /issues/{id}/context, and /diagnose
+    let logs_r = app
+        .clone()
+        .oneshot(
+            Request::get(format!(
+                "/api/v1/logs?project_id=1&trace_id={trace_id}&level=warn%2B"
+            ))
+            .header("authorization", format!("Bearer {}", keys.api_token))
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(logs_r.status(), StatusCode::OK);
+    let logs_v: Value =
+        serde_json::from_slice(&to_bytes(logs_r.into_body(), 65536).await.unwrap()).unwrap();
+    assert!(logs_v["items"].as_array().unwrap().len() >= 4);
+
+    let pat_r = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/logs/patterns?project_id=1&level=error%2B")
+                .header("authorization", format!("Bearer {}", keys.api_token))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pat_r.status(), StatusCode::OK);
+    let pat_v: Value =
+        serde_json::from_slice(&to_bytes(pat_r.into_body(), 65536).await.unwrap()).unwrap();
+    assert!(
+        pat_v["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["count"] == 2)
+    );
+
+    let st_r = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/logs/stats?project_id=1")
+                .header("authorization", format!("Bearer {}", keys.api_token))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_r.status(), StatusCode::OK);
+    let st_v: Value =
+        serde_json::from_slice(&to_bytes(st_r.into_body(), 65536).await.unwrap()).unwrap();
+    assert!(st_v["error_logs"].as_u64().unwrap() >= 4);
+
+    let iss_r = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/issues?project_id=1")
+                .header("authorization", format!("Bearer {}", keys.api_token))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let iss_v: Value =
+        serde_json::from_slice(&to_bytes(iss_r.into_body(), 65536).await.unwrap()).unwrap();
+    let issue_id = iss_v["items"][0]["id"].as_str().unwrap();
+
+    let ctx_r = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/api/v1/issues/{issue_id}/context"))
+                .header("authorization", format!("Bearer {}", keys.api_token))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ctx_r.status(), StatusCode::OK);
+    let ctx_v: Value =
+        serde_json::from_slice(&to_bytes(ctx_r.into_body(), 65536).await.unwrap()).unwrap();
+    assert_eq!(ctx_v["in_app_frames"][0]["filename"], "app/models/order.rb");
+    assert!(ctx_v["correlated_logs"].as_array().unwrap().len() >= 4);
+
+    let diag_r = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/diagnose?project_id=1")
+                .header("authorization", format!("Bearer {}", keys.api_token))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(diag_r.status(), StatusCode::OK);
+    let diag_v: Value =
+        serde_json::from_slice(&to_bytes(diag_r.into_body(), 65536).await.unwrap()).unwrap();
+    assert_ne!(diag_v["health_status"], "healthy");
+    assert!(!diag_v["findings"].as_array().unwrap().is_empty());
+}
