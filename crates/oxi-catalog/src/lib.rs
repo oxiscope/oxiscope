@@ -1,7 +1,8 @@
 //! SQLite POC store. Durable atomic error batches, multi-project registry,
 //! unified error+performance issues with regression detection, release health,
-//! cron monitors, and schema-v4 APM rollups + Zstd exemplar traces.
+//! cron monitors, structured logs, and schema-v5 APM rollups + Zstd exemplar traces.
 pub mod apm;
+pub mod logs;
 
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -168,7 +169,7 @@ impl Store {
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA cache_size=-4096;")?;
         let version: u32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if version > 4 {
+        if version > 5 {
             bail!("database schema is newer than this binary");
         }
         let tx = conn.transaction()?;
@@ -298,7 +299,38 @@ impl Store {
                 status TEXT NOT NULL,
                 duration_ms REAL,
                 timestamp_ms INTEGER NOT NULL);
-            CREATE INDEX IF NOT EXISTS cron_checkins_lookup ON cron_checkins(project_id, monitor_slug, timestamp_ms DESC);")?;
+            CREATE INDEX IF NOT EXISTS cron_checkins_lookup ON cron_checkins(project_id, monitor_slug, timestamp_ms DESC);
+            CREATE TABLE IF NOT EXISTS logs (
+                id TEXT PRIMARY KEY,
+                project_id INTEGER NOT NULL DEFAULT 1,
+                timestamp_ms INTEGER NOT NULL,
+                level TEXT NOT NULL,
+                severity_number INTEGER NOT NULL,
+                service_name TEXT NOT NULL,
+                environment TEXT NOT NULL,
+                release_name TEXT,
+                trace_id TEXT,
+                span_id TEXT,
+                pattern_fingerprint TEXT NOT NULL,
+                pattern_template TEXT NOT NULL,
+                body TEXT NOT NULL,
+                attributes_json TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS logs_project_time ON logs(project_id, timestamp_ms DESC);
+            CREATE INDEX IF NOT EXISTS logs_trace_id ON logs(trace_id, timestamp_ms ASC) WHERE trace_id IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS logs_pattern_time ON logs(project_id, pattern_fingerprint, timestamp_ms DESC);
+            CREATE TABLE IF NOT EXISTS log_rollups_1m (
+                project_id INTEGER NOT NULL,
+                environment TEXT NOT NULL,
+                service_name TEXT NOT NULL,
+                level TEXT NOT NULL,
+                pattern_fingerprint TEXT NOT NULL,
+                bucket_minute INTEGER NOT NULL,
+                sample_template TEXT NOT NULL,
+                sample_body TEXT NOT NULL,
+                sample_trace_id TEXT,
+                count INTEGER NOT NULL,
+                PRIMARY KEY(project_id, environment, service_name, level, pattern_fingerprint, bucket_minute));
+            CREATE INDEX IF NOT EXISTS log_rollups_time ON log_rollups_1m(project_id, bucket_minute DESC);")?;
         ensure_column(&tx, "events", "trace_id", "TEXT")?;
         ensure_column(&tx, "events", "project_id", "INTEGER NOT NULL DEFAULT 1")?;
         ensure_column(&tx, "inbox", "project_id", "INTEGER NOT NULL DEFAULT 1")?;
@@ -336,7 +368,7 @@ impl Store {
         tx.execute_batch(
             "CREATE INDEX IF NOT EXISTS events_trace ON events(trace_id) WHERE trace_id IS NOT NULL;
              CREATE INDEX IF NOT EXISTS issues_filter ON issues(project_id, status, category, last_seen DESC);
-             PRAGMA user_version=4;",
+             PRAGMA user_version=5;",
         )?;
         for key in ["ingest_key", "api_token"] {
             let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
@@ -1525,7 +1557,7 @@ mod inbox_tests {
                 .conn
                 .query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
                 .unwrap(),
-            4
+            5
         );
     }
 
@@ -1745,6 +1777,7 @@ mod apm_tests {
                 schedule_type: Some("crontab".into()),
                 schedule_value: Some("0 2 * * *".into()),
             }],
+            ..Default::default()
         };
         let stats = store.flush_apm_batch(&batch).unwrap();
         assert_eq!(stats.rollups_written, 1);
@@ -1837,10 +1870,129 @@ mod apm_tests {
         assert_eq!(mons["items"][0]["monitor_slug"], "nightly-sync");
         assert_eq!(mons["items"][0]["ok_count"], 2);
 
+        let log_batch = vec![
+            oxi_ingest::logs::build_extracted_log(oxi_ingest::logs::RawLogInput {
+                timestamp_ms: now_ms,
+                level: Some("error"),
+                severity_number: Some(17),
+                service_name: "rails-shop".into(),
+                environment: "production".into(),
+                release_name: Some("shop@1.0".into()),
+                trace_id: Some(trace_id.into()),
+                span_id: None,
+                body: "DB lock timeout on order 1001".into(),
+                attributes: json!({"order_id": 1001}),
+            }),
+            oxi_ingest::logs::build_extracted_log(oxi_ingest::logs::RawLogInput {
+                timestamp_ms: now_ms + 50,
+                level: Some("error"),
+                severity_number: Some(17),
+                service_name: "rails-shop".into(),
+                environment: "production".into(),
+                release_name: Some("shop@1.0".into()),
+                trace_id: Some(trace_id.into()),
+                span_id: None,
+                body: "DB lock timeout on order 2002".into(),
+                attributes: json!({"order_id": 2002}),
+            }),
+            oxi_ingest::logs::build_extracted_log(oxi_ingest::logs::RawLogInput {
+                timestamp_ms: now_ms - 120_000,
+                level: Some("warn"),
+                severity_number: Some(13),
+                service_name: "rails-shop".into(),
+                environment: "production".into(),
+                release_name: Some("shop@1.0".into()),
+                trace_id: None,
+                span_id: None,
+                body: "Slow cache lookup 45ms".into(),
+                attributes: json!({}),
+            }),
+        ];
+        let ing_logs = store.ingest_logs(2, &log_batch).unwrap();
+        assert_eq!(ing_logs["accepted"], 3);
+        assert_eq!(ing_logs["patterns"], 2);
+
+        let queried = store
+            .query_logs(&logs::LogListQuery {
+                project_id: 2,
+                environment: Some("production".into()),
+                service_name: Some("rails-shop".into()),
+                level: Some("error+".into()),
+                trace_id: Some(trace_id.into()),
+                span_id: None,
+                pattern_fingerprint: None,
+                search: Some("lock timeout".into()),
+                since_ms: now_ms - 60_000,
+                until_ms: now_ms + 60_000,
+                limit: 10,
+                offset: 0,
+            })
+            .unwrap();
+        assert_eq!(queried["items"].as_array().unwrap().len(), 2);
+
+        let patterns = store
+            .log_patterns(&logs::LogPatternQuery {
+                project_id: 2,
+                environment: None,
+                service_name: None,
+                level: Some("warn+".into()),
+                since_ms: now_ms - 60_000,
+                until_ms: now_ms + 60_000,
+                limit: 10,
+            })
+            .unwrap();
+        assert_eq!(patterns["items"].as_array().unwrap().len(), 1);
+        assert_eq!(patterns["items"][0]["count"], 2);
+        assert_eq!(patterns["items"][0]["is_new"], true);
+
+        let stats = store
+            .log_stats(&logs::LogStatsQuery {
+                project_id: 2,
+                environment: None,
+                service_name: None,
+                since_ms: now_ms - 60_000,
+                until_ms: now_ms + 60_000,
+            })
+            .unwrap();
+        assert_eq!(stats["error_logs"], 2);
+
+        let trace_with_logs = store.apm_trace(trace_id).unwrap().unwrap();
+        assert_eq!(
+            trace_with_logs["correlated_logs"].as_array().unwrap().len(),
+            2
+        );
+
+        let err_issues = store
+            .issues_filtered(&IssueListQuery {
+                project_id: Some(1),
+                status: None,
+                category: Some("error".into()),
+                limit: 10,
+                offset: 0,
+            })
+            .unwrap();
+        let err_issue_id = err_issues["items"][0]["id"].as_str().unwrap();
+        let ctx = store.issue_context(err_issue_id).unwrap().unwrap();
+        assert_eq!(ctx["correlated_logs"].as_array().unwrap().len(), 2);
+        assert_eq!(ctx["linked_trace"]["transaction"], "OrdersController#show");
+
+        let diag = store
+            .diagnose(&logs::DiagnoseQuery {
+                project_id: 2,
+                environment: Some("production".into()),
+                since_ms: now_ms - 180_000,
+                until_ms: now_ms + 60_000,
+            })
+            .unwrap();
+        assert_ne!(diag["health_status"], "healthy");
+        assert!(!diag["findings"].as_array().unwrap().is_empty());
+
         let pruned = store.prune_apm(now_ms + 1, bucket_minute + 1, 100).unwrap();
         assert_eq!(pruned["deleted_traces"], 1);
         assert_eq!(pruned["deleted_rollups"], 1);
         assert_eq!(pruned["deleted_sql_rollups"], 1);
         assert_eq!(pruned["deleted_sessions"], 1);
+        assert_eq!(pruned["deleted_logs"], 2);
+        assert!(pruned["deleted_log_rollups"].as_i64().unwrap() >= 1);
     }
 }

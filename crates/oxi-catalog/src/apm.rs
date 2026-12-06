@@ -126,6 +126,8 @@ pub struct ApmFlushBatch {
     pub client_reports: Vec<ClientReportDelta>,
     pub sessions: Vec<SessionRollupDelta>,
     pub check_ins: Vec<CheckInRecord>,
+    pub log_rollups: Vec<crate::logs::LogRollupDelta>,
+    pub logs: Vec<crate::logs::LogEntry>,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -135,6 +137,7 @@ pub struct ApmFlushStats {
     pub traces_written: usize,
     pub sessions_written: usize,
     pub check_ins_written: usize,
+    pub logs_written: usize,
     #[serde(skip)]
     pub alerts: Vec<IssueAlert>,
 }
@@ -216,6 +219,8 @@ impl Store {
             && batch.client_reports.is_empty()
             && batch.sessions.is_empty()
             && batch.check_ins.is_empty()
+            && batch.log_rollups.is_empty()
+            && batch.logs.is_empty()
         {
             return Ok(ApmFlushStats::default());
         }
@@ -494,6 +499,7 @@ impl Store {
                     err_delta,
                 ])?;
             }
+            crate::logs::write_log_deltas(&tx, &batch.log_rollups, &batch.logs)?;
         }
         tx.commit()?;
         Ok(ApmFlushStats {
@@ -502,6 +508,7 @@ impl Store {
             traces_written: batch.traces.len(),
             sessions_written: batch.sessions.len(),
             check_ins_written: batch.check_ins.len(),
+            logs_written: batch.logs.len(),
             alerts,
         })
     }
@@ -536,6 +543,14 @@ impl Store {
             "DELETE FROM cron_checkins WHERE rowid IN (SELECT rowid FROM cron_checkins WHERE timestamp_ms < ?1 LIMIT ?2)",
             params![trace_before_ms, limit],
         )?;
+        let deleted_logs = tx.execute(
+            "DELETE FROM logs WHERE rowid IN (SELECT rowid FROM logs WHERE timestamp_ms < ?1 LIMIT ?2)",
+            params![trace_before_ms, limit],
+        )?;
+        let deleted_log_rollups = tx.execute(
+            "DELETE FROM log_rollups_1m WHERE rowid IN (SELECT rowid FROM log_rollups_1m WHERE bucket_minute < ?1 LIMIT ?2)",
+            params![rollup_before_minute, limit],
+        )?;
         tx.commit()?;
         Ok(json!({
             "deleted_traces": deleted_traces,
@@ -543,6 +558,8 @@ impl Store {
             "deleted_sql_rollups": deleted_sql,
             "deleted_sessions": deleted_sessions,
             "deleted_checkins": deleted_checkins,
+            "deleted_logs": deleted_logs,
+            "deleted_log_rollups": deleted_log_rollups,
         }))
     }
 
@@ -1070,6 +1087,12 @@ impl Store {
             Vec::new()
         };
 
+        let correlated_logs = if let Some(tid) = trace.trace_id.as_deref() {
+            crate::logs::query_logs_for_trace(&self.conn, tid, 50)?
+        } else {
+            Vec::new()
+        };
+
         Ok(Some(json!({
             "event_id": trace.event_id,
             "project_id": trace.project_id,
@@ -1093,6 +1116,7 @@ impl Store {
             "has_n_plus_one": trace.has_n_plus_one,
             "sample_reason": trace.sample_reason,
             "linked_errors": linked_errors,
+            "correlated_logs": correlated_logs,
             "payload": payload,
         })))
     }
