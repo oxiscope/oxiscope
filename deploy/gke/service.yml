@@ -1,0 +1,24 @@
+# ClusterIP service for Oxiscope:
+# - In-cluster Rails/Sidekiq pods send telemetry directly to `http://<key>@oxiscope.default.svc.cluster.local:8080/<project_id>`
+#   ($0/GB egress, <1ms VPC latency).
+# - External traffic (CLI `oxi`, `/mcp`, `/ui/`, browser tunnel) enters via Gateway API (`httproute.yml`) on port 80 -> 8080.
+apiVersion: v1
+kind: Service
+metadata:
+  name: oxiscope
+  namespace: default
+spec:
+  type: ClusterIP
+  selector:
+    app: oxiscope
+  ports:
+    - name: http
+      protocol: TCP
+      port: 80
+      targetPort: 8080
+      appProtocol: http # Keep HTTP/1.1 upstream so SSE (`/mcp` & `/api/v1/stream`) works without ALB H2 framing issues.
+    - name: ingest
+      protocol: TCP
+      port: 8080
+      targetPort: 8080
+      appProtocol: http

@@ -1,0 +1,41 @@
+# Exposes Oxiscope HTTPS API, Streamable HTTP `/mcp`, Web UI, and public browser tunnel
+# through `app-gateway` while keeping unrouted paths 404 at the load balancer.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: oxiscope
+  namespace: default
+spec:
+  parentRefs:
+    - name: app-gateway
+  hostnames:
+    - "oxi.example.com"
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /api/
+        - path:
+            type: PathPrefix
+            value: /v1/
+        - path:
+            type: PathPrefix
+            value: /mcp
+        - path:
+            type: PathPrefix
+            value: /ui/
+        - path:
+            type: PathPrefix
+            value: /health/
+      filters:
+        # Optional GKE Gateway header normalization so client region headers cannot be spoofed.
+        - type: RequestHeaderModifier
+          requestHeaderModifier:
+            set:
+              - name: X-Client-Region
+                value: "{client_region}"
+              - name: X-Client-Region-Subdivision
+                value: "{client_region_subdivision}"
+      backendRefs:
+        - name: oxiscope
+          port: 80

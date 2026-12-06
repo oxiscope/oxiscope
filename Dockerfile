@@ -7,7 +7,8 @@ COPY xtask ./xtask
 RUN cargo build --release --locked -p oxi-server
 
 FROM debian:bookworm-slim
-RUN groupadd --gid 10001 oxiscope && useradd --uid 10001 --gid 10001 --no-create-home oxiscope \
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid 10001 oxiscope && useradd --uid 10001 --gid 10001 --no-create-home oxiscope \
     && mkdir /data && chown 10001:10001 /data
 COPY --from=build /src/target/release/oxiscope /usr/local/bin/oxiscope
 RUN ln -s /usr/local/bin/oxiscope /usr/local/bin/oxi

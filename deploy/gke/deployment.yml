@@ -1,0 +1,180 @@
+# Single-writer Oxiscope APM, error tracking, and structured log collector on GKE (`asia-east1`).
+#
+# Critical SQLite WAL invariants:
+#   - `replicas: 1` and `strategy: Recreate` prevent concurrent multi-pod writers on the RWO PVC.
+#   - Never attach a horizontal pod autoscaler (`replicas > 1`) to this Deployment.
+#   - The `gcs-backup` sidecar shares `/data` on the SAME Pod so online `oxiscope backup` runs
+#     without triggering `ReadWriteOnce` Multi-Attach errors across cluster nodes.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: oxiscope
+  namespace: default
+  labels:
+    app: oxiscope
+    tier: observability
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: oxiscope
+  template:
+    metadata:
+      labels:
+        app: oxiscope
+        tier: observability
+    spec:
+      serviceAccountName: oxiscope
+      # Covers the ~44s GKE Gateway NEG detach lag + 30s in-flight drain.
+      terminationGracePeriodSeconds: 90
+      securityContext:
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        runAsNonRoot: true
+      initContainers:
+        - name: copy-oxiscope-bin
+          # Or use ghcr.io/oxiscope/oxiscope:latest directly.
+          image: asia-east1-docker.pkg.dev/PROJECT_ID/containers/oxiscope:IMAGE_TAG
+          imagePullPolicy: IfNotPresent
+          command:
+            - /bin/sh
+            - -c
+            - cp /usr/local/bin/oxiscope /opt/bin/oxiscope && chmod 0755 /opt/bin/oxiscope
+          volumeMounts:
+            - name: shared-bin
+              mountPath: /opt/bin
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+      containers:
+        - name: oxiscope
+          # Or use ghcr.io/oxiscope/oxiscope:latest directly.
+          image: asia-east1-docker.pkg.dev/PROJECT_ID/containers/oxiscope:IMAGE_TAG
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: OXISCOPE_DATA_DIR
+              value: /data
+            - name: OXISCOPE_HOST
+              value: 0.0.0.0
+            - name: PORT
+              value: "8080"
+            - name: OXISCOPE_BASE_URL
+              value: "https://oxi.example.com"
+            # Calibrated against real Rails 8.1 + GraphQL list endpoint baselines (~50k-91k allocs).
+            - name: OXISCOPE_HIGH_ALLOCATIONS_WARN
+              value: "100000"
+            - name: OXISCOPE_HIGH_ALLOCATIONS_CRITICAL
+              value: "250000"
+            - name: OXISCOPE_INDEX_CATCH_UP
+              value: "true"
+            - name: OXISCOPE_HTTP_SLOTS
+              value: "256"
+            - name: OXISCOPE_DECODE_SLOTS
+              value: "16"
+            - name: OXISCOPE_APM_FLUSH_MS
+              value: "1000"
+            # Optional secret keys for shadow mirroring and HMAC-signed Sentry-compatible webhooks:
+            #   OXISCOPE_FORWARD_ERRORS_DSN
+            #   OXISCOPE_ALERT_WEBHOOK_URL
+            #   OXISCOPE_ALERT_WEBHOOK_SECRET
+          envFrom:
+            - secretRef:
+                name: oxiscope-secrets
+                optional: true
+          ports:
+            - name: http
+              containerPort: 8080
+          lifecycle:
+            preStop:
+              exec:
+                command: ["/bin/sh", "-c", "sleep 50"]
+          readinessProbe:
+            httpGet:
+              path: /health/ready
+              port: http
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /health/live
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 15
+          resources:
+            requests:
+              cpu: 250m
+              memory: 256Mi
+            limits:
+              cpu: "2"
+              memory: 1Gi
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: tmp
+              mountPath: /tmp
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+
+        - name: gcs-backup
+          image: google/cloud-sdk:slim
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: OXISCOPE_BACKUP_GCS_BUCKET
+              value: ""
+            - name: OXISCOPE_BACKUP_INTERVAL_SEC
+              value: "86400"
+          command:
+            - /bin/sh
+            - -c
+            - |
+              set -eu
+              while true; do
+                sleep "${OXISCOPE_BACKUP_INTERVAL_SEC:-86400}"
+                if [ -z "${OXISCOPE_BACKUP_GCS_BUCKET:-}" ]; then
+                  continue
+                fi
+                stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+                snap="/tmp/oxiscope-${stamp}.sqlite"
+                gz="/tmp/oxiscope-${stamp}.sqlite.gz"
+                sha="/tmp/oxiscope-${stamp}.sqlite.gz.sha256"
+                /opt/bin/oxiscope --data-dir /data backup "$snap"
+                gzip -c "$snap" > "$gz"
+                sha256sum "$gz" > "$sha"
+                gcloud storage cp "$gz" "$sha" "gs://${OXISCOPE_BACKUP_GCS_BUCKET}/oxiscope/"
+                rm -f "$snap" "$gz" "$sha"
+              done
+          resources:
+            requests:
+              cpu: 25m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: shared-bin
+              mountPath: /opt/bin
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: oxiscope-data
+        - name: shared-bin
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}

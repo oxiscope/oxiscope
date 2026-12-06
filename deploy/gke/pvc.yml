@@ -1,0 +1,14 @@
+# Single-writer SQLite WAL storage on GKE PD-SSD (`premium-rwo`).
+# Block-backed persistent storage is required; do not substitute NFS or GCS FUSE.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: oxiscope-data
+  namespace: default
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: premium-rwo
+  resources:
+    requests:
+      storage: 50Gi
