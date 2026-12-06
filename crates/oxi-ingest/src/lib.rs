@@ -176,6 +176,17 @@ fn parse(bytes: &[u8]) -> Result<Envelope, DecodeError> {
                 let tx = apm::extract_transaction(payload, &envelope.header)?;
                 envelope.transactions.push(tx);
             }
+            "span" => {
+                if payload.len() > MAX_TRANSACTION {
+                    return Err(DecodeError("span batch exceeds 4 MiB"));
+                }
+                envelope
+                    .transactions
+                    .extend(apm::extract_span_v2_transactions(
+                        payload,
+                        &envelope.header,
+                    )?);
+            }
             "session" => {
                 if let Some(sess) = apm::extract_session(payload)? {
                     envelope.sessions.push(sess);

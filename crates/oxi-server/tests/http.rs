@@ -1185,6 +1185,46 @@ async fn tunnel_otlp_sessions_check_ins_regression_and_webhook_alerts() {
     .unwrap();
     assert!(ui_html.contains("OTel + Sentry APM"));
 
+    // Sentry v11 SpanStreaming v2 (`"type": "span"`) envelope via project endpoint
+    let span_v2_env = format!(
+        "{}\n{}\n{}",
+        json!({"sdk": {"name": "sentry.javascript.node"}}),
+        json!({"type": "span"}),
+        json!({
+            "version": 2,
+            "items": [{
+                "name": "GET /api/v11-probe",
+                "span_id": "1234567890abcdef",
+                "trace_id": "fedcba0987654321fedcba0987654321",
+                "start_timestamp": 1764974880.000,
+                "end_timestamp": 1764974880.040,
+                "is_segment": true,
+                "status": "ok",
+                "attributes": {
+                    "sentry.op": {"value": "http.server", "type": "string"},
+                    "sentry.sdk.name": {"value": "sentry.javascript.node", "type": "string"}
+                }
+            }]
+        })
+    );
+    let sv2_res = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/{}/envelope/", web_proj.id))
+                .header(
+                    "x-sentry-auth",
+                    format!("Sentry sentry_key={}", web_proj.ingest_key),
+                )
+                .body(Body::from(span_v2_env))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sv2_res.status(), StatusCode::OK);
+    let sv2_body: Value =
+        serde_json::from_slice(&to_bytes(sv2_res.into_body(), 10000).await.unwrap()).unwrap();
+    assert_eq!(sv2_body["transactions_accepted"], 1);
+
     let received_regression = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
             if alerts

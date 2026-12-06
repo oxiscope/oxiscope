@@ -662,6 +662,361 @@ pub fn extract_transaction(
     })
 }
 
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum SpanV2Container {
+    Batch { items: Vec<RawSpanV2> },
+    Single(RawSpanV2),
+}
+
+#[derive(Deserialize)]
+struct RawSpanV2 {
+    name: Option<String>,
+    span_id: Option<String>,
+    trace_id: Option<String>,
+    parent_span_id: Option<String>,
+    start_timestamp: Option<EpochMicros>,
+    end_timestamp: Option<EpochMicros>,
+    timestamp: Option<EpochMicros>,
+    is_segment: Option<bool>,
+    status: Option<String>,
+    op: Option<String>,
+    #[serde(default)]
+    attributes: serde_json::Map<String, Value>,
+}
+
+fn unwrap_span_v2_attr(v: &Value) -> &Value {
+    v.get("value").unwrap_or(v)
+}
+
+fn span_v2_attr_str<'a>(attrs: &'a serde_json::Map<String, Value>, key: &str) -> Option<&'a str> {
+    attrs
+        .get(key)
+        .map(unwrap_span_v2_attr)
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+}
+
+fn span_v2_attr_u64(attrs: &serde_json::Map<String, Value>, key: &str) -> Option<u64> {
+    attrs
+        .get(key)
+        .map(unwrap_span_v2_attr)
+        .and_then(|v| match v {
+            Value::Number(n) => n.as_u64(),
+            Value::String(s) => s.parse().ok(),
+            _ => None,
+        })
+}
+
+fn span_v2_platform(sdk_name: Option<&str>, op: &str) -> String {
+    if let Some(sdk) = sdk_name {
+        let low = sdk.to_ascii_lowercase();
+        if low.contains("browser") || low.contains("react") {
+            return "javascript".into();
+        }
+        if low.contains("nextjs")
+            || low.contains("node")
+            || low.contains("bun")
+            || low.contains("deno")
+        {
+            return "node".into();
+        }
+        if low.contains("ruby") || low.contains("rails") {
+            return "ruby".into();
+        }
+        if low.contains("python") {
+            return "python".into();
+        }
+        if low.contains("rust") {
+            return "rust".into();
+        }
+    }
+    if op == "pageload" || op == "navigation" || op.starts_with("ui.") || op.starts_with("browser.")
+    {
+        "javascript".into()
+    } else {
+        "unknown".into()
+    }
+}
+
+pub fn extract_span_v2_transactions(
+    payload: &[u8],
+    envelope_header: &Value,
+) -> Result<Vec<ExtractedTransaction>, DecodeError> {
+    let container: SpanV2Container =
+        serde_json::from_slice(payload).map_err(|_| DecodeError("invalid span v2 JSON"))?;
+    let items = match container {
+        SpanV2Container::Batch { items } => items,
+        SpanV2Container::Single(s) => {
+            if s.name.is_none() && s.span_id.is_none() && s.trace_id.is_none() {
+                return Ok(Vec::new());
+            }
+            vec![s]
+        }
+    };
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut groups: HashMap<String, Vec<RawSpanV2>> = HashMap::new();
+    for item in items {
+        let key = span_v2_attr_str(&item.attributes, "sentry.segment.id")
+            .map(normalize_hex_id)
+            .or_else(|| {
+                if item.is_segment == Some(true) {
+                    item.span_id.as_deref().map(normalize_hex_id)
+                } else {
+                    None
+                }
+            })
+            .or_else(|| item.trace_id.as_deref().map(normalize_hex_id))
+            .unwrap_or_else(|| "default".to_owned());
+        groups.entry(key).or_default().push(item);
+    }
+
+    let header_trace = envelope_header.get("trace");
+    let header_sdk = envelope_header.pointer("/sdk/name").and_then(Value::as_str);
+    let header_ev_id = envelope_header.get("event_id").and_then(Value::as_str);
+
+    let mut out = Vec::with_capacity(groups.len());
+    for (seg_key, mut spans) in groups {
+        let root_idx = spans
+            .iter()
+            .position(|s| s.is_segment == Some(true))
+            .or_else(|| {
+                spans.iter().position(|s| {
+                    s.span_id.as_deref().map(normalize_hex_id).as_deref() == Some(seg_key.as_str())
+                })
+            })
+            .or_else(|| spans.iter().position(|s| s.parent_span_id.is_none()))
+            .unwrap_or(0);
+        let root = spans.swap_remove(root_idx);
+
+        let root_op = root
+            .op
+            .as_deref()
+            .or_else(|| span_v2_attr_str(&root.attributes, "sentry.op"))
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default")
+            .to_owned();
+        let transaction_name: String = span_v2_attr_str(&root.attributes, "sentry.segment.name")
+            .or(root.name.as_deref())
+            .or_else(|| {
+                spans
+                    .iter()
+                    .find_map(|s| span_v2_attr_str(&s.attributes, "sentry.segment.name"))
+            })
+            .or_else(|| {
+                header_trace
+                    .and_then(|t| t.get("transaction"))
+                    .and_then(Value::as_str)
+            })
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("<unlabeled>")
+            .chars()
+            .take(240)
+            .collect();
+        let environment: String = span_v2_attr_str(&root.attributes, "sentry.environment")
+            .or_else(|| {
+                header_trace
+                    .and_then(|t| t.get("environment"))
+                    .and_then(Value::as_str)
+            })
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("production")
+            .chars()
+            .take(64)
+            .collect();
+        let release_name: Option<String> = span_v2_attr_str(&root.attributes, "sentry.release")
+            .or_else(|| {
+                header_trace
+                    .and_then(|t| t.get("release"))
+                    .and_then(Value::as_str)
+            })
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.chars().take(128).collect());
+        let sdk_name = span_v2_attr_str(&root.attributes, "sentry.sdk.name").or(header_sdk);
+        let platform = span_v2_platform(sdk_name, &root_op);
+        let trace_id = root
+            .trace_id
+            .as_deref()
+            .or_else(|| spans.iter().find_map(|s| s.trace_id.as_deref()))
+            .or_else(|| {
+                header_trace
+                    .and_then(|t| t.get("trace_id"))
+                    .and_then(Value::as_str)
+            })
+            .map(normalize_hex_id)
+            .filter(|s| !s.is_empty());
+
+        let root_start = root.start_timestamp.map(|t| t.0);
+        let root_end = root.end_timestamp.or(root.timestamp).map(|t| t.0);
+        let min_start = spans
+            .iter()
+            .filter_map(|s| s.start_timestamp.map(|t| t.0))
+            .fold(root_start, |acc, v| Some(acc.map_or(v, |a| a.min(v))));
+        let max_end = spans
+            .iter()
+            .filter_map(|s| s.end_timestamp.or(s.timestamp).map(|t| t.0))
+            .fold(root_end, |acc, v| Some(acc.map_or(v, |a| a.max(v))));
+        let tx_start = root_start
+            .or(min_start)
+            .unwrap_or_else(|| now_millis() * 1000);
+        let tx_end = root_end.or(max_end).unwrap_or(tx_start).max(tx_start);
+        let duration_us = tx_end.saturating_sub(tx_start) as u64;
+        let timestamp_ms = tx_end / 1000;
+
+        let status = root
+            .status
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("ok")
+            .to_owned();
+        let http_status =
+            span_v2_attr_u64(&root.attributes, "http.response.status_code").unwrap_or(200);
+        let is_error =
+            !matches!(status.as_str(), "" | "ok" | "unset" | "cancelled") || http_status >= 500;
+
+        let child_ops: Vec<String> = spans
+            .iter()
+            .take(MAX_SPANS_PER_TX)
+            .map(|s| {
+                s.op.as_deref()
+                    .or_else(|| span_v2_attr_str(&s.attributes, "sentry.op"))
+                    .unwrap_or("default")
+                    .to_owned()
+            })
+            .collect();
+        let child_sources: Vec<Option<String>> = spans
+            .iter()
+            .take(MAX_SPANS_PER_TX)
+            .map(|s| {
+                let file = span_v2_attr_str(&s.attributes, "code.filepath")
+                    .or_else(|| span_v2_attr_str(&s.attributes, "filepath"))?;
+                let mut src = file.to_owned();
+                if let Some(line) = span_v2_attr_u64(&s.attributes, "code.lineno")
+                    .or_else(|| span_v2_attr_u64(&s.attributes, "lineno"))
+                {
+                    src.push(':');
+                    src.push_str(&line.to_string());
+                }
+                if let Some(func) = span_v2_attr_str(&s.attributes, "code.function")
+                    .or_else(|| span_v2_attr_str(&s.attributes, "function"))
+                {
+                    src.push_str(" in ");
+                    src.push_str(func);
+                }
+                Some(src.chars().take(200).collect())
+            })
+            .collect();
+
+        let metrics = compute_span_metrics(
+            spans
+                .iter()
+                .take(MAX_SPANS_PER_TX)
+                .enumerate()
+                .map(|(i, s)| SpanMetricInput {
+                    op: child_ops[i].as_str(),
+                    description: s.name.as_deref(),
+                    start_us: s.start_timestamp.map(|t| t.0),
+                    end_us: s.end_timestamp.or(s.timestamp).map(|t| t.0),
+                    cached: s
+                        .attributes
+                        .get("cache.hit")
+                        .map(unwrap_span_v2_attr)
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    sql_override: span_v2_attr_str(&s.attributes, "db.query.text")
+                        .or_else(|| span_v2_attr_str(&s.attributes, "db.statement")),
+                    db_system: span_v2_attr_str(&s.attributes, "db.system"),
+                    source_location: child_sources[i].clone(),
+                    allocations: 0,
+                }),
+            tx_start,
+            tx_end,
+            duration_us,
+        );
+
+        let event_id = header_ev_id
+            .filter(|_| groups_single(&out))
+            .and_then(|id| uuid::Uuid::parse_str(id).ok())
+            .map(|u| u.simple().to_string())
+            .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
+
+        let sentry_spans: Vec<Value> = spans
+            .iter()
+            .take(MAX_SPANS_PER_TX)
+            .enumerate()
+            .map(|(i, s)| {
+                let st = s.start_timestamp.map(|t| (t.0 as f64) / 1_000_000.0);
+                let et = s
+                    .end_timestamp
+                    .or(s.timestamp)
+                    .map(|t| (t.0 as f64) / 1_000_000.0);
+                json!({
+                    "span_id": s.span_id,
+                    "parent_span_id": s.parent_span_id,
+                    "trace_id": s.trace_id.as_deref().or(trace_id.as_deref()),
+                    "op": child_ops[i],
+                    "description": s.name,
+                    "start_timestamp": st,
+                    "timestamp": et,
+                    "data": s.attributes,
+                })
+            })
+            .collect();
+
+        let synthesized = json!({
+            "event_id": event_id,
+            "type": "transaction",
+            "platform": platform,
+            "transaction": transaction_name,
+            "environment": environment,
+            "release": release_name,
+            "start_timestamp": (tx_start as f64) / 1_000_000.0,
+            "timestamp": (tx_end as f64) / 1_000_000.0,
+            "contexts": {
+                "trace": {
+                    "trace_id": trace_id,
+                    "span_id": root.span_id,
+                    "op": root_op,
+                    "status": status,
+                }
+            },
+            "spans": sentry_spans,
+        });
+
+        out.push(ExtractedTransaction {
+            event_id,
+            trace_id,
+            transaction_name,
+            environment,
+            release_name,
+            platform,
+            op: root_op,
+            status,
+            is_error,
+            timestamp_ms,
+            duration_us,
+            db_us: metrics.db_us,
+            view_us: metrics.view_us,
+            cache_us: metrics.cache_us,
+            http_us: metrics.http_us,
+            app_us: metrics.app_us,
+            span_count: (spans.len() + 1).min(u32::MAX as usize) as u32,
+            allocations: 0,
+            has_n_plus_one: metrics.has_n_plus_one,
+            sql_groups: metrics.sql_groups,
+            raw_payload: synthesized.to_string().into_bytes(),
+        });
+    }
+    Ok(out)
+}
+
+fn groups_single(existing: &[ExtractedTransaction]) -> bool {
+    existing.is_empty()
+}
+
 pub struct SpanMetricInput<'a> {
     pub op: &'a str,
     pub description: Option<&'a str>,
@@ -1446,5 +1801,79 @@ mod tests {
         hist.record_us(2_000_000); // miserable (>1200ms)
         assert!(hist.apdex(300_000) > 0.4 && hist.apdex(300_000) < 0.6);
         assert!(hist.user_misery(1_200_000) > 0.05);
+    }
+
+    #[test]
+    fn extracts_sentry_v11_span_streaming_v2_segments_and_n_plus_one() {
+        let mut items = vec![json!({
+            "name": "GET /api/orders",
+            "span_id": "9ae145610f5a6948",
+            "trace_id": "fc9818a3c02c48529a6637071b6268d2",
+            "start_timestamp": 1796519186.000,
+            "end_timestamp": 1796519186.100,
+            "is_segment": true,
+            "status": "ok",
+            "attributes": {
+                "sentry.op": {"value": "http.server", "type": "string"},
+                "sentry.segment.name": {"value": "GET /api/orders", "type": "string"},
+                "sentry.segment.id": {"value": "9ae145610f5a6948", "type": "string"},
+                "sentry.sdk.name": {"value": "sentry.javascript.node", "type": "string"},
+                "sentry.release": {"value": "nextjs-web@1.0.0", "type": "string"},
+                "sentry.environment": {"value": "production", "type": "string"}
+            }
+        })];
+        for i in 0..6 {
+            items.push(json!({
+                "name": format!("SELECT \"products\".* FROM \"products\" WHERE \"id\" = {i}"),
+                "span_id": format!("8e43afcbd1943e5{i}"),
+                "trace_id": "fc9818a3c02c48529a6637071b6268d2",
+                "parent_span_id": "9ae145610f5a6948",
+                "start_timestamp": 1796519186.010 + (i as f64) * 0.010,
+                "end_timestamp": 1796519186.015 + (i as f64) * 0.010,
+                "is_segment": false,
+                "status": "ok",
+                "attributes": {
+                    "sentry.op": {"value": "db.prisma", "type": "string"},
+                    "db.system": {"value": "postgresql", "type": "string"},
+                    "code.filepath": {"value": "app/api/orders/route.ts", "type": "string"},
+                    "code.lineno": {"value": 16, "type": "integer"},
+                    "sentry.segment.name": {"value": "GET /api/orders", "type": "string"},
+                    "sentry.segment.id": {"value": "9ae145610f5a6948", "type": "string"}
+                }
+            }));
+        }
+        let payload = json!({ "version": 2, "items": items }).to_string();
+        let header = json!({ "sdk": { "name": "sentry.javascript.node" } });
+        let txs = extract_span_v2_transactions(payload.as_bytes(), &header).unwrap();
+        assert_eq!(txs.len(), 1);
+        let tx = &txs[0];
+        assert_eq!(tx.transaction_name, "GET /api/orders");
+        assert_eq!(tx.platform, "node");
+        assert_eq!(tx.op, "http.server");
+        assert_eq!(tx.release_name.as_deref(), Some("nextjs-web@1.0.0"));
+        assert!(tx.has_n_plus_one);
+        assert_eq!(tx.db_us, 30_000);
+        assert_eq!(tx.app_us, 70_000);
+        assert_eq!(
+            tx.sql_groups[0].source_location.as_deref(),
+            Some("app/api/orders/route.ts:16")
+        );
+
+        let browser_single = json!({
+            "name": "/checkout",
+            "span_id": "1111222233334444",
+            "trace_id": "aaaabbbbccccddddeeeeffff11112222",
+            "start_timestamp": 1796519186.0,
+            "end_timestamp": 1796519186.050,
+            "is_segment": true,
+            "attributes": {
+                "sentry.op": {"value": "pageload", "type": "string"},
+                "sentry.sdk.name": {"value": "sentry.javascript.browser", "type": "string"}
+            }
+        })
+        .to_string();
+        let b_txs = extract_span_v2_transactions(browser_single.as_bytes(), &json!({})).unwrap();
+        assert_eq!(b_txs[0].platform, "javascript");
+        assert_eq!(b_txs[0].op, "pageload");
     }
 }
