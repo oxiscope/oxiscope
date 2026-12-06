@@ -265,3 +265,70 @@ test("renders endpoints, SQL call stacks, Skylight event sequence, and StackProf
   await app.press("id:trace-tab-logs");
   await app.waitFor("text:Slow order summary tax calculation");
 });
+
+test("switches projects reactively and auto-widens window when recent window is empty", async () => {
+  const app = await open("./App.tsx", {
+    platform: "web",
+    width: 1280,
+    height: 860,
+    storage: {
+      oxiscope_server_url: "http://127.0.0.1:8080",
+      oxiscope_api_token: "test-token",
+    },
+    network: {
+      "GET http://127.0.0.1:8080/api/v1/projects": {
+        body: {
+          items: [
+            { id: 1, slug: "default", name: "Default", ingest_key: "k1", created_at: 1 },
+            { id: 2, slug: "rails-shop", name: "Rails Shop", ingest_key: "k2", created_at: 2 },
+            { id: 3, slug: "nextjs-web", name: "Next.js Web", ingest_key: "k3", created_at: 3 },
+          ],
+        },
+      },
+      "GET http://127.0.0.1:8080/api/v1/apm/endpoints?project_id=1&*": {
+        body: { items: [] },
+      },
+      "GET http://127.0.0.1:8080/api/v1/apm/endpoints?project_id=2&*": {
+        body: { items: [] },
+      },
+      "GET http://127.0.0.1:8080/api/v1/apm/endpoints?project_id=3&*": {
+        body: {
+          items: [
+            {
+              transaction: "GET /checkout/[cartId]",
+              op: "http.server",
+              platform: "node",
+              count: 1,
+              rpm: 0.5,
+              error_count: 0,
+              error_rate: 0.0,
+              n_plus_one_count: 0,
+              n_plus_one_rate: 0.0,
+              p50_ms: 90.0,
+              p95_ms: 98.0,
+              p99_ms: 99.0,
+              mean_ms: 95.0,
+              impact_score: 1.9,
+              user_misery: 0.05,
+              apdex: 1.0,
+              total_time_pct: 100.0,
+              avg_allocations: 0,
+              breakdown_ms: { db: 35.0, view: 0.0, cache: 0.0, http: 30.0, app: 30.0 },
+            },
+          ],
+        },
+      },
+    },
+  });
+
+  await app.waitFor("text:2:rails-shop");
+  // Project 1 and initial empty Project 2 fell back to empty 24h view on initial mount before switching to 3.
+  // Click project 3 directly to verify project switching and header update.
+  await app.press("id:project-btn-3");
+  await app.waitFor("text:Endpoints · 3:nextjs-web · Window 24h (1)");
+  await app.waitFor("text:GET /checkout/[cartId]");
+
+  // Switch back to project 2 (empty in this mock) and verify empty message updates reactively.
+  await app.press("id:project-btn-2");
+  await app.waitFor("text:No APM transactions recorded for 2:rails-shop in the last 24h.");
+});

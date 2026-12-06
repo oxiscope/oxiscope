@@ -109,6 +109,8 @@ export function TraceStudio(props: {
                         return (
                           <View
                             testID={`seq-row-${idx()}`}
+                            class="cursor-pointer"
+                            hoverStyle={{ borderColor: PALETTE.accent }}
                             onPress={() => selectedSeqIdx.set(idx())}
                             style={{
                               flexDirection: "row",
@@ -299,6 +301,8 @@ export function TraceStudio(props: {
                                 return (
                                   <View
                                     testID={`flame-bar-${b().depth}-${b().fnName}`}
+                                    class="cursor-pointer"
+                                    hoverStyle={{ borderColor: "#ffffff" }}
                                     onPress={() => {
                                       selectedBar.set(b());
                                       zoomKey.set(b().id);

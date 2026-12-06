@@ -49,11 +49,12 @@ function App() {
   const currentTab = signal<MainTab>("endpoints");
   const projects = signal<Project[]>([]);
   const projectId = signal(1);
-  const windowMins = signal(60);
+  const windowMins = signal(1440);
   const opClass = signal<"all" | "web" | "browser" | "job">("all");
   const envFilter = signal("");
   const loading = signal(false);
   const statusMsg = signal("");
+  const infoMsg = signal("");
 
   const endpoints = signal<EndpointItem[]>([]);
   const endpointDetail = signal<EndpointDetail | null>(null);
@@ -70,9 +71,18 @@ function App() {
   const releases = signal<ReleaseItem[]>([]);
   const monitors = signal<MonitorItem[]>([]);
 
-  function timeRange() {
+  function timeRange(mins = windowMins()) {
     const until = Date.now();
-    return { since: until - windowMins() * 60_000, until };
+    return { since: until - mins * 60_000, until };
+  }
+
+  function activeProjectLabel(): string {
+    const cur = projects().find((p) => p.id === projectId());
+    return cur ? `${cur.id}:${cur.slug}` : `project ${projectId()}`;
+  }
+
+  function activeWindowLabel(): string {
+    return windowChoices.find((w) => w[0] === windowMins())?.[1] ?? `${windowMins()}m`;
   }
 
   async function callApi<T>(path: string, opts?: { method?: string; body?: unknown }): Promise<T> {
@@ -87,11 +97,13 @@ function App() {
     }
   }
 
-  async function loadTabData() {
+  async function loadTabData(opts?: { autoWiden?: boolean; preferNonEmptyProject?: boolean }) {
     if (!apiToken().trim()) {
       authOpen.set(true);
       return;
     }
+    const autoWiden = opts?.autoWiden ?? false;
+    const preferNonEmptyProject = opts?.preferNonEmptyProject ?? false;
     loading.set(true);
     statusMsg.set("");
     try {
@@ -113,7 +125,51 @@ function App() {
         const res = await callApi<{ items: EndpointItem[] }>(
           `/api/v1/apm/endpoints?project_id=${projectId()}&op_class=${opClass()}&since_ms=${since}&until_ms=${until}&sort=impact&limit=50${envQs}`,
         );
-        endpoints.set(res.items ?? []);
+        let items = res.items ?? [];
+        if (items.length === 0 && preferNonEmptyProject && projectId() === 1 && (projRes.items?.length ?? 0) > 1) {
+          const candidate = projRes.items.find((p) => p.slug !== "default" && p.id !== projectId());
+          if (candidate) {
+            const candRes = await callApi<{ items: EndpointItem[] }>(
+              `/api/v1/apm/endpoints?project_id=${candidate.id}&op_class=${opClass()}&since_ms=${since}&until_ms=${until}&sort=impact&limit=50${envQs}`,
+            );
+            let candItems = candRes.items ?? [];
+            let widenedTo30d = false;
+            if (candItems.length === 0 && windowMins() < 43200) {
+              const { since: sinceWide, until: untilWide } = timeRange(43200);
+              const wideCandRes = await callApi<{ items: EndpointItem[] }>(
+                `/api/v1/apm/endpoints?project_id=${candidate.id}&op_class=${opClass()}&since_ms=${sinceWide}&until_ms=${untilWide}&sort=impact&limit=50${envQs}`,
+              );
+              if ((wideCandRes.items ?? []).length > 0) {
+                candItems = wideCandRes.items ?? [];
+                widenedTo30d = true;
+              }
+            }
+            if (candItems.length > 0) {
+              batch(() => {
+                projectId.set(candidate.id);
+                if (widenedTo30d) windowMins.set(43200);
+                items = candItems;
+                infoMsg.set(
+                  widenedTo30d
+                    ? `Switched to active project ${candidate.id}:${candidate.slug} and expanded window to 30d.`
+                    : `Switched to active project ${candidate.id}:${candidate.slug}.`,
+                );
+              });
+            }
+          }
+        }
+        if (items.length === 0 && autoWiden && windowMins() < 43200) {
+          const { since: sinceWide, until: untilWide } = timeRange(43200);
+          const wideRes = await callApi<{ items: EndpointItem[] }>(
+            `/api/v1/apm/endpoints?project_id=${projectId()}&op_class=${opClass()}&since_ms=${sinceWide}&until_ms=${untilWide}&sort=impact&limit=50${envQs}`,
+          );
+          if ((wideRes.items ?? []).length > 0) {
+            items = wideRes.items ?? [];
+            windowMins.set(43200);
+            infoMsg.set("Window auto-expanded to 30d to display recorded traffic.");
+          }
+        }
+        endpoints.set(items);
       } else if (tab === "n1") {
         const res = await callApi<{ items: SqlQueryItem[] }>(
           `/api/v1/apm/n-plus-one?project_id=${projectId()}&since_ms=${since}&until_ms=${until}&limit=50${envQs}`,
@@ -211,7 +267,7 @@ function App() {
     });
     await Storage.setItem(STORAGE_URL_KEY, cleanUrl);
     await Storage.setItem(STORAGE_TOKEN_KEY, cleanTok);
-    await loadTabData();
+    await loadTabData({ autoWiden: true, preferNonEmptyProject: true });
   }
 
   // Bootstrap connection from URL fragment (#token=... / oxiscope://connect?...) or persisted Storage.
@@ -241,7 +297,7 @@ function App() {
       }
     }
     if (effectiveToken) {
-      await loadTabData();
+      await loadTabData({ autoWiden: true, preferNonEmptyProject: true });
     } else {
       authOpen.set(true);
     }
@@ -259,7 +315,7 @@ function App() {
       draftToken.set(parsed.token);
       await Storage.setItem(STORAGE_TOKEN_KEY, parsed.token);
       authOpen.set(false);
-      await loadTabData();
+      await loadTabData({ autoWiden: true, preferNonEmptyProject: true });
     }
   });
 
@@ -277,6 +333,8 @@ function App() {
     [60, "1h"],
     [360, "6h"],
     [1440, "24h"],
+    [10080, "7d"],
+    [43200, "30d"],
   ];
 
   const opChoices: Array<["all" | "web" | "browser" | "job", string]> = [
@@ -312,12 +370,14 @@ function App() {
             <Each of={windowChoices} key={(w) => w[0]}>
               {(w) => (
                 <ActionBtn
+                  testID={`window-btn-${w()[0]}`}
                   label={w()[1]}
                   small
                   active={windowMins() === w()[0]}
                   onPress={() => {
+                    infoMsg.set("");
                     windowMins.set(w()[0]);
-                    loadTabData();
+                    loadTabData({ autoWiden: false });
                   }}
                 />
               )}
@@ -339,7 +399,7 @@ function App() {
               label={loading() ? "Loading..." : "Refresh"}
               small
               primary
-              onPress={() => loadTabData()}
+              onPress={() => loadTabData({ autoWiden: false })}
               testID="refresh-btn"
             />
             <ActionBtn
@@ -379,6 +439,7 @@ function App() {
               <Each of={projects()} key={(p) => p.id}>
                 {(p) => (
                   <ActionBtn
+                    testID={`project-btn-${p().id}`}
                     label={`${p().id}:${p().slug}`}
                     small
                     active={projectId() === p().id}
@@ -386,7 +447,8 @@ function App() {
                       projectId.set(p().id);
                       endpointDetail.set(null);
                       traceDetail.set(null);
-                      loadTabData();
+                      infoMsg.set("");
+                      loadTabData({ autoWiden: true });
                     }}
                   />
                 )}
@@ -395,6 +457,9 @@ function App() {
           </If>
         </View>
 
+        <If when={Boolean(infoMsg())}>
+          <Text style={{ color: PALETTE.accent, fontSize: 12 }}>{infoMsg()}</Text>
+        </If>
         <If when={Boolean(statusMsg())}>
           <Text style={{ color: PALETTE.danger, fontSize: 12 }}>{statusMsg()}</Text>
         </If>
@@ -406,6 +471,13 @@ function App() {
             <View style={{ gap: 16 }}>
               <EndpointsTable
                 items={endpoints}
+                projectLabel={activeProjectLabel}
+                windowLabel={activeWindowLabel}
+                onWidenWindow={() => {
+                  windowMins.set(43200);
+                  infoMsg.set("");
+                  loadTabData({ autoWiden: false });
+                }}
                 onSelectEndpoint={(tx) => openEndpointDetail(tx)}
               />
               <EndpointDetailStudio
@@ -544,13 +616,15 @@ function App() {
                       const l = () => lAcc();
                       return (
                         <View
+                          class="cursor-pointer"
+                          hoverStyle={{ borderColor: PALETTE.accent }}
                           onPress={() => {
                             if (l().trace_id) {
                               currentTab.set("endpoints");
                               openTraceDetail(l().trace_id!);
                             }
                           }}
-                          style={{ padding: 9, borderRadius: 6, backgroundColor: PALETTE.surface2, gap: 3 }}
+                          style={{ padding: 9, borderRadius: 6, backgroundColor: PALETTE.surface2, borderColor: "transparent", borderWidth: 1, gap: 3 }}
                         >
                           <View style={{ flexDirection: "row", gap: 6, alignItems: "center" }}>
                             <Badge label={l().level} tone={l().level === "error" || l().level === "fatal" ? "err" : l().level === "warn" ? "warn" : "accent"} />

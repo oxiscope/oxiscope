@@ -4,14 +4,31 @@ import { ActionBtn, Badge, BreakdownBar, BreakdownLegend, Card, isInAppFrameLine
 
 export function EndpointsTable(props: {
   items: () => EndpointItem[];
+  projectLabel: () => string;
+  windowLabel: () => string;
+  onWidenWindow?: () => void;
   onSelectEndpoint: (txName: string) => void;
 }) {
   return (
     <Card>
-      <BreakdownLegend />
+      <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+        <Text style={{ color: PALETTE.text, fontSize: 14, fontWeight: "700" }}>
+          {`Endpoints · ${props.projectLabel()} · Window ${props.windowLabel()} (${props.items().length})`}
+        </Text>
+        <BreakdownLegend />
+      </View>
       <If
         when={props.items().length > 0}
-        else={<Text style={{ color: PALETTE.muted, fontSize: 13 }}>No APM transactions recorded in this window yet.</Text>}
+        else={
+          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
+            <Text style={{ color: PALETTE.muted, fontSize: 13 }}>
+              {`No APM transactions recorded for ${props.projectLabel()} in the last ${props.windowLabel()}.`}
+            </Text>
+            <If when={Boolean(props.onWidenWindow)}>
+              <ActionBtn label="Expand to 30d" small onPress={() => props.onWidenWindow?.()} testID="expand-window-btn" />
+            </If>
+          </View>
+        }
       >
         <View style={{ gap: 6 }}>
           <Each of={props.items()} key={(r) => `${r.transaction}|${r.op}`}>
@@ -20,6 +37,8 @@ export function EndpointsTable(props: {
               return (
                 <View
                   testID={`endpoint-row-${idx()}`}
+                  class="cursor-pointer"
+                  hoverStyle={{ borderColor: PALETTE.accent }}
                   onPress={() => props.onSelectEndpoint(r().transaction)}
                   style={{
                     flexDirection: "row",
@@ -80,23 +99,22 @@ export function EndpointsTable(props: {
   );
 }
 
-function HistogramBars(props: { buckets: HistogramBucket[] }) {
-  const maxC = Math.max(1, ...props.buckets.map((b) => b.count));
-  const shown = props.buckets.slice(0, 20);
+function HistogramBars(props: { buckets: () => HistogramBucket[] }) {
+  const shown = () => props.buckets().slice(0, 20);
+  const maxC = () => Math.max(1, ...shown().map((b) => b.count));
   return (
     <View style={{ gap: 6 }}>
       <If
-        when={shown.length > 0}
+        when={shown().length > 0}
         else={<Text style={{ color: PALETTE.muted, fontSize: 12 }}>No histogram buckets available.</Text>}
       >
         <View style={{ flexDirection: "row", alignItems: "flex-end", height: 96, gap: 4, paddingTop: 8 }}>
-          <Each of={shown} key={(b) => b.bucket}>
+          <Each of={shown()} key={(b) => b.bucket}>
             {(bucket) => {
               const b = () => bucket();
-              const h = Math.max(6, Math.round((b().count / maxC) * 76));
               return (
                 <View style={{ flex: 1, alignItems: "center", gap: 3 }}>
-                  <View style={{ width: "100%", height: h, backgroundColor: PALETTE.accent, borderRadius: 3 }} />
+                  <View style={{ width: "100%", height: Math.max(6, Math.round((b().count / maxC()) * 76)), backgroundColor: PALETTE.accent, borderRadius: 3 }} />
                   <Text style={{ color: PALETTE.muted, fontSize: 9 }}>{`${Math.round(b().min_ms)}`}</Text>
                 </View>
               );
@@ -151,7 +169,7 @@ export function EndpointDetailStudio(props: {
               <View style={{ flex: 1, minWidth: 280, gap: 8 }}>
                 <Text style={{ color: PALETTE.text, fontSize: 14, fontWeight: "700" }}>Latency Distribution (ms)</Text>
                 <View style={{ backgroundColor: PALETTE.surface2, borderColor: PALETTE.border, borderWidth: 1, borderRadius: 8, padding: 12 }}>
-                  <HistogramBars buckets={d().histogram} />
+                  <HistogramBars buckets={() => d().histogram} />
                 </View>
               </View>
 
@@ -164,6 +182,8 @@ export function EndpointDetailStudio(props: {
                       return (
                         <View
                           testID={`exemplar-trace-${idx()}`}
+                          class="cursor-pointer"
+                          hoverStyle={{ borderColor: PALETTE.accent }}
                           onPress={() => props.onSelectTrace(t().event_id)}
                           style={{
                             flexDirection: "row",
@@ -258,6 +278,8 @@ export function EndpointDetailStudio(props: {
                       return (
                         <View
                           testID={`sql-row-${idx()}`}
+                          class="cursor-pointer"
+                          hoverStyle={{ borderColor: PALETTE.accent }}
                           onPress={() =>
                             expandedSqlFp.set(isOpen() ? null : s().sql_fingerprint)
                           }
