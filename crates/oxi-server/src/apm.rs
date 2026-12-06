@@ -6,7 +6,8 @@ use oxi_catalog::{
     IssueAlert, Store,
     apm::{
         ApmFlushBatch, ApmFlushStats, ApmProfileRecord, ApmRollupDelta, ApmSegmentRollupDelta,
-        ApmSqlRollupDelta, ApmTraceRecord, CheckInRecord, ClientReportDelta, SessionRollupDelta,
+        ApmSqlRollupDelta, ApmTraceRecord, CheckInRecord, ClientReportDelta, DeployActivityDelta,
+        HIGH_ALLOCATIONS_WARN, SessionRollupDelta,
     },
     logs::{LogEntry, LogRollupDelta},
 };
@@ -196,6 +197,20 @@ struct ClientReportKey {
 }
 
 #[derive(Clone, Hash, PartialEq, Eq)]
+struct DeployKey {
+    project_id: i64,
+    environment: String,
+    release_name: String,
+}
+
+struct DeployAcc {
+    first_seen_ms: i64,
+    last_seen_ms: i64,
+    tx_count: u64,
+    error_count: u64,
+}
+
+#[derive(Clone, Hash, PartialEq, Eq)]
 struct LogRollupKey {
     project_id: i64,
     environment: String,
@@ -225,6 +240,7 @@ struct SharedState {
     sql_rollups: DashMap<SqlRollupKey, SqlRollupAcc>,
     client_reports: DashMap<ClientReportKey, u64>,
     sessions: DashMap<SessionKey, SessionAcc>,
+    deploys: DashMap<DeployKey, DeployAcc>,
     log_rollups: DashMap<LogRollupKey, LogRollupAcc>,
     check_ins: Mutex<Vec<CheckInRecord>>,
     traces: Mutex<Vec<ApmTraceRecord>>,
@@ -283,6 +299,7 @@ impl ApmAggregator {
             sql_rollups: DashMap::with_shard_amount(64),
             client_reports: DashMap::new(),
             sessions: DashMap::new(),
+            deploys: DashMap::new(),
             log_rollups: DashMap::with_shard_amount(32),
             check_ins: Mutex::new(Vec::with_capacity(64)),
             traces: Mutex::new(Vec::with_capacity(64)),
@@ -425,6 +442,22 @@ impl ApmAggregator {
 
         if shared.sessions.len() < hard_cap {
             for s in sessions {
+                let ts_ms = s.bucket_minute.saturating_mul(60_000);
+                if !s.release.trim().is_empty() && shared.deploys.len() < hard_cap {
+                    let d_key = DeployKey {
+                        project_id,
+                        environment: s.environment.clone(),
+                        release_name: s.release.clone(),
+                    };
+                    let mut d_acc = shared.deploys.entry(d_key).or_insert_with(|| DeployAcc {
+                        first_seen_ms: ts_ms,
+                        last_seen_ms: ts_ms,
+                        tx_count: 0,
+                        error_count: 0,
+                    });
+                    d_acc.first_seen_ms = d_acc.first_seen_ms.min(ts_ms);
+                    d_acc.last_seen_ms = d_acc.last_seen_ms.max(ts_ms);
+                }
                 let key = SessionKey {
                     project_id,
                     environment: s.environment,
@@ -562,6 +595,32 @@ impl ApmAggregator {
                 }
             }
 
+            if let Some(rel) = tx
+                .release_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && shared.deploys.len() < hard_cap
+            {
+                let d_key = DeployKey {
+                    project_id,
+                    environment: tx.environment.clone(),
+                    release_name: rel.to_owned(),
+                };
+                let mut d_acc = shared.deploys.entry(d_key).or_insert_with(|| DeployAcc {
+                    first_seen_ms: tx.timestamp_ms,
+                    last_seen_ms: tx.timestamp_ms,
+                    tx_count: 0,
+                    error_count: 0,
+                });
+                d_acc.first_seen_ms = d_acc.first_seen_ms.min(tx.timestamp_ms);
+                d_acc.last_seen_ms = d_acc.last_seen_ms.max(tx.timestamp_ms);
+                d_acc.tx_count = d_acc.tx_count.saturating_add(1);
+                if tx.is_error {
+                    d_acc.error_count = d_acc.error_count.saturating_add(1);
+                }
+            }
+
             let is_profiled = profiled_tx_ids.contains(&tx.event_id)
                 || tx
                     .trace_id
@@ -593,6 +652,7 @@ impl ApmAggregator {
                     http_us: tx.http_us,
                     app_us: tx.app_us,
                     span_count: tx.span_count,
+                    allocations: tx.allocations,
                     has_n_plus_one: tx.has_n_plus_one,
                     sample_reason: reason.to_owned(),
                     payload_zstd,
@@ -703,6 +763,8 @@ fn choose_sample_reason(
         "error"
     } else if tx.has_n_plus_one {
         "n_plus_one"
+    } else if tx.allocations >= HIGH_ALLOCATIONS_WARN {
+        "high_allocations"
     } else if is_profiled {
         "profiled"
     } else if tx.duration_us >= 250_000 {
@@ -826,6 +888,21 @@ fn flush_once(store: &mut Store, shared: &SharedState) -> anyhow::Result<ApmFlus
                 errored_sessions: acc.errored_sessions,
                 crashed_sessions: acc.crashed_sessions,
                 abnormal_sessions: acc.abnormal_sessions,
+            });
+        }
+    }
+
+    let deploy_keys: Vec<DeployKey> = shared.deploys.iter().map(|r| r.key().clone()).collect();
+    for k in deploy_keys {
+        if let Some((key, acc)) = shared.deploys.remove(&k) {
+            batch.deploys.push(DeployActivityDelta {
+                project_id: key.project_id,
+                environment: key.environment,
+                release_name: key.release_name,
+                first_seen_ms: acc.first_seen_ms,
+                last_seen_ms: acc.last_seen_ms,
+                tx_count: acc.tx_count,
+                error_count: acc.error_count,
             });
         }
     }

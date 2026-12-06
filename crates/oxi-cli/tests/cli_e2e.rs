@@ -111,6 +111,7 @@ fn seed_rich_store(dir: &Path) -> (String, String, String) {
                 http_us: 0,
                 app_us: 400_000,
                 span_count: 22,
+                allocations: 0,
                 has_n_plus_one: true,
                 sample_reason: "error".into(),
                 payload_zstd: zstd::bulk::compress(raw_tx.as_bytes(), 1).unwrap(),
@@ -222,7 +223,58 @@ async fn spawn_store_http_adapter(
                 } else {
                     let mut guard = st.lock().unwrap();
                     match (method, path) {
-                        ("GET", "/api/v1/capabilities") => ("200 OK", json!({"schema_version":7})),
+                        ("GET", "/api/v1/capabilities") => ("200 OK", json!({"schema_version":8})),
+                        ("GET", "/api/v1/deploys") => (
+                            "200 OK",
+                            guard
+                                .list_deploys(&oxi_catalog::apm::DeployListQuery {
+                                    project_id: pid,
+                                    environment: params.get("environment").cloned(),
+                                    since_ms,
+                                    until_ms,
+                                    limit: 20,
+                                })
+                                .unwrap(),
+                        ),
+                        ("POST", "/api/v1/deploys") => {
+                            let body: Value =
+                                serde_json::from_slice(body_bytes).unwrap_or_default();
+                            (
+                                "201 Created",
+                                guard
+                                    .record_deploy(&oxi_catalog::apm::RecordDeployInput {
+                                        project_id: body["project_id"].as_i64().unwrap_or(pid),
+                                        environment: body["environment"]
+                                            .as_str()
+                                            .unwrap_or("production")
+                                            .to_owned(),
+                                        release_name: body["release"]
+                                            .as_str()
+                                            .unwrap_or("shop@2.1")
+                                            .to_owned(),
+                                        deployed_at_ms: body["deployed_at_ms"].as_i64(),
+                                        git_sha: body["git_sha"].as_str().map(str::to_owned),
+                                        description: body["description"]
+                                            .as_str()
+                                            .map(str::to_owned),
+                                    })
+                                    .unwrap(),
+                            )
+                        }
+                        ("GET", "/api/v1/apm/trends") => (
+                            "200 OK",
+                            guard
+                                .apm_latency_trends(&oxi_catalog::apm::LatencyTrendsQuery {
+                                    project_id: pid,
+                                    environment: params.get("environment").cloned(),
+                                    transaction_name: params.get("transaction").cloned(),
+                                    segment: params.get("segment").cloned(),
+                                    since_ms,
+                                    until_ms,
+                                    bucket_minutes: None,
+                                })
+                                .unwrap(),
+                        ),
                         ("GET", "/api/v1/queue") => ("200 OK", guard.queue_stats().unwrap()),
                         ("GET", "/api/v1/projects") => {
                             ("200 OK", json!({"items": guard.projects().unwrap()}))
@@ -713,6 +765,9 @@ async fn oxi_cli_local_and_remote_agent_workflows_and_logs() {
         vec!["--format", "md", "trace", &trace_id],
         vec!["n-plus-one"],
         vec!["releases"],
+        vec!["deploy-create", "shop@2.1", "--sha", "deadbeef"],
+        vec!["--format", "md", "deploys"],
+        vec!["--format", "md", "trends"],
         vec!["monitors"],
         vec!["flush"],
         vec!["queue"],
@@ -756,6 +811,8 @@ async fn oxi_cli_local_and_remote_agent_workflows_and_logs() {
         ("list_n_plus_one", json!({"project_id": 1})),
         ("get_trace", json!({"trace_id": trace_id})),
         ("list_releases", json!({"project_id": 1})),
+        ("list_deploys", json!({"project_id": 1})),
+        ("get_latency_trends", json!({"project_id": 1})),
         ("list_monitors", json!({"project_id": 1})),
         ("query_logs", json!({"project_id": 1})),
         ("list_log_patterns", json!({"project_id": 1})),

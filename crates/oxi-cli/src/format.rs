@@ -28,6 +28,8 @@ pub enum RenderView {
     NPlusOne,
     Trace,
     Releases,
+    Deploys,
+    Trends,
     Monitors,
     Queue,
     Auth,
@@ -433,6 +435,75 @@ fn render_markdown(value: &Value, view: RenderView) -> String {
                             .as_str()
                             .map(|s| format!(" ({s})"))
                             .unwrap_or_default()
+                    );
+                }
+            }
+        }
+        RenderView::Deploys => {
+            let _ = writeln!(out, "## Deploys");
+            let _ = writeln!(
+                out,
+                "| Release | Env | Source | SHA | Requests | Crash-Free |",
+            );
+            let _ = writeln!(out, "|---|---|---|---|---:|---:|");
+            if let Some(arr) = value["items"].as_array() {
+                for d in arr {
+                    let sha = d["git_sha"]
+                        .as_str()
+                        .map(|s| &s[..s.len().min(8)])
+                        .unwrap_or("-");
+                    let cfr = d["crash_free_rate"]
+                        .as_f64()
+                        .map(|v| format!("{:.2}%", v * 100.0))
+                        .unwrap_or_else(|| "-".into());
+                    let _ = writeln!(
+                        out,
+                        "| `{}` | {} | {} | `{}` | {} | {} |",
+                        d["release"].as_str().unwrap_or(""),
+                        d["environment"].as_str().unwrap_or(""),
+                        d["source"].as_str().unwrap_or("auto"),
+                        sha,
+                        d["tx_count"].as_u64().unwrap_or(0),
+                        cfr,
+                    );
+                }
+            }
+        }
+        RenderView::Trends => {
+            let scope = value["transaction"].as_str().unwrap_or("Project-Wide");
+            let _ = writeln!(
+                out,
+                "## Latency Trends — `{scope}` (bucket={}m)",
+                value["bucket_minutes"].as_i64().unwrap_or(1)
+            );
+            let cmp = &value["comparison"];
+            if cmp["mode"].as_str() != Some("insufficient_baseline") {
+                let _ = writeln!(
+                    out,
+                    "- Comparison (`{}`): p95 {:.1}ms -> {:.1}ms ({:+.1}%), RPM {:.1} -> {:.1} ({:+.1}%), allocs {} -> {}",
+                    cmp["mode"].as_str().unwrap_or(""),
+                    cmp["baseline"]["p95_ms"].as_f64().unwrap_or(0.0),
+                    cmp["current"]["p95_ms"].as_f64().unwrap_or(0.0),
+                    cmp["p95_change_pct"].as_f64().unwrap_or(0.0),
+                    cmp["baseline"]["rpm"].as_f64().unwrap_or(0.0),
+                    cmp["current"]["rpm"].as_f64().unwrap_or(0.0),
+                    cmp["rpm_change_pct"].as_f64().unwrap_or(0.0),
+                    cmp["baseline"]["avg_allocations"].as_u64().unwrap_or(0),
+                    cmp["current"]["avg_allocations"].as_u64().unwrap_or(0),
+                );
+            }
+            if let Some(anoms) = value["anomalies"].as_array()
+                && !anoms.is_empty()
+            {
+                let _ = writeln!(out, "\n### Anomalies ({})", anoms.len());
+                for a in anoms {
+                    let _ = writeln!(
+                        out,
+                        "- `[{}]` **{}** (`{}`): {}",
+                        a["severity"].as_str().unwrap_or("warning"),
+                        a["kind"].as_str().unwrap_or(""),
+                        a["scope"].as_str().unwrap_or("project"),
+                        a["detail"].as_str().unwrap_or(""),
                     );
                 }
             }

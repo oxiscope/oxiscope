@@ -1,7 +1,7 @@
 //! Official Model Context Protocol (MCP) server for Oxiscope, built on
 //! `modelcontextprotocol/rust-sdk` (`rmcp`).
 //!
-//! Exposes 16 read-only telemetry tools (+1 opt-in triage write tool
+//! Exposes 18 read-only telemetry tools (+1 opt-in triage write tool
 //! `update_issue_status`), 5 `oxiscope://` resources/templates, and 3 diagnostic
 //! prompts over both **stdio** (`oxi mcp` for local SQLite or remote HTTP) and
 //! **Streamable HTTP** (`oxiscope serve` `/mcp`).
@@ -10,8 +10,8 @@ use anyhow::{Context, Result};
 use oxi_catalog::{
     IssueListQuery, Store,
     apm::{
-        AggregateTraceOptions, EndpointDetailQuery, EndpointListQuery, TraceNodeDetailQuery,
-        validate_latency_range_param,
+        AggregateTraceOptions, DeployListQuery, EndpointDetailQuery, EndpointListQuery,
+        LatencyTrendsQuery, TraceNodeDetailQuery, validate_latency_range_param,
     },
     logs::{DiagnoseQuery, LogListQuery, LogPatternQuery},
 };
@@ -93,6 +93,8 @@ pub trait McpBackend: Clone + Send + Sync + 'static {
         until_ms: i64,
         limit: usize,
     ) -> impl Future<Output = Result<Value>> + Send;
+    fn list_deploys(&self, q: DeployListQuery) -> impl Future<Output = Result<Value>> + Send;
+    fn latency_trends(&self, q: LatencyTrendsQuery) -> impl Future<Output = Result<Value>> + Send;
     fn list_monitors(
         &self,
         project_id: i64,
@@ -279,6 +281,14 @@ impl McpBackend for StoreMcpBackend {
             )
         })
         .await
+    }
+
+    async fn list_deploys(&self, q: DeployListQuery) -> Result<Value> {
+        self.db(move |s| s.list_deploys(&q)).await
+    }
+
+    async fn latency_trends(&self, q: LatencyTrendsQuery) -> Result<Value> {
+        self.db(move |s| s.apm_latency_trends(&q)).await
     }
 
     async fn list_monitors(
@@ -468,6 +478,36 @@ pub struct DiagnoseArgs {
     pub environment: Option<String>,
     /// Lookback window in minutes (`1..=43200`, default `60`).
     pub window_minutes: Option<i64>,
+}
+
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ListDeploysArgs {
+    /// Project ID (default `1`).
+    pub project_id: Option<i64>,
+    /// Optional environment filter.
+    pub environment: Option<String>,
+    /// Lookback window in minutes (`1..=43200`, default `1440` = 24h).
+    pub window_minutes: Option<i64>,
+    /// Maximum deploys (`1..=100`, default `20`).
+    pub limit: Option<u64>,
+}
+
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LatencyTrendsArgs {
+    /// Project ID (default `1`).
+    pub project_id: Option<i64>,
+    /// Optional environment filter.
+    pub environment: Option<String>,
+    /// Optional endpoint transaction name (if omitted, analyzes project-wide trends & movers).
+    pub transaction: Option<String>,
+    /// Optional response segment filter (requires `transaction`, e.g. `json`, `html`, `error`).
+    pub segment: Option<String>,
+    /// Lookback window in minutes (`1..=43200`, default `360` = 6h).
+    pub window_minutes: Option<i64>,
+    /// Explicit bucket width in minutes (`1..=1440`; auto-selected if omitted).
+    pub bucket_minutes: Option<i64>,
 }
 
 #[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
@@ -1097,6 +1137,71 @@ impl<B: McpBackend> OxiscopeMcp<B> {
     }
 
     #[tool(
+        name = "list_deploys",
+        description = "List deployment markers (auto-tracked from releases/OTel service.version and explicit CI markers) with git SHA, request counts, error rates, and session crash-free rates.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn list_deploys(
+        &self,
+        Parameters(args): Parameters<ListDeploysArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let project_id = match valid_project_id(args.project_id) {
+            Ok(id) => id,
+            Err(res) => return Ok(res),
+        };
+        let (since_ms, until_ms) = time_window(args.window_minutes, 1440);
+        let limit = args.limit.unwrap_or(20).clamp(1, 100) as usize;
+        tool_result(
+            self.backend
+                .list_deploys(DeployListQuery {
+                    project_id,
+                    environment: args.environment,
+                    since_ms,
+                    until_ms,
+                    limit,
+                })
+                .await,
+        )
+    }
+
+    #[tool(
+        name = "get_latency_trends",
+        description = "Compute bucketed latency/throughput/allocation time-series aligned with deploy markers, comparing baseline vs current and pre-deploy vs post-deploy windows to detect latency regressions, traffic surges, error spikes, and high-allocation regressions.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn get_latency_trends(
+        &self,
+        Parameters(args): Parameters<LatencyTrendsArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let project_id = match valid_project_id(args.project_id) {
+            Ok(id) => id,
+            Err(res) => return Ok(res),
+        };
+        let (since_ms, until_ms) = time_window(args.window_minutes, 360);
+        tool_result(
+            self.backend
+                .latency_trends(LatencyTrendsQuery {
+                    project_id,
+                    environment: args.environment,
+                    transaction_name: args.transaction,
+                    segment: args.segment,
+                    since_ms,
+                    until_ms,
+                    bucket_minutes: args.bucket_minutes,
+                })
+                .await,
+        )
+    }
+
+    #[tool(
         name = "list_monitors",
         description = "List Cron Monitor check-in statuses and schedules.",
         annotations(
@@ -1603,6 +1708,7 @@ mod tests {
                     http_us: 0,
                     app_us: 22_000,
                     span_count: 40,
+                    allocations: 0,
                     has_n_plus_one: true,
                     sample_reason: "n_plus_one".into(),
                     payload_zstd: zstd::bulk::compress(raw_tx.as_bytes(), 1).unwrap(),
@@ -1682,7 +1788,7 @@ mod tests {
         let (client, server_task) = spawn_duplex_client(store, false).await;
 
         let tools = client.list_all_tools().await.unwrap();
-        assert_eq!(tools.len(), 16);
+        assert_eq!(tools.len(), 18);
         assert!(tools.iter().all(|t| t.name != "update_issue_status"));
 
         let prof_res = client
@@ -1735,7 +1841,7 @@ mod tests {
         assert!(info.capabilities.prompts.is_some());
 
         let tools = client.list_all_tools().await.unwrap();
-        assert_eq!(tools.len(), 17);
+        assert_eq!(tools.len(), 19);
 
         let proj_res = client
             .call_tool(CallToolRequestParams::new("list_projects"))
@@ -1765,6 +1871,8 @@ mod tests {
             ("query_logs", json!({"level": "error+"})),
             ("list_log_patterns", json!({})),
             ("list_releases", json!({})),
+            ("list_deploys", json!({})),
+            ("get_latency_trends", json!({"project_id": 1})),
             ("list_monitors", json!({})),
         ] {
             let res = client

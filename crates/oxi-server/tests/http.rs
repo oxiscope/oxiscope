@@ -1802,6 +1802,7 @@ async fn mcp_streamable_http_enforces_bearer_auth_and_serves_tools_resources_pro
                 http_us: 0,
                 app_us: 40_000,
                 span_count: 1,
+                allocations: 0,
                 has_n_plus_one: false,
                 sample_reason: "profiled".into(),
                 payload_zstd: zstd::bulk::compress(raw_tx.as_bytes(), 1).unwrap(),
@@ -1860,7 +1861,7 @@ async fn mcp_streamable_http_enforces_bearer_auth_and_serves_tools_resources_pro
     let client = TestMcpClient.serve(transport).await.unwrap();
 
     let tools = client.list_all_tools().await.unwrap();
-    assert_eq!(tools.len(), 17);
+    assert_eq!(tools.len(), 19);
 
     let node_res = client
         .call_tool(
@@ -1932,4 +1933,162 @@ async fn mcp_streamable_http_enforces_bearer_auth_and_serves_tools_resources_pro
 
     client.cancel().await.unwrap();
     server.abort();
+}
+
+#[tokio::test]
+async fn deploys_trends_and_high_allocation_anomaly_detection() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let keys = store.credentials().unwrap();
+    let app = oxi_server::router(oxi_server::App::new(store).unwrap());
+
+    // Reject unauthenticated POST /api/v1/deploys
+    let unauth = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/deploys")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"release":"app@1.0"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // Record deploy using project ingest key (`x-oxiscope-key`)
+    let dep = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/deploys")
+                .header("content-type", "application/json")
+                .header("x-oxiscope-key", &keys.ingest_key)
+                .body(Body::from(
+                    r#"{"release":"app@1.2.0","environment":"production","git_sha":"abcdef1234","description":"P1 deploy"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dep.status(), StatusCode::CREATED);
+
+    // Send high-allocation OTLP trace (`oxiscope.allocations = 14000`, `service.version = app@1.2.0`)
+    let now_ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as u64;
+    let otlp = json!({
+        "resourceSpans": [{
+            "resource": {
+                "attributes": [
+                    {"key": "service.name", "value": {"stringValue": "web"}},
+                    {"key": "service.version", "value": {"stringValue": "app@1.2.0"}},
+                    {"key": "deployment.environment.name", "value": {"stringValue": "production"}}
+                ]
+            },
+            "scopeSpans": [{
+                "spans": [{
+                    "traceId": "1234567890abcdef1234567890abcdef",
+                    "spanId": "1111222233334444",
+                    "name": "GET /reports/heavy",
+                    "kind": "SPAN_KIND_SERVER",
+                    "startTimeUnixNano": (now_ns - 50_000_000).to_string(),
+                    "endTimeUnixNano": now_ns.to_string(),
+                    "attributes": [
+                        {"key": "http.request.method", "value": {"stringValue": "GET"}},
+                        {"key": "http.route", "value": {"stringValue": "/reports/heavy"}},
+                        {"key": "oxiscope.allocations", "value": {"intValue": "14000"}}
+                    ]
+                }]
+            }]
+        }]
+    });
+    let otlp_res = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/traces")
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {}", keys.ingest_key))
+                .body(Body::from(otlp.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(otlp_res.status(), StatusCode::OK);
+
+    let flush_res = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/apm/flush")
+                .header("authorization", format!("Bearer {}", keys.api_token))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(flush_res.status(), StatusCode::OK);
+
+    let deploys_res = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/deploys?project_id=1")
+                .header("authorization", format!("Bearer {}", keys.api_token))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(deploys_res.status(), StatusCode::OK);
+    let deploys_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(deploys_res.into_body(), 1_048_576)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(deploys_json["items"][0]["release"], "app@1.2.0");
+    assert_eq!(deploys_json["items"][0]["tx_count"], 1);
+
+    let trends_res = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/apm/trends?project_id=1")
+                .header("authorization", format!("Bearer {}", keys.api_token))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(trends_res.status(), StatusCode::OK);
+    let trends_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(trends_res.into_body(), 1_048_576)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(trends_json["summary"]["avg_allocations"], 14_000);
+    assert!(
+        !trends_json["series"].as_array().unwrap().is_empty(),
+        "expected populated trend series"
+    );
+
+    let perf_res = app
+        .oneshot(
+            Request::get("/api/v1/issues?project_id=1&category=performance")
+                .header("authorization", format!("Bearer {}", keys.api_token))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let perf_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(perf_res.into_body(), 1_048_576)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(perf_json["items"].as_array().unwrap().iter().any(|i| {
+        i["title"]
+            .as_str()
+            .unwrap_or("")
+            .contains("High Memory Allocations")
+    }));
 }

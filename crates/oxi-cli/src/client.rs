@@ -4,7 +4,10 @@ use crate::profile::{load_profiles, normalize_server_url};
 use anyhow::{Context, Result};
 use oxi_catalog::{
     IssueListQuery, Store,
-    apm::{AggregateTraceOptions, EndpointDetailQuery, EndpointListQuery, TraceNodeDetailQuery},
+    apm::{
+        AggregateTraceOptions, DeployListQuery, EndpointDetailQuery, EndpointListQuery,
+        LatencyTrendsQuery, RecordDeployInput, TraceNodeDetailQuery,
+    },
     logs::{DiagnoseQuery, LogListQuery, LogPatternQuery, LogStatsQuery},
 };
 use oxi_ingest::logs::ExtractedLog;
@@ -252,7 +255,7 @@ impl Backend {
                 Ok(json!({
                     "mode": "local",
                     "data_dir": data_dir,
-                    "schema_version": 7,
+                    "schema_version": 8,
                     "queue": queue,
                     "projects": projects,
                 }))
@@ -624,6 +627,70 @@ impl Backend {
         }
     }
 
+    pub async fn deploys(&self, q: &DeployListQuery) -> Result<Value> {
+        match self {
+            Backend::Local { .. } => self.open_local_store(true)?.list_deploys(q),
+            Backend::Remote { .. } => {
+                let mut params = vec![
+                    ("project_id", q.project_id.to_string()),
+                    ("since_ms", q.since_ms.to_string()),
+                    ("until_ms", q.until_ms.to_string()),
+                    ("limit", q.limit.to_string()),
+                ];
+                if let Some(env) = &q.environment {
+                    params.push(("environment", env.clone()));
+                }
+                self.http_get("/api/v1/deploys", &params).await
+            }
+        }
+    }
+
+    pub async fn record_deploy(&self, input: &RecordDeployInput) -> Result<Value> {
+        match self {
+            Backend::Local { .. } => self.open_local_store(false)?.record_deploy(input),
+            Backend::Remote { .. } => {
+                self.http_post_json(
+                    "/api/v1/deploys",
+                    &json!({
+                        "project_id": input.project_id,
+                        "environment": input.environment,
+                        "release": input.release_name,
+                        "deployed_at_ms": input.deployed_at_ms,
+                        "git_sha": input.git_sha,
+                        "description": input.description,
+                    }),
+                )
+                .await
+            }
+        }
+    }
+
+    pub async fn trends(&self, q: &LatencyTrendsQuery) -> Result<Value> {
+        match self {
+            Backend::Local { .. } => self.open_local_store(true)?.apm_latency_trends(q),
+            Backend::Remote { .. } => {
+                let mut params = vec![
+                    ("project_id", q.project_id.to_string()),
+                    ("since_ms", q.since_ms.to_string()),
+                    ("until_ms", q.until_ms.to_string()),
+                ];
+                if let Some(env) = &q.environment {
+                    params.push(("environment", env.clone()));
+                }
+                if let Some(tx) = &q.transaction_name {
+                    params.push(("transaction", tx.clone()));
+                }
+                if let Some(seg) = &q.segment {
+                    params.push(("segment", seg.clone()));
+                }
+                if let Some(bm) = q.bucket_minutes {
+                    params.push(("bucket_minutes", bm.to_string()));
+                }
+                self.http_get("/api/v1/apm/trends", &params).await
+            }
+        }
+    }
+
     pub async fn flush(&self) -> Result<Value> {
         match self {
             Backend::Local { .. } => Ok(json!({"status": "local_noop"})),
@@ -814,6 +881,14 @@ impl oxi_mcp::McpBackend for Backend {
             limit,
         )
         .await
+    }
+
+    async fn list_deploys(&self, q: DeployListQuery) -> Result<Value> {
+        self.deploys(&q).await
+    }
+
+    async fn latency_trends(&self, q: LatencyTrendsQuery) -> Result<Value> {
+        self.trends(&q).await
     }
 
     async fn list_monitors(

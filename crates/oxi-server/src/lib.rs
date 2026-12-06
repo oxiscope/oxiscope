@@ -206,6 +206,8 @@ pub fn router(app: App) -> Router {
         .route("/api/v1/apm/n-plus-one", get(apm_n_plus_one))
         .route("/api/v1/apm/traces/{id}", get(apm_trace))
         .route("/api/v1/apm/flush", post(apm_flush))
+        .route("/api/v1/apm/trends", get(apm_trends))
+        .route("/api/v1/deploys", get(list_deploys).post(record_deploy))
         .route("/api/v1/releases", get(releases))
         .route("/api/v1/monitors", get(monitors))
         .layer(
@@ -250,7 +252,7 @@ pub fn router(app: App) -> Router {
         .route("/ui/{*path}", get(serve_ui_asset))
         .route("/health/live", get(|| async { Json(json!({"status":"ok"})) }))
         .route("/health/ready", get(ready))
-        .route("/api/v1/capabilities", get(|| async { Json(json!({"schema_version":7,"signals":["errors","transactions","profiles","sessions","check_ins","client_reports","logs","otlp_traces","otlp_logs"],"projects":"multi","tunnel":"/api/tunnel","otlp":"/v1/traces","otlp_logs":"/v1/logs","diagnose":"/api/v1/diagnose","mcp":"stdio+streamable-http","mcp_endpoint":"/mcp","ui":"/ui","max_event_bytes":oxi_ingest::MAX_EVENT,"max_transaction_bytes":oxi_ingest::MAX_TRANSACTION,"unsupported":["source_maps","replay","attachments"],"durability":"SQLite inbox WAL synchronous=FULL for errors; sharded 1m rollups + Zstd exemplars for APM & logs","ingest_receipt":"durable_queue","queue_status":"/api/v1/queue"})) }))
+        .route("/api/v1/capabilities", get(|| async { Json(json!({"schema_version":8,"signals":["errors","transactions","profiles","sessions","deploys","check_ins","client_reports","logs","otlp_traces","otlp_logs"],"projects":"multi","tunnel":"/api/tunnel","otlp":"/v1/traces","otlp_logs":"/v1/logs","deploys":"/api/v1/deploys","trends":"/api/v1/apm/trends","diagnose":"/api/v1/diagnose","mcp":"stdio+streamable-http","mcp_endpoint":"/mcp","ui":"/ui","max_event_bytes":oxi_ingest::MAX_EVENT,"max_transaction_bytes":oxi_ingest::MAX_TRANSACTION,"unsupported":["source_maps","replay","attachments"],"durability":"SQLite inbox WAL synchronous=FULL for errors; sharded 1m rollups + Zstd exemplars for APM & logs","ingest_receipt":"durable_queue","queue_status":"/api/v1/queue"})) }))
         .layer(DefaultBodyLimit::max(oxi_ingest::MAX_BODY))
         .layer(TimeoutLayer::with_status_code(StatusCode::REQUEST_TIMEOUT, Duration::from_secs(15)))
         .layer(middleware::from_fn_with_state(app.clone(), capacity))
@@ -1336,6 +1338,138 @@ async fn apm_flush(State(app): State<App>, headers: HeaderMap) -> Result<Json<Va
         .await
         .map_err(|_| ApiError::unavailable())?;
     Ok(Json(json!(stats)))
+}
+
+#[derive(Deserialize)]
+struct ApmTrendsParams {
+    #[serde(default = "default_project_id")]
+    project_id: i64,
+    environment: Option<String>,
+    transaction: Option<String>,
+    segment: Option<String>,
+    since_ms: Option<i64>,
+    until_ms: Option<i64>,
+    bucket_minutes: Option<i64>,
+}
+
+async fn apm_trends(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Query(q): Query<ApmTrendsParams>,
+) -> Result<Json<Value>, ApiError> {
+    read_auth(&headers, &app.keys.api_token)?;
+    let now = now_ms_u64();
+    let until_ms = q.until_ms.unwrap_or(now);
+    let since_ms = q.since_ms.unwrap_or(until_ms - 6 * 3_600_000);
+    let query = oxi_catalog::apm::LatencyTrendsQuery {
+        project_id: q.project_id,
+        environment: q.environment.filter(|s| !s.is_empty()),
+        transaction_name: q.transaction.filter(|s| !s.is_empty()),
+        segment: q.segment.filter(|s| !s.is_empty()),
+        since_ms,
+        until_ms,
+        bucket_minutes: q.bucket_minutes,
+    };
+    Ok(Json(app.db(move |s| s.apm_latency_trends(&query)).await?))
+}
+
+#[derive(Deserialize)]
+struct DeploysParams {
+    #[serde(default = "default_project_id")]
+    project_id: i64,
+    environment: Option<String>,
+    since_ms: Option<i64>,
+    until_ms: Option<i64>,
+    #[serde(default = "default_limit")]
+    limit: usize,
+}
+
+async fn list_deploys(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Query(q): Query<DeploysParams>,
+) -> Result<Json<Value>, ApiError> {
+    read_auth(&headers, &app.keys.api_token)?;
+    if !(1..=100).contains(&q.limit) {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "invalid pagination"));
+    }
+    let now = now_ms_u64();
+    let until_ms = q.until_ms.unwrap_or(now);
+    let since_ms = q.since_ms.unwrap_or(until_ms - 7 * 86_400_000);
+    let query = oxi_catalog::apm::DeployListQuery {
+        project_id: q.project_id,
+        environment: q.environment.filter(|s| !s.is_empty()),
+        since_ms,
+        until_ms,
+        limit: q.limit,
+    };
+    Ok(Json(app.db(move |s| s.list_deploys(&query)).await?))
+}
+
+#[derive(Deserialize)]
+struct RecordDeployBody {
+    project_id: Option<i64>,
+    #[serde(default)]
+    environment: String,
+    release: String,
+    deployed_at_ms: Option<i64>,
+    git_sha: Option<String>,
+    description: Option<String>,
+}
+
+async fn record_deploy(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(body): Json<RecordDeployBody>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let project_id = if read_auth(&headers, &app.keys.api_token).is_ok() {
+        body.project_id.unwrap_or(1)
+    } else {
+        let key = headers
+            .get("x-oxiscope-key")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                headers
+                    .get(header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.strip_prefix("Bearer "))
+                    .map(str::trim)
+            })
+            .ok_or(ApiError(
+                StatusCode::UNAUTHORIZED,
+                "API bearer token or ingest key required",
+            ))?;
+        let resolved_pid = app
+            .ingest_keys
+            .get(key)
+            .map(|r| *r.value())
+            .ok_or(ApiError(StatusCode::UNAUTHORIZED, "invalid key"))?;
+        if let Some(req_pid) = body.project_id
+            && req_pid != resolved_pid
+        {
+            return Err(ApiError(StatusCode::UNAUTHORIZED, "project key mismatch"));
+        }
+        resolved_pid
+    };
+
+    if body.release.trim().is_empty() || body.release.trim().len() > 128 {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "release must be 1..=128 chars",
+        ));
+    }
+    let input = oxi_catalog::apm::RecordDeployInput {
+        project_id,
+        environment: body.environment,
+        release_name: body.release,
+        deployed_at_ms: body.deployed_at_ms,
+        git_sha: body.git_sha,
+        description: body.description,
+    };
+    let created = app.db(move |s| s.record_deploy(&input)).await?;
+    Ok((StatusCode::CREATED, Json(created)))
 }
 
 #[derive(Deserialize)]

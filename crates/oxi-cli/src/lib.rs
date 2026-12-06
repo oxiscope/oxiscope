@@ -193,6 +193,44 @@ pub enum SharedCommand {
         #[arg(long, default_value = "20", value_parser = parse_limit)]
         limit: usize,
     },
+    /// List deploys (auto-tracked from releases and explicitly recorded markers) with crash-free & request counts.
+    Deploys {
+        #[arg(long, default_value_t = 1)]
+        project: i64,
+        #[arg(long)]
+        env: Option<String>,
+        #[arg(long, default_value = "7d")]
+        window: String,
+        #[arg(long, default_value = "20", value_parser = parse_limit)]
+        limit: usize,
+    },
+    /// Record an explicit deploy marker for timeline alignment and regression detection.
+    DeployCreate {
+        release: String,
+        #[arg(long, default_value_t = 1)]
+        project: i64,
+        #[arg(long, default_value = "production")]
+        env: String,
+        #[arg(long)]
+        sha: Option<String>,
+        #[arg(long)]
+        description: Option<String>,
+    },
+    /// Analyze latency trends, deploy before/after regressions, traffic surges, and allocation spikes.
+    Trends {
+        #[arg(long, default_value_t = 1)]
+        project: i64,
+        #[arg(long)]
+        env: Option<String>,
+        #[arg(long)]
+        transaction: Option<String>,
+        #[arg(long)]
+        segment: Option<String>,
+        #[arg(long, default_value = "6h")]
+        window: String,
+        #[arg(long)]
+        bucket_minutes: Option<i64>,
+    },
     /// List Cron Monitor check-in statuses.
     Monitors {
         #[arg(long, default_value_t = 1)]
@@ -721,6 +759,68 @@ pub async fn run_shared(global: GlobalArgs, command: SharedCommand) -> Result<()
                 .await?;
             print_rendered(&val, RenderView::Releases, &global)
         }
+        SharedCommand::Deploys {
+            project,
+            env,
+            window,
+            limit,
+        } => {
+            let (since_ms, until_ms) = parse_window(&window, now_ms())?;
+            let val = global
+                .backend()?
+                .deploys(&oxi_catalog::apm::DeployListQuery {
+                    project_id: project,
+                    environment: env,
+                    since_ms,
+                    until_ms,
+                    limit,
+                })
+                .await?;
+            print_rendered(&val, RenderView::Deploys, &global)
+        }
+        SharedCommand::DeployCreate {
+            release,
+            project,
+            env,
+            sha,
+            description,
+        } => {
+            let val = global
+                .backend()?
+                .record_deploy(&oxi_catalog::apm::RecordDeployInput {
+                    project_id: project,
+                    environment: env,
+                    release_name: release,
+                    deployed_at_ms: None,
+                    git_sha: sha,
+                    description,
+                })
+                .await?;
+            print_rendered(&val, RenderView::Pretty, &global)
+        }
+        SharedCommand::Trends {
+            project,
+            env,
+            transaction,
+            segment,
+            window,
+            bucket_minutes,
+        } => {
+            let (since_ms, until_ms) = parse_window(&window, now_ms())?;
+            let val = global
+                .backend()?
+                .trends(&oxi_catalog::apm::LatencyTrendsQuery {
+                    project_id: project,
+                    environment: env,
+                    transaction_name: transaction,
+                    segment,
+                    since_ms,
+                    until_ms,
+                    bucket_minutes,
+                })
+                .await?;
+            print_rendered(&val, RenderView::Trends, &global)
+        }
         SharedCommand::Monitors {
             project,
             env,
@@ -1245,6 +1345,9 @@ pub fn schema_document() -> Value {
             {"name": "n-plus-one", "purpose": "Top N+1 SQL offenders with source file:line"},
             {"name": "trace <id>", "purpose": "Full trace waterfall, linked errors, and correlated logs"},
             {"name": "releases", "purpose": "Release Health session crash-free rates"},
+            {"name": "deploys", "purpose": "Deploy timeline (auto-tracked releases & explicit markers) with crash-free rates"},
+            {"name": "deploy-create <release>", "purpose": "Record an explicit deploy marker for timeline alignment"},
+            {"name": "trends", "purpose": "Cross-window latency trends, deploy before/after comparison, and anomaly detection"},
             {"name": "monitors", "purpose": "Cron Monitor check-in health"},
             {"name": "mcp", "purpose": "Official rmcp stdio MCP server (local SQLite or remote HTTP via --url/--profile)", "flags": ["--allow-writes"]},
             {"name": "auth login|status|list|use|logout", "purpose": "Manage saved remote server profiles"}
