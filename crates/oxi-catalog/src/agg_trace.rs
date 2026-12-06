@@ -128,7 +128,7 @@ impl Store {
     }
 
     pub fn apm_endpoint_trace_node(&self, q: &TraceNodeDetailQuery) -> Result<Option<Value>> {
-        let (base_tx, inline_seg) = oxi_ingest::apm::split_sk_segment(&q.transaction_name);
+        let (base_tx, inline_seg) = oxi_ingest::dialect::split_inline_segment(&q.transaction_name);
         let eff_seg = q
             .segment
             .as_deref()
@@ -359,6 +359,7 @@ struct ParsedSpan {
     op: String,
     label: String,
     description: String,
+    is_sql: bool,
     start_us: i64,
     dur_us: u64,
     source_location: Option<String>,
@@ -401,8 +402,12 @@ fn build_single_trace_tree(row: &StoredTraceRow, base_tx: &str) -> Result<RawTre
             .unwrap_or("span")
             .to_owned();
         let raw_desc = s["description"].as_str().unwrap_or("").trim().to_owned();
-        let category = classify_category(&op, &raw_desc);
-        let is_sql = op.starts_with("db.sql") || op == "db.query" || op == "db.prisma";
+        let explicit_cat = s["data"]["oxiscope.category"].as_str();
+        let db_system = s["data"]["db.system"].as_str();
+        let category =
+            oxi_ingest::dialect::classify_span_category(explicit_cat, &op, &raw_desc, db_system)
+                .as_str();
+        let is_sql = oxi_ingest::dialect::is_sql_query_span(&op, db_system);
         let description = if is_sql {
             oxi_ingest::apm::normalize_sql(&raw_desc)
         } else {
@@ -428,6 +433,7 @@ fn build_single_trace_tree(row: &StoredTraceRow, base_tx: &str) -> Result<RawTre
             op,
             label,
             description,
+            is_sql,
             start_us: s_us,
             dur_us: (e_us - s_us) as u64,
             source_location,
@@ -527,7 +533,6 @@ fn build_raw_children(
                     break;
                 }
             }
-            let is_sql = sp.op.starts_with("db.sql") || sp.op == "db.query" || sp.op == "db.prisma";
             raw_nodes.push(RawTreeNode {
                 category: sp.category.clone(),
                 op: sp.op.clone(),
@@ -536,7 +541,7 @@ fn build_raw_children(
                 dur_us: sum_dur,
                 self_us: sum_dur,
                 reps,
-                is_n_plus_one: is_sql && reps >= 5 && (sum_dur >= 2_000 || reps >= 10),
+                is_n_plus_one: sp.is_sql && reps >= 5 && (sum_dur >= 2_000 || reps >= 10),
                 hidden_by_default: false,
                 source_location: best_src,
                 call_stack: best_stack,
@@ -1039,37 +1044,6 @@ fn collect_issues(node: &AggNode, n_traces: f64, out: &mut Vec<Value>) {
     }
     for c in &node.children {
         collect_issues(c, n_traces, out);
-    }
-}
-
-fn classify_category(op: &str, desc: &str) -> &'static str {
-    if op.contains("middleware")
-        || desc.starts_with("Rack::")
-        || desc.contains("::Middleware")
-        || desc.starts_with("ActionDispatch::")
-    {
-        "mw"
-    } else if op.starts_with("db") || op.starts_with("redis") || op == "instantiation.active_record"
-    {
-        "db"
-    } else if op.starts_with("cache") {
-        "cache"
-    } else if op.starts_with("http.client")
-        || op.starts_with("fetch")
-        || op.starts_with("rpc.client")
-    {
-        "http"
-    } else if !op.starts_with("view.process_action")
-        && (op.starts_with("template")
-            || op.starts_with("view")
-            || op.starts_with("render")
-            || op.starts_with("ui.render")
-            || op.starts_with("rsc.")
-            || op.starts_with("nextjs."))
-    {
-        "view"
-    } else {
-        "app"
     }
 }
 

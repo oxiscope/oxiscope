@@ -1,7 +1,10 @@
 //! Sentry transaction extraction, interval-union span breakdown, SQL
 //! normalization / N+1 detection, and compact 64-bucket latency histograms.
 
-use crate::DecodeError;
+use crate::{
+    DecodeError,
+    dialect::{self, CanonicalCategory},
+};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -582,7 +585,7 @@ pub fn extract_transaction(
         .as_deref()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or("<unlabeled>");
-    let (base_tx_name, inline_seg) = split_sk_segment(raw_tx_name);
+    let (base_tx_name, inline_seg) = dialect::split_inline_segment(raw_tx_name);
     let gql_ctx = raw.contexts.as_ref().and_then(|c| c.graphql.as_ref());
     let promoted_name = promote_graphql_transaction_name(
         &base_tx_name,
@@ -636,6 +639,7 @@ pub fn extract_transaction(
             .or_else(|| call_stack.first().cloned());
         SpanMetricInput {
             op: span.op.as_deref().unwrap_or(""),
+            explicit_category: data.and_then(|d| d.oxiscope_category.as_deref()),
             description: span.description.as_deref(),
             start_us: span.start_timestamp.map(|t| t.0),
             end_us: span.timestamp.map(|t| t.0),
@@ -645,14 +649,14 @@ pub fn extract_transaction(
             db_system: data.and_then(|d| d.db_system.as_deref()),
             source_location,
             call_stack,
-            allocations: data.and_then(|d| d.ruby_allocations).unwrap_or(0),
+            allocations: data.map(RawSpanData::allocations).unwrap_or(0),
         }
     });
     let metrics = compute_span_metrics(span_inputs, tx_start, tx_end, duration_us);
 
     let tag_seg = raw
         .tags
-        .get("oxiscope.segment")
+        .get(dialect::ATTR_SEGMENT)
         .or_else(|| raw.tags.get("segment"))
         .and_then(Value::as_str);
     let response_ct = raw
@@ -661,6 +665,12 @@ pub fn extract_transaction(
         .and_then(|c| c.response.as_ref())
         .and_then(|r| r.headers.as_ref())
         .and_then(extract_content_type_from_headers)
+        .or_else(|| {
+            trace_ctx
+                .and_then(|t| t.data.as_ref())
+                .and_then(|m| m.get(dialect::ATTR_HTTP_RESPONSE_CONTENT_TYPE))
+                .and_then(Value::as_str)
+        })
         .or_else(|| {
             raw.spans.iter().find_map(|s| {
                 s.data.as_ref().and_then(|d| {
@@ -685,11 +695,23 @@ pub fn extract_transaction(
     let measurement_allocs = raw
         .measurements
         .as_ref()
-        .and_then(|m| m.get("ruby_allocations"))
+        .and_then(|m| {
+            dialect::ALLOCATION_MEASUREMENT_KEYS
+                .iter()
+                .find_map(|k| m.get(*k))
+        })
         .and_then(|v| v.value)
         .map(|v| v.max(0.0) as u64)
         .unwrap_or(0);
-    let allocations = measurement_allocs.max(metrics.span_allocations);
+    let tag_allocs = dialect::extract_allocations_from_hashmap(&raw.tags).unwrap_or(0);
+    let trace_ctx_allocs = trace_ctx
+        .and_then(|t| t.data.as_ref())
+        .and_then(dialect::extract_allocations_from_json_map)
+        .unwrap_or(0);
+    let allocations = measurement_allocs
+        .max(tag_allocs)
+        .max(trace_ctx_allocs)
+        .max(metrics.span_allocations);
     let span_count = raw.spans.len().min(u32::MAX as usize) as u32;
 
     let raw_payload = if transaction_name != raw_tx_name {
@@ -885,7 +907,7 @@ pub fn extract_span_v2_transactions(
             })
             .filter(|s| !s.trim().is_empty())
             .unwrap_or("<unlabeled>");
-        let (base_tx_name, inline_seg) = split_sk_segment(raw_tx_name);
+        let (base_tx_name, inline_seg) = dialect::split_inline_segment(raw_tx_name);
         let promoted_name = promote_graphql_transaction_name(
             &base_tx_name,
             &root_op,
@@ -1022,6 +1044,7 @@ pub fn extract_span_v2_transactions(
                 .enumerate()
                 .map(|(i, s)| SpanMetricInput {
                     op: child_ops[i].as_str(),
+                    explicit_category: span_v2_attr_str(&s.attributes, dialect::ATTR_CATEGORY),
                     description: s.name.as_deref(),
                     start_us: s.start_timestamp.map(|t| t.0),
                     end_us: s.end_timestamp.or(s.timestamp).map(|t| t.0),
@@ -1042,7 +1065,8 @@ pub fn extract_span_v2_transactions(
                     } else {
                         child_stacks[i].clone()
                     },
-                    allocations: 0,
+                    allocations: dialect::extract_allocations_from_json_map(&s.attributes)
+                        .unwrap_or(0),
                 }),
             tx_start,
             tx_end,
@@ -1139,7 +1163,9 @@ pub fn extract_span_v2_transactions(
             http_us: metrics.http_us,
             app_us: metrics.app_us,
             span_count: (spans.len() + 1).min(u32::MAX as usize) as u32,
-            allocations: 0,
+            allocations: dialect::extract_allocations_from_json_map(&root.attributes)
+                .unwrap_or(0)
+                .max(metrics.span_allocations),
             has_n_plus_one: metrics.has_n_plus_one,
             sql_groups: metrics.sql_groups,
             raw_payload: synthesized.to_string().into_bytes(),
@@ -1154,6 +1180,7 @@ fn groups_single(existing: &[ExtractedTransaction]) -> bool {
 
 pub struct SpanMetricInput<'a> {
     pub op: &'a str,
+    pub explicit_category: Option<&'a str>,
     pub description: Option<&'a str>,
     pub start_us: Option<i64>,
     pub end_us: Option<i64>,
@@ -1190,7 +1217,12 @@ pub fn compute_span_metrics<'a>(
     let mut span_allocations = 0u64;
 
     for span in spans {
-        let cat = classify_op_and_system(span.op, span.db_system);
+        let cat = dialect::classify_span_category(
+            span.explicit_category,
+            span.op,
+            span.description.unwrap_or(""),
+            span.db_system,
+        );
         let span_dur = if let (Some(s), Some(e)) = (span.start_us, span.end_us) {
             let s_clamped = s.clamp(tx_start, tx_end);
             let e_clamped = e.clamp(s_clamped, tx_end);
@@ -1198,11 +1230,11 @@ pub fn compute_span_metrics<'a>(
             let rel_e = (e_clamped - tx_start) as u64;
             if rel_e > rel_s {
                 match cat {
-                    SpanCategory::Db => db_intervals.push((rel_s, rel_e)),
-                    SpanCategory::Cache => cache_intervals.push((rel_s, rel_e)),
-                    SpanCategory::Http => http_intervals.push((rel_s, rel_e)),
-                    SpanCategory::View => view_intervals.push((rel_s, rel_e)),
-                    SpanCategory::Other => {}
+                    CanonicalCategory::Db => db_intervals.push((rel_s, rel_e)),
+                    CanonicalCategory::Cache => cache_intervals.push((rel_s, rel_e)),
+                    CanonicalCategory::Http => http_intervals.push((rel_s, rel_e)),
+                    CanonicalCategory::View => view_intervals.push((rel_s, rel_e)),
+                    CanonicalCategory::Mw | CanonicalCategory::App => {}
                 }
             }
             e.saturating_sub(s).max(0) as u64
@@ -1212,11 +1244,7 @@ pub fn compute_span_metrics<'a>(
 
         span_allocations = span_allocations.saturating_add(span.allocations);
 
-        let is_sql = is_sql_span(span.op)
-            || (span
-                .db_system
-                .is_some_and(|s| !matches!(s, "redis" | "memcached"))
-                && !span.op.starts_with("cache"));
+        let is_sql = dialect::is_sql_query_span(span.op, span.db_system);
         if is_sql
             && !span.cached
             && let Some(raw_sql) = span
@@ -1307,50 +1335,6 @@ pub fn compute_span_metrics<'a>(
         has_n_plus_one,
         sql_groups,
     }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SpanCategory {
-    Db,
-    Cache,
-    Http,
-    View,
-    Other,
-}
-
-fn classify_op_and_system(op: &str, db_system: Option<&str>) -> SpanCategory {
-    if op.starts_with("cache") {
-        SpanCategory::Cache
-    } else if op.starts_with("db")
-        || op == "instantiation.active_record"
-        || op.starts_with("redis")
-        || db_system.is_some()
-    {
-        SpanCategory::Db
-    } else if op.starts_with("http.client")
-        || op.starts_with("fetch")
-        || op.starts_with("rpc.client")
-    {
-        SpanCategory::Http
-    } else if op.starts_with("view.process_action") {
-        SpanCategory::Other
-    } else if op.starts_with("template")
-        || op.starts_with("view")
-        || op.starts_with("ui.render")
-        || op.starts_with("ui.react")
-        || op.starts_with("rsc.")
-        || op.starts_with("nextjs.")
-        || op.starts_with("browser.paint")
-        || op.starts_with("render")
-    {
-        SpanCategory::View
-    } else {
-        SpanCategory::Other
-    }
-}
-
-fn is_sql_span(op: &str) -> bool {
-    op.starts_with("db.sql") || op == "db.query" || op == "db.prisma" || op == "db"
 }
 
 fn is_non_query_sql(sql: &str) -> bool {
@@ -1788,40 +1772,9 @@ pub fn sql_fingerprint(normalized: &str) -> String {
     hex.as_str()[..16].to_owned()
 }
 
-fn sanitize_segment(raw: &str) -> Option<String> {
-    let cleaned: String = raw
-        .trim()
-        .to_ascii_lowercase()
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
-        .take(24)
-        .collect();
-    (!cleaned.is_empty()).then_some(cleaned)
-}
-
-/// Split an optional Skylight-style inline `<sk-segment>VALUE</sk-segment>` suffix.
+/// Split an optional inline `<oxiscope-segment>` or legacy `<sk-segment>` suffix.
 pub fn split_sk_segment(raw_name: &str) -> (String, Option<String>) {
-    const OPEN: &str = "<sk-segment>";
-    const CLOSE: &str = "</sk-segment>";
-    let trimmed = raw_name.trim();
-    if let Some(start) = trimmed.find(OPEN)
-        && let Some(rel_end) = trimmed[start + OPEN.len()..].find(CLOSE)
-    {
-        let seg_raw = &trimmed[start + OPEN.len()..start + OPEN.len() + rel_end];
-        let mut base = String::with_capacity(trimmed.len());
-        base.push_str(&trimmed[..start]);
-        base.push_str(&trimmed[start + OPEN.len() + rel_end + CLOSE.len()..]);
-        let clean_base = base.trim();
-        return (
-            if clean_base.is_empty() {
-                "<unlabeled>".to_owned()
-            } else {
-                clean_base.to_owned()
-            },
-            sanitize_segment(seg_raw),
-        );
-    }
-    (trimmed.to_owned(), None)
+    dialect::split_inline_segment(raw_name)
 }
 
 pub fn normalize_graphql_op_candidate(raw: &str) -> Option<String> {
@@ -1962,7 +1915,7 @@ pub fn infer_segment(
     content_type: Option<&str>,
     view_us: u64,
 ) -> String {
-    if let Some(seg) = explicit_seg.and_then(sanitize_segment) {
+    if let Some(seg) = explicit_seg.and_then(dialect::sanitize_segment) {
         return seg;
     }
     if is_error {
@@ -1989,12 +1942,7 @@ pub fn infer_segment(
     if view_us > 0 && (op.starts_with("http") || op == "default") {
         return "html".to_owned();
     }
-    if op.starts_with("queue")
-        || op.contains("sidekiq")
-        || op.contains("active_job")
-        || op.starts_with("job")
-        || op.starts_with("messaging.process")
-    {
+    if dialect::is_job_op(op) {
         return "job".to_owned();
     }
     if op == "pageload" || op == "navigation" || op.starts_with("ui.") || op.starts_with("browser.")
@@ -2004,7 +1952,7 @@ pub fn infer_segment(
     if op.starts_with("rpc.") {
         return "rpc".to_owned();
     }
-    if tx_name.contains("Api::") || tx_name.contains("/api/") {
+    if dialect::is_api_tx_hint(tx_name) {
         return "json".to_owned();
     }
     "ok".to_owned()
@@ -2149,6 +2097,7 @@ struct RawTraceContext {
     trace_id: Option<String>,
     op: Option<String>,
     status: Option<String>,
+    data: Option<serde_json::Map<String, Value>>,
 }
 
 #[derive(Deserialize)]
@@ -2194,8 +2143,18 @@ struct RawSpanData {
     #[serde(rename = "db.system")]
     db_system: Option<String>,
     source: Option<String>,
+    #[serde(rename = "oxiscope.allocations")]
+    oxiscope_allocations: Option<Value>,
+    #[serde(rename = "code.allocations")]
+    code_allocations: Option<Value>,
+    #[serde(rename = "process.runtime.gc.allocations")]
+    gc_allocations: Option<Value>,
+    #[serde(rename = "memory.allocated_objects")]
+    memory_allocated_objects: Option<Value>,
     #[serde(rename = "ruby.allocations")]
-    ruby_allocations: Option<u64>,
+    legacy_ruby_allocations: Option<Value>,
+    #[serde(rename = "oxiscope.category")]
+    oxiscope_category: Option<String>,
     #[serde(rename = "graphql.operation.name")]
     graphql_operation_name: Option<String>,
     #[serde(rename = "graphql.document")]
@@ -2203,6 +2162,22 @@ struct RawSpanData {
     #[serde(rename = "http.response.content_type")]
     http_response_content_type: Option<String>,
     format: Option<Value>,
+}
+
+impl RawSpanData {
+    fn allocations(&self) -> u64 {
+        [
+            self.oxiscope_allocations.as_ref(),
+            self.code_allocations.as_ref(),
+            self.gc_allocations.as_ref(),
+            self.memory_allocated_objects.as_ref(),
+            self.legacy_ruby_allocations.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .find_map(dialect::value_as_u64)
+        .unwrap_or(0)
+    }
 }
 
 #[cfg(test)]
@@ -2383,7 +2358,8 @@ mod tests {
                 "sentry.segment.id": {"value": "9ae145610f5a6948", "type": "string"},
                 "sentry.sdk.name": {"value": "sentry.javascript.node", "type": "string"},
                 "sentry.release": {"value": "nextjs-web@1.0.0", "type": "string"},
-                "sentry.environment": {"value": "production", "type": "string"}
+                "sentry.environment": {"value": "production", "type": "string"},
+                "oxiscope.allocations": {"value": 1500, "type": "integer"}
             }
         })];
         for i in 0..6 {
@@ -2418,6 +2394,7 @@ mod tests {
         assert!(tx.has_n_plus_one);
         assert_eq!(tx.db_us, 30_000);
         assert_eq!(tx.app_us, 70_000);
+        assert_eq!(tx.allocations, 1500);
         assert_eq!(
             tx.sql_groups[0].source_location.as_deref(),
             Some("app/api/orders/route.ts:16")
@@ -2540,5 +2517,20 @@ mod tests {
         let (base, seg) = split_sk_segment("OrdersController#show<sk-segment>html</sk-segment>");
         assert_eq!(base, "OrdersController#show");
         assert_eq!(seg.as_deref(), Some("html"));
+
+        let canonical_tx = json!({
+            "event_id": "f73646571773420fa4932148737b6799",
+            "type": "transaction",
+            "platform": "node",
+            "transaction": "OrdersController#show<oxiscope-segment>json</oxiscope-segment>",
+            "start_timestamp": 1764974880.000,
+            "timestamp": 1764974880.040,
+            "measurements": { "oxiscope.allocations": { "value": 812.0 } },
+            "contexts": { "trace": { "op": "http.server", "status": "ok" } }
+        });
+        let can_ext = extract_transaction(canonical_tx.to_string().as_bytes(), &json!({})).unwrap();
+        assert_eq!(can_ext.transaction_name, "OrdersController#show");
+        assert_eq!(can_ext.segment, "json");
+        assert_eq!(can_ext.allocations, 812);
     }
 }

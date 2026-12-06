@@ -1,6 +1,7 @@
 //! Bounded Sentry envelope, store, and OTLP trace/log decoder.
 //! Supports error events, APM transactions, sessions, cron check-ins, structured logs, client reports, and OTLP signals.
 pub mod apm;
+pub mod dialect;
 pub mod logs;
 pub mod otlp;
 pub mod profile;

@@ -7,9 +7,9 @@ use crate::{
     DecodeError,
     apm::{
         ExtractedTransaction, MAX_SPANS_PER_TX, SpanMetricInput, compute_span_metrics,
-        infer_segment, promote_graphql_transaction_name, split_sk_segment,
+        infer_segment, promote_graphql_transaction_name,
     },
-    decompress_if_needed,
+    decompress_if_needed, dialect,
     logs::{ExtractedLog, RawLogInput, build_extracted_log},
 };
 use prost::Message;
@@ -585,7 +585,7 @@ fn build_transactions_and_events(spans: Vec<NormSpan>) -> Result<OtlpDecoded, De
         let timestamp_ms = tx_end_us / 1000;
 
         let raw_tx_name = transaction_name_for_span(&root);
-        let (base_tx_name, inline_seg) = split_sk_segment(&raw_tx_name);
+        let (base_tx_name, inline_seg) = dialect::split_inline_segment(&raw_tx_name);
         let op = sentry_op_for_span(&root);
         let has_err = root.status_code == 2
             || group.iter().any(|s| s.status_code == 2)
@@ -635,6 +635,7 @@ fn build_transactions_and_events(spans: Vec<NormSpan>) -> Result<OtlpDecoded, De
                 .enumerate()
                 .map(|(i, s)| SpanMetricInput {
                     op: child_ops[i].as_str(),
+                    explicit_category: attr_str(&s.attrs, dialect::ATTR_CATEGORY),
                     description: Some(s.name.as_str()),
                     start_us: Some((s.start_ns / 1000) as i64),
                     end_us: Some((s.end_ns / 1000) as i64),
@@ -648,7 +649,7 @@ fn build_transactions_and_events(spans: Vec<NormSpan>) -> Result<OtlpDecoded, De
                     db_system: attr_str(&s.attrs, "db.system"),
                     source_location: child_sources[i].clone(),
                     call_stack: child_stacks[i].clone(),
-                    allocations: 0,
+                    allocations: dialect::extract_allocations_from_hashmap(&s.attrs).unwrap_or(0),
                 }),
             tx_start_us,
             tx_end_us,
@@ -736,7 +737,9 @@ fn build_transactions_and_events(spans: Vec<NormSpan>) -> Result<OtlpDecoded, De
             http_us: metrics.http_us,
             app_us: metrics.app_us,
             span_count: (group.len() + 1).min(u32::MAX as usize) as u32,
-            allocations: 0,
+            allocations: dialect::extract_allocations_from_hashmap(&root.attrs)
+                .unwrap_or(0)
+                .max(metrics.span_allocations),
             has_n_plus_one: metrics.has_n_plus_one,
             sql_groups: metrics.sql_groups,
             raw_payload: synthesized.to_string().into_bytes(),
@@ -830,36 +833,22 @@ fn sentry_op_for_span(span: &NormSpan) -> String {
 }
 
 fn child_op_for_span(span: &NormSpan) -> String {
-    if let Some(op) = attr_str(&span.attrs, "sentry.op") {
-        return op.to_owned();
-    }
-    if attr_str(&span.attrs, "db.system").is_some()
+    let has_db_attr = attr_str(&span.attrs, "db.system").is_some()
         || attr_str(&span.attrs, "db.query.text").is_some()
-        || attr_str(&span.attrs, "db.statement").is_some()
-    {
-        return "db.sql".to_owned();
-    }
-    if attr_str(&span.attrs, "cache.operation").is_some()
-        || span.name.to_ascii_lowercase().starts_with("cache")
-    {
-        return "cache.get".to_owned();
-    }
-    if span.kind == 3
+        || attr_str(&span.attrs, "db.statement").is_some();
+    let has_cache_attr = attr_str(&span.attrs, "cache.operation").is_some();
+    let is_http_client = span.kind == 3
         && (attr_str(&span.attrs, "http.request.method").is_some()
             || attr_str(&span.attrs, "http.method").is_some()
-            || attr_str(&span.attrs, "url.full").is_some())
-    {
-        return "http.client".to_owned();
-    }
-    let lower = span.name.to_ascii_lowercase();
-    if lower.starts_with("render")
-        || lower.starts_with("rsc.")
-        || lower.starts_with("nextjs.")
-        || lower.contains("template")
-    {
-        return "template.render".to_owned();
-    }
-    "default".to_owned()
+            || attr_str(&span.attrs, "url.full").is_some());
+    dialect::infer_otel_child_op(
+        attr_str(&span.attrs, "sentry.op"),
+        attr_str(&span.attrs, dialect::ATTR_CATEGORY),
+        has_db_attr,
+        has_cache_attr,
+        is_http_client,
+        &span.name,
+    )
 }
 
 fn extract_otel_source(attrs: &HashMap<String, Value>) -> Option<String> {
@@ -1795,7 +1784,8 @@ mod tests {
                             "attributes": [
                                 {"key": "http.request.method", "value": {"stringValue": "POST"}},
                                 {"key": "url.path", "value": {"stringValue": "/graphql"}},
-                                {"key": "graphql.operation.name", "value": {"stringValue": "GetCatalog"}}
+                                {"key": "graphql.operation.name", "value": {"stringValue": "GetCatalog"}},
+                                {"key": "oxiscope.allocations", "value": {"intValue": "2400"}}
                             ]
                         }
                     ]
@@ -1810,5 +1800,6 @@ mod tests {
             "graphql:GetCatalog"
         );
         assert_eq!(decoded.transactions[0].segment, "json");
+        assert_eq!(decoded.transactions[0].allocations, 2400);
     }
 }

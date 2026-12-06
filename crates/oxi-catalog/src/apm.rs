@@ -922,7 +922,7 @@ impl Store {
         segment: Option<&str>,
         trace_opts: &AggregateTraceOptions,
     ) -> Result<Option<Value>> {
-        let (base_tx, inline_seg) = oxi_ingest::apm::split_sk_segment(&q.transaction_name);
+        let (base_tx, inline_seg) = oxi_ingest::dialect::split_inline_segment(&q.transaction_name);
         let effective_segment = segment
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -1605,24 +1605,7 @@ impl Store {
 }
 
 fn matches_op_class(op: &str, op_class: &str) -> bool {
-    match op_class {
-        "web" => op.starts_with("http.server") || op == "default" || op.starts_with("rpc.server"),
-        "browser" => {
-            op == "pageload"
-                || op == "navigation"
-                || op.starts_with("ui.")
-                || op.starts_with("browser.")
-        }
-        "job" => {
-            op.starts_with("queue")
-                || op.contains("active_job")
-                || op.contains("sidekiq")
-                || op.starts_with("job")
-                || op.starts_with("messaging.process")
-                || op.starts_with("faas")
-        }
-        _ => true,
-    }
+    oxi_ingest::dialect::matches_tx_op_class(op, op_class)
 }
 
 fn round2(v: f64) -> f64 {
@@ -1669,6 +1652,7 @@ struct SeqSpan {
     span_id: String,
     parent_span_id: Option<String>,
     op: String,
+    is_sql: bool,
     description: String,
     group_key: String,
     start_us: i64,
@@ -1727,7 +1711,8 @@ pub fn build_event_sequence(payload: &Value) -> Vec<Value> {
             .unwrap_or("span")
             .to_owned();
         let raw_desc = s["description"].as_str().unwrap_or("").to_owned();
-        let group_desc = if op.starts_with("db.sql") || op == "db.query" || op == "db.prisma" {
+        let is_sql = oxi_ingest::dialect::is_sql_query_span(&op, s["data"]["db.system"].as_str());
+        let group_desc = if is_sql {
             oxi_ingest::apm::normalize_sql(&raw_desc)
         } else {
             raw_desc.clone()
@@ -1750,6 +1735,7 @@ pub fn build_event_sequence(payload: &Value) -> Vec<Value> {
             parent_span_id: parent,
             group_key: format!("{op}\0{group_desc}"),
             op,
+            is_sql,
             description: if group_desc.is_empty() {
                 raw_desc
             } else {
@@ -1832,9 +1818,7 @@ pub fn build_event_sequence(payload: &Value) -> Vec<Value> {
                     .take(25)
                     .map(|&k| nodes[k].span_id.as_str())
                     .collect();
-                let is_sql = node.op.starts_with("db.sql")
-                    || node.op == "db.query"
-                    || node.op == "db.prisma";
+                let is_sql = node.is_sql;
                 out.push(json!({
                     "depth": depth,
                     "op": node.op,
