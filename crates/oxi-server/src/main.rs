@@ -44,9 +44,18 @@ struct ServeOptions {
     /// Optional upstream Sentry DSN to mirror error events asynchronously during migration.
     #[arg(long, env = "OXISCOPE_FORWARD_ERRORS_DSN")]
     forward_errors_dsn: Option<String>,
-    /// Optional webhook URL for issue.created and issue.regression JSON alerts (Slack/Discord/custom).
+    /// Optional webhook URL for issue.created and issue.regression JSON alerts (Slack/Discord/error-ingress).
     #[arg(long, env = "OXISCOPE_ALERT_WEBHOOK_URL")]
     alert_webhook_url: Option<String>,
+    /// Optional HMAC-SHA256 shared secret for signing outgoing alert webhooks (`sentry-hook-signature` / `x-oxiscope-signature`).
+    #[arg(long, env = "OXISCOPE_ALERT_WEBHOOK_SECRET")]
+    alert_webhook_secret: Option<String>,
+    /// Mean Ruby/app object allocation count per request triggering a High Memory Allocations warning (0 disables).
+    #[arg(long, env = "OXISCOPE_HIGH_ALLOCATIONS_WARN", default_value_t = oxi_catalog::apm::HIGH_ALLOCATIONS_WARN)]
+    high_allocations_warn: u64,
+    /// Mean allocation count per request escalating High Memory Allocations findings to critical/error.
+    #[arg(long, env = "OXISCOPE_HIGH_ALLOCATIONS_CRITICAL", default_value_t = oxi_catalog::apm::HIGH_ALLOCATIONS_CRITICAL)]
+    high_allocations_critical: u64,
     /// Optional packaged NSH Web bundle directory served under `/ui/`.
     #[arg(long, env = "OXISCOPE_UI_DIR")]
     ui_dir: Option<std::path::PathBuf>,
@@ -124,6 +133,10 @@ async fn run_serve(global: GlobalArgs, options: ServeOptions) -> anyhow::Result<
                 decode_slots: options.decode_slots as usize,
                 forward_errors_dsn: options.forward_errors_dsn,
                 alert_webhook_url: options.alert_webhook_url,
+                alert_webhook_secret: options.alert_webhook_secret,
+                alert_base_url: global.base_url.clone(),
+                high_allocations_warn: options.high_allocations_warn,
+                high_allocations_critical: options.high_allocations_critical,
                 ui_dir: options.ui_dir.or_else(|| {
                     let default_ui =
                         std::path::PathBuf::from("apps/oxiscope-app/.nsh/out/Oxiscope");

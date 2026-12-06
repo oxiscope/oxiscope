@@ -7,7 +7,7 @@ use oxi_catalog::{
     apm::{
         ApmFlushBatch, ApmFlushStats, ApmProfileRecord, ApmRollupDelta, ApmSegmentRollupDelta,
         ApmSqlRollupDelta, ApmTraceRecord, CheckInRecord, ClientReportDelta, DeployActivityDelta,
-        HIGH_ALLOCATIONS_WARN, SessionRollupDelta,
+        HIGH_ALLOCATIONS_CRITICAL, HIGH_ALLOCATIONS_WARN, SessionRollupDelta,
     },
     logs::{LogEntry, LogRollupDelta},
 };
@@ -17,6 +17,7 @@ use oxi_ingest::{
     profile::ExtractedProfile,
 };
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
     sync::{
@@ -39,6 +40,10 @@ pub struct ApmConfig {
     pub rollup_retention_days: u32,
     pub forward_errors_dsn: Option<String>,
     pub alert_webhook_url: Option<String>,
+    pub alert_webhook_secret: Option<String>,
+    pub alert_base_url: Option<String>,
+    pub high_allocations_warn: u64,
+    pub high_allocations_critical: u64,
     pub max_logs_per_sec: usize,
     pub ui_dir: Option<std::path::PathBuf>,
     pub mcp_allow_writes: bool,
@@ -56,11 +61,48 @@ impl Default for ApmConfig {
             rollup_retention_days: 90,
             forward_errors_dsn: None,
             alert_webhook_url: None,
+            alert_webhook_secret: None,
+            alert_base_url: None,
+            high_allocations_warn: HIGH_ALLOCATIONS_WARN,
+            high_allocations_critical: HIGH_ALLOCATIONS_CRITICAL,
             max_logs_per_sec: 2000,
             ui_dir: None,
             mcp_allow_writes: false,
         }
     }
+}
+
+pub fn hmac_sha256_hex(secret: &[u8], message: &[u8]) -> String {
+    const BLOCK_SIZE: usize = 64;
+    let mut key_block = [0u8; BLOCK_SIZE];
+    if secret.len() > BLOCK_SIZE {
+        let hashed = Sha256::digest(secret);
+        key_block[..hashed.len()].copy_from_slice(&hashed);
+    } else {
+        key_block[..secret.len()].copy_from_slice(secret);
+    }
+    let mut inner = [0x36u8; BLOCK_SIZE];
+    let mut outer = [0x5cu8; BLOCK_SIZE];
+    for (idx, b) in key_block.iter().enumerate() {
+        inner[idx] ^= b;
+        outer[idx] ^= b;
+    }
+    let mut inner_hasher = Sha256::new();
+    inner_hasher.update(inner);
+    inner_hasher.update(message);
+    let inner_digest = inner_hasher.finalize();
+
+    let mut outer_hasher = Sha256::new();
+    outer_hasher.update(outer);
+    outer_hasher.update(inner_digest);
+    let outer_digest = outer_hasher.finalize();
+
+    let mut out = String::with_capacity(64);
+    for byte in outer_digest {
+        use std::fmt::Write;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
 }
 
 #[derive(Clone)]
@@ -69,7 +111,11 @@ pub struct AlertNotifier {
 }
 
 impl AlertNotifier {
-    pub fn start(webhook_url: &str) -> anyhow::Result<Self> {
+    pub fn start(
+        webhook_url: &str,
+        webhook_secret: Option<&str>,
+        base_url: Option<&str>,
+    ) -> anyhow::Result<Self> {
         let parsed = url::Url::parse(webhook_url)?;
         anyhow::ensure!(
             matches!(parsed.scheme(), "http" | "https"),
@@ -79,24 +125,59 @@ impl AlertNotifier {
             .timeout(Duration::from_secs(5))
             .build()?;
         let target = parsed.to_string();
+        let secret = webhook_secret
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let base_origin = base_url
+            .map(|s| s.trim().trim_end_matches('/'))
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         let (tx, mut rx) = tokio::sync::mpsc::channel::<IssueAlert>(256);
         tokio::spawn(async move {
             while let Some(alert) = rx.recv().await {
+                let issue_id = alert.issue["id"].as_str().unwrap_or("");
                 let title = alert.issue["title"].as_str().unwrap_or("Issue Alert");
                 let text = format!("[Oxiscope] {} — {}", alert.kind, title);
-                let _ = client
+                let action = if alert.kind == "issue.regression" {
+                    "regression"
+                } else {
+                    "created"
+                };
+                let web_url = base_origin
+                    .as_deref()
+                    .map(|origin| format!("{origin}/ui/#issue={issue_id}"));
+                let raw_body = json!({
+                    "action": action,
+                    "event": alert.kind,
+                    "text": text,
+                    "issue": alert.issue,
+                    "data": {
+                        "issue": {
+                            "id": issue_id,
+                            "title": title,
+                            "culprit": alert.issue["culprit"],
+                            "level": alert.issue["level"],
+                            "status": alert.issue["status"],
+                            "web_url": web_url,
+                        }
+                    }
+                })
+                .to_string();
+                let ts_sec = (now_millis() / 1000).to_string();
+                let mut req = client
                     .post(&target)
                     .header("content-type", "application/json")
-                    .body(
-                        json!({
-                            "event": alert.kind,
-                            "text": text,
-                            "issue": alert.issue,
-                        })
-                        .to_string(),
-                    )
-                    .send()
-                    .await;
+                    .header("sentry-hook-resource", "issue")
+                    .header("sentry-hook-timestamp", &ts_sec)
+                    .header("x-oxiscope-timestamp", &ts_sec);
+                if let Some(sec) = secret.as_deref() {
+                    let sig = hmac_sha256_hex(sec.as_bytes(), raw_body.as_bytes());
+                    req = req
+                        .header("sentry-hook-signature", &sig)
+                        .header("x-oxiscope-signature", &sig);
+                }
+                let _ = req.body(raw_body).send().await;
             }
         });
         Ok(Self { tx })
@@ -763,7 +844,9 @@ fn choose_sample_reason(
         "error"
     } else if tx.has_n_plus_one {
         "n_plus_one"
-    } else if tx.allocations >= HIGH_ALLOCATIONS_WARN {
+    } else if shared.config.high_allocations_warn > 0
+        && tx.allocations >= shared.config.high_allocations_warn
+    {
         "high_allocations"
     } else if is_profiled {
         "profiled"
@@ -1025,5 +1108,20 @@ impl ErrorForwarder {
         if !events.is_empty() {
             let _ = self.tx.try_send(events);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn computes_rfc2104_hmac_sha256_hex() {
+        assert_eq!(
+            hmac_sha256_hex(b"key", b"The quick brown fox jumps over the lazy dog"),
+            "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8"
+        );
+        let long_secret = vec![b'x'; 80];
+        assert_eq!(hmac_sha256_hex(&long_secret, b"hello").len(), 64);
     }
 }

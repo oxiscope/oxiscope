@@ -1,6 +1,6 @@
 mod apm;
 mod inbox;
-pub use apm::ApmConfig;
+pub use apm::{ApmConfig, hmac_sha256_hex};
 use axum::{
     Json, Router,
     body::{Body, Bytes, to_bytes},
@@ -58,10 +58,14 @@ impl App {
         Self::with_configs(store, config, ApmConfig::default())
     }
     pub fn with_configs(
-        store: Store,
+        mut store: Store,
         ingest_config: IngestConfig,
         apm_config: ApmConfig,
     ) -> anyhow::Result<Self> {
+        store.set_allocation_thresholds(
+            apm_config.high_allocations_warn,
+            apm_config.high_allocations_critical,
+        );
         let keys = store.credentials()?;
         let projects_map = DashMap::new();
         let keys_map = DashMap::new();
@@ -74,18 +78,25 @@ impl App {
             .alert_webhook_url
             .as_deref()
             .filter(|s| !s.trim().is_empty())
-            .map(apm::AlertNotifier::start)
+            .map(|url| {
+                apm::AlertNotifier::start(
+                    url,
+                    apm_config.alert_webhook_secret.as_deref(),
+                    apm_config.alert_base_url.as_deref(),
+                )
+            })
             .transpose()?;
         let inbox = inbox::Inbox::start_with_notifier(
             Store::open(store.directory())?,
             ingest_config.clone(),
             notifier.clone(),
         )?;
-        let apm = apm::ApmAggregator::start(
-            Store::open(store.directory())?,
-            apm_config.clone(),
-            notifier,
-        )?;
+        let mut apm_store = Store::open(store.directory())?;
+        apm_store.set_allocation_thresholds(
+            apm_config.high_allocations_warn,
+            apm_config.high_allocations_critical,
+        );
+        let apm = apm::ApmAggregator::start(apm_store, apm_config.clone(), notifier)?;
         let forwarder = apm_config
             .forward_errors_dsn
             .as_deref()
@@ -471,6 +482,8 @@ async fn queue(State(app): State<App>, headers: HeaderMap) -> Result<Json<Value>
     stats["worker_alive"] = json!(app.inbox.alive());
     stats["apm_alive"] = json!(app.apm.alive());
     stats["apm_flush_ms"] = json!(app.apm_config.flush_interval.as_millis());
+    stats["high_allocations_warn"] = json!(app.apm_config.high_allocations_warn);
+    stats["high_allocations_critical"] = json!(app.apm_config.high_allocations_critical);
     stats["indexing_errors_since_start"] = json!(app.inbox.indexing_errors());
     Ok(Json(stats))
 }

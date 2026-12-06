@@ -2092,3 +2092,241 @@ async fn deploys_trends_and_high_allocation_anomaly_detection() {
             .contains("High Memory Allocations")
     }));
 }
+
+#[tokio::test]
+async fn signed_webhook_matches_error_ingress_hmac_contract_and_custom_allocation_thresholds() {
+    use axum::body::Bytes;
+    use std::sync::{Arc, Mutex};
+
+    type CapturedWebhook = (Vec<(String, String)>, String);
+    let received: Arc<Mutex<Vec<CapturedWebhook>>> = Arc::new(Mutex::new(Vec::new()));
+    let rx_store = received.clone();
+    let hook_router = axum::Router::new().route(
+        "/webhooks/sentry",
+        axum::routing::post(move |headers: axum::http::HeaderMap, body: Bytes| {
+            let rx_store = rx_store.clone();
+            async move {
+                let hdrs = headers
+                    .iter()
+                    .map(|(k, v)| {
+                        (
+                            k.as_str().to_ascii_lowercase(),
+                            v.to_str().unwrap_or("").to_owned(),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                let raw = String::from_utf8_lossy(&body).into_owned();
+                rx_store.lock().unwrap().push((hdrs, raw));
+                StatusCode::ACCEPTED
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hook_addr = listener.local_addr().unwrap();
+    let hook_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, hook_router).await;
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let keys = store.credentials().unwrap();
+    let secret = "test-sentry-client-secret";
+    let app = oxi_server::router(
+        oxi_server::App::with_configs(
+            store,
+            oxi_server::IngestConfig::default(),
+            oxi_server::ApmConfig {
+                alert_webhook_url: Some(format!("http://{hook_addr}/webhooks/sentry")),
+                alert_webhook_secret: Some(secret.to_owned()),
+                alert_base_url: Some("https://oxi.example.com".to_owned()),
+                high_allocations_warn: 100_000,
+                high_allocations_critical: 250_000,
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
+
+    let queue_stats = queue_status(&app, &keys.api_token).await;
+    assert_eq!(queue_stats["high_allocations_warn"], 100_000);
+    assert_eq!(queue_stats["high_allocations_critical"], 250_000);
+
+    let err_env = format!(
+        "{{}}\n{{\"type\":\"event\"}}\n{}",
+        json!({
+            "event_id": "aaaaaaaabbbb4ccc8ddd111111111111",
+            "platform": "ruby",
+            "culprit": "CheckoutsController#create",
+            "exception": {"values": [{"type": "PayuniTimeout", "value": "gateway 504"}]}
+        })
+    );
+    let err_res = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/1/envelope/?sentry_key={}", keys.ingest_key))
+                .body(Body::from(err_env))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(err_res.status(), StatusCode::OK);
+
+    let now_epoch_ms = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64
+    };
+    let t1 = now_epoch_ms();
+    let tx_ok = format!(
+        "{{}}\n{{\"type\":\"transaction\"}}\n{}",
+        json!({
+            "event_id": "11111111222243338444555555555555",
+            "transaction": "GraphQL/query.CourseList",
+            "start_timestamp": (t1 - 40) as f64 / 1000.0,
+            "timestamp": t1 as f64 / 1000.0,
+            "measurements": {"oxiscope.allocations": {"value": 50_000, "unit": "none"}},
+            "contexts": {"trace": {"trace_id": "11111111222233334444555555555555", "span_id": "1111111122223333", "op": "http.server"}}
+        })
+    );
+    let tx_heavy = format!(
+        "{{}}\n{{\"type\":\"transaction\"}}\n{}",
+        json!({
+            "event_id": "22222222333344448555666666666666",
+            "transaction": "ExportsController#csv",
+            "start_timestamp": (t1 - 120) as f64 / 1000.0,
+            "timestamp": t1 as f64 / 1000.0,
+            "measurements": {"oxiscope.allocations": {"value": 150_000, "unit": "none"}},
+            "contexts": {"trace": {"trace_id": "22222222333344445555666666666666", "span_id": "2222222233334444", "op": "http.server"}}
+        })
+    );
+    for body in [tx_ok, tx_heavy] {
+        let res = app
+            .clone()
+            .oneshot(
+                Request::post(format!("/api/1/envelope/?sentry_key={}", keys.ingest_key))
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    let flush_res = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/apm/flush")
+                .header("authorization", format!("Bearer {}", keys.api_token))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(flush_res.status(), StatusCode::OK);
+
+    for _ in 0..40 {
+        if queue_status(&app, &keys.api_token).await["pending_events"] == 0
+            && !received.lock().unwrap().is_empty()
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+
+    let ep_res = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/apm/endpoints?project_id=1")
+                .header("authorization", format!("Bearer {}", keys.api_token))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let ep_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(ep_res.into_body(), 1_048_576)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let items = ep_json["items"].as_array().unwrap();
+    let course_ep = items
+        .iter()
+        .find(|e| e["transaction"] == "GraphQL/query.CourseList")
+        .unwrap();
+    let heavy_ep = items
+        .iter()
+        .find(|e| e["transaction"] == "ExportsController#csv")
+        .unwrap();
+    assert_eq!(course_ep["high_allocations"], false);
+    assert_eq!(heavy_ep["high_allocations"], true);
+
+    let perf_res = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/issues?project_id=1&category=performance")
+                .header("authorization", format!("Bearer {}", keys.api_token))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let perf_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(perf_res.into_body(), 1_048_576)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let perf_titles: Vec<&str> = perf_json["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|i| i["title"].as_str())
+        .collect();
+    assert!(
+        perf_titles
+            .iter()
+            .any(|t| t.contains("ExportsController#csv"))
+    );
+    assert!(
+        !perf_titles
+            .iter()
+            .any(|t| t.contains("GraphQL/query.CourseList"))
+    );
+
+    let captured = received.lock().unwrap();
+    assert!(!captured.is_empty(), "expected signed webhook delivery");
+    let (hdrs, raw_body) = &captured[0];
+    let find_hdr = |name: &str| {
+        hdrs.iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    };
+    let sig = find_hdr("sentry-hook-signature").expect("missing sentry-hook-signature");
+    let expected_sig = oxi_server::hmac_sha256_hex(secret.as_bytes(), raw_body.as_bytes());
+    assert_eq!(sig, expected_sig);
+    assert_eq!(
+        find_hdr("x-oxiscope-signature"),
+        Some(expected_sig.as_str())
+    );
+    let ts: i64 = find_hdr("sentry-hook-timestamp")
+        .expect("missing sentry-hook-timestamp")
+        .parse()
+        .unwrap();
+    assert!((now_epoch_ms() / 1000 - ts).abs() <= 60);
+
+    let parsed: Value = serde_json::from_str(raw_body).unwrap();
+    assert!(
+        parsed["data"]["issue"]["id"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    );
+    assert!(
+        parsed["data"]["issue"]["web_url"]
+            .as_str()
+            .is_some_and(|u| u.starts_with("https://oxi.example.com/ui/#issue="))
+    );
+
+    hook_task.abort();
+}

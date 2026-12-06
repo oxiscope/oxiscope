@@ -885,5 +885,25 @@ async fn oxi_cli_local_and_remote_agent_workflows_and_logs() {
         .unwrap();
     assert!(logout.status.success());
 
+    let snap_path = data_dir.join("backup-snap.sqlite");
+    let backup_out = oxi(&cfg_dir)
+        .args([
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "backup",
+            snap_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        backup_out.status.success(),
+        "oxi backup failed: {}",
+        String::from_utf8_lossy(&backup_out.stderr)
+    );
+    let backup_json: Value = serde_json::from_slice(&backup_out.stdout).unwrap();
+    assert_eq!(backup_json["status"], "ok");
+    assert!(backup_json["bytes"].as_u64().unwrap() > 0);
+    assert!(snap_path.is_file());
+
     server_handle.abort();
 }

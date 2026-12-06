@@ -262,6 +262,8 @@ pub enum SharedCommand {
     },
     /// Read a full error event by ID.
     Event { id: String },
+    /// Create a verified online SQLite snapshot backup (`VACUUM INTO` + `PRAGMA integrity_check`, local mode only).
+    Backup { output: PathBuf },
     /// Inspect durable pending and indexed event counts.
     Queue,
     /// Read-only MCP over stdio (`modelcontextprotocol/rust-sdk`; supports local SQLite or remote HTTP).
@@ -598,6 +600,12 @@ pub async fn run_shared(global: GlobalArgs, command: SharedCommand) -> Result<()
                     Backend::Remote { .. } => unreachable!(),
                 }
             });
+            print_rendered(&val, RenderView::Pretty, &global)
+        }
+        SharedCommand::Backup { output } => {
+            let backend = global.backend()?;
+            let store = backend.open_local_store(false)?;
+            let val = store.online_backup(&output)?;
             print_rendered(&val, RenderView::Pretty, &global)
         }
         SharedCommand::Mcp { allow_writes } => {
@@ -1349,6 +1357,7 @@ pub fn schema_document() -> Value {
             {"name": "deploy-create <release>", "purpose": "Record an explicit deploy marker for timeline alignment"},
             {"name": "trends", "purpose": "Cross-window latency trends, deploy before/after comparison, and anomaly detection"},
             {"name": "monitors", "purpose": "Cron Monitor check-in health"},
+            {"name": "backup <output>", "purpose": "Create a verified online SQLite snapshot via VACUUM INTO (local mode only)"},
             {"name": "mcp", "purpose": "Official rmcp stdio MCP server (local SQLite or remote HTTP via --url/--profile)", "flags": ["--allow-writes"]},
             {"name": "auth login|status|list|use|logout", "purpose": "Manage saved remote server profiles"}
         ],
