@@ -1,0 +1,11 @@
+{
+  "name": "Oxiscope",
+  "id": "dev.oxiscope.studio",
+  "version": "0.1.0",
+  "build": 1,
+  "nsh": ">=0.8",
+  "schemes": ["oxiscope"],
+  "web": {
+    "base": "/ui/"
+  }
+}
