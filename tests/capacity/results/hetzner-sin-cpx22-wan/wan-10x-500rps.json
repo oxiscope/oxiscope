@@ -1,0 +1,58 @@
+{
+  "dashboard_reads_during_load": {
+    "errors": 0,
+    "latency_ms": {
+      "count": 28,
+      "max": 402.47,
+      "p50": 219.7,
+      "p95": 223.7,
+      "p99": 402.471861
+    }
+  },
+  "measurements": {
+    "achieved_rps": 494.65,
+    "ack_latency_ms": {
+      "count": 10000,
+      "max": 689.97,
+      "p50": 222.9,
+      "p95": 267.6,
+      "p99": 649.2
+    },
+    "acknowledged_errors": 20,
+    "acknowledged_total": 10000,
+    "acknowledged_transactions": 9980,
+    "ambiguous": 0,
+    "client_misses": 0,
+    "decoded_mib": 59.68,
+    "elapsed_seconds": 20.216,
+    "http_429": 0,
+    "http_503": 0,
+    "other_rejected": 0,
+    "outcomes": {
+      "200": 10000
+    },
+    "scheduled": 10000,
+    "wire_mib": 31.14
+  },
+  "reconciliation": {
+    "endpoint_rows": 36,
+    "error_match": true,
+    "indexed_error_delta": 20,
+    "monitor_rows": 1,
+    "reconciled_transactions": 9980,
+    "release_rows": 2,
+    "tx_match": true
+  },
+  "schema_version": 1,
+  "settings": {
+    "baseline_1x_ratio": 9.96923076923077,
+    "concurrency": 512,
+    "error_every": 500,
+    "monthly_equivalent_requests": 1296000000.0,
+    "rate": 500,
+    "seconds": 20,
+    "tls_custom_ca": true
+  },
+  "started_at": "2026-12-06T03:37:21.024740851+00:00",
+  "status": "complete"
+}

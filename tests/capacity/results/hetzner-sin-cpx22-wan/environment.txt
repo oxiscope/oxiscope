@@ -1,0 +1,10 @@
+Server Host: Hetzner Cloud sin (cpx22, 2 vCPU AMD EPYC-Genoa, 4 GB RAM, 75 GB disk)
+Server OS: Ubuntu 24.04 LTS (Linux 6.8.0-151-generic x86_64, glibc 2.39)
+Proxy Stack: Nginx 1.24.0 TLS 1.2/1.3 (ECDSA P-256 Root CA + IP-SAN leaf, keepalive 64, proxy_request_buffering off) -> oxiscope 127.0.0.1:8080
+Server Endpoint (sanitized): https://hetzner-sin-cpx22.example
+Load Generator: Linux 7.2.15-1-omarchy x86_64 (32 cores)
+WAN Network RTT (flagship -> sin): 213.221 ms avg (4 packets, 0% loss)
+Server RSS / HWM (after load): VmHWM 17072 kB / VmRSS 17060 kB (Threads: 5..11)
+SQLite Disk Usage (post-10x): 4.9M (oxiscope.sqlite 844K, oxiscope.sqlite-wal 4.1M, compressed backup 360786 bytes)
+71a1b9dd2b921fcda7aeefaf99a96ecef4c1ca3b77d93be95d918710f9b34735  oxiscope (x86_64-unknown-linux-gnu, max GLIBC_2.38)
+1d75ace2e66c6d4567dc199605392b65d8f5eacf420f69bad18fbd1991d421ed  xtask
