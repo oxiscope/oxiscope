@@ -545,6 +545,7 @@ impl ApmAggregator {
                     project_id,
                     trace_id: tx.trace_id,
                     transaction_name: tx.transaction_name,
+                    segment: tx.segment,
                     environment: tx.environment,
                     release_name: tx.release_name,
                     platform: tx.platform,

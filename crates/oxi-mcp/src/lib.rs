@@ -1471,6 +1471,7 @@ mod tests {
                     project_id: 1,
                     trace_id: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()),
                     transaction_name: "OrdersController#show".into(),
+                    segment: "html".into(),
                     environment: "production".into(),
                     release_name: None,
                     platform: "ruby".into(),

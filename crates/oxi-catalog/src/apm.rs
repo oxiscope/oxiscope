@@ -2,6 +2,9 @@
 //! N+1 leaderboards & Performance Issues, Release Health, Cron Monitors,
 //! Zstd exemplar trace retrieval, and retention pruning.
 
+pub use crate::agg_trace::{
+    AggregateTraceOptions, TraceNodeDetailQuery, validate_latency_range_param,
+};
 use crate::{IssueAlert, Store, UpsertIssueParams, upsert_issue_row};
 use anyhow::{Context, Result, ensure};
 use oxi_ingest::apm::LatencyHistogram;
@@ -66,6 +69,7 @@ pub struct ApmTraceRecord {
     pub project_id: i64,
     pub trace_id: Option<String>,
     pub transaction_name: String,
+    pub segment: String,
     pub environment: String,
     pub release_name: Option<String>,
     pub platform: String,
@@ -136,9 +140,22 @@ pub struct CheckInRecord {
     pub schedule_value: Option<String>,
 }
 
+#[derive(Clone, Debug)]
+pub struct ApmSegmentRollupDelta {
+    pub project_id: i64,
+    pub environment: String,
+    pub transaction_name: String,
+    pub segment: String,
+    pub bucket_minute: i64,
+    pub count: u64,
+    pub sum_duration_us: u64,
+    pub histogram: LatencyHistogram,
+}
+
 #[derive(Default, Debug)]
 pub struct ApmFlushBatch {
     pub rollups: Vec<ApmRollupDelta>,
+    pub segment_rollups: Vec<ApmSegmentRollupDelta>,
     pub sql_rollups: Vec<ApmSqlRollupDelta>,
     pub traces: Vec<ApmTraceRecord>,
     pub profiles: Vec<ApmProfileRecord>,
@@ -234,6 +251,7 @@ impl Store {
 
     pub fn flush_apm_batch(&mut self, batch: &ApmFlushBatch) -> Result<ApmFlushStats> {
         if batch.rollups.is_empty()
+            && batch.segment_rollups.is_empty()
             && batch.sql_rollups.is_empty()
             && batch.traces.is_empty()
             && batch.profiles.is_empty()
@@ -315,6 +333,52 @@ impl Store {
                     r.sum_http_us as i64,
                     r.sum_app_us as i64,
                     r.sum_allocations as i64,
+                    hist_bytes.as_slice(),
+                ])?;
+            }
+
+            let mut select_seg_hist = tx.prepare_cached(
+                "SELECT histogram FROM apm_segment_rollups_1m
+                 WHERE project_id=?1 AND environment=?2 AND transaction_name=?3 AND segment=?4 AND bucket_minute=?5",
+            )?;
+            let mut upsert_seg_rollup = tx.prepare_cached(
+                "INSERT INTO apm_segment_rollups_1m (
+                    project_id, environment, transaction_name, segment, bucket_minute,
+                    count, sum_duration_us, histogram
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                ON CONFLICT(project_id, environment, transaction_name, segment, bucket_minute) DO UPDATE SET
+                    count = count + excluded.count,
+                    sum_duration_us = sum_duration_us + excluded.sum_duration_us,
+                    histogram = excluded.histogram",
+            )?;
+            for sr in &batch.segment_rollups {
+                let existing: Option<Vec<u8>> = select_seg_hist
+                    .query_row(
+                        params![
+                            sr.project_id,
+                            sr.environment,
+                            sr.transaction_name,
+                            sr.segment,
+                            sr.bucket_minute
+                        ],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                let mut merged = sr.histogram.clone();
+                if let Some(bytes) = existing.as_deref()
+                    && let Some(prev) = LatencyHistogram::from_bytes(bytes)
+                {
+                    merged.merge(&prev);
+                }
+                let hist_bytes = merged.to_bytes();
+                upsert_seg_rollup.execute(params![
+                    sr.project_id,
+                    sr.environment,
+                    sr.transaction_name,
+                    sr.segment,
+                    sr.bucket_minute,
+                    sr.count as i64,
+                    sr.sum_duration_us as i64,
                     hist_bytes.as_slice(),
                 ])?;
             }
@@ -405,17 +469,23 @@ impl Store {
 
             let mut insert_trace = tx.prepare_cached(
                 "INSERT OR IGNORE INTO apm_traces (
-                    event_id, project_id, trace_id, transaction_name, environment, release_name,
+                    event_id, project_id, trace_id, transaction_name, segment, environment, release_name,
                     platform, op, status, timestamp_ms, duration_us, db_us, view_us, cache_us, http_us,
                     app_us, span_count, has_n_plus_one, sample_reason, payload_zstd
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
             )?;
             for t in &batch.traces {
+                let seg = if t.segment.trim().is_empty() {
+                    "ok"
+                } else {
+                    t.segment.as_str()
+                };
                 insert_trace.execute(params![
                     t.event_id,
                     t.project_id,
                     t.trace_id,
                     t.transaction_name,
+                    seg,
                     t.environment,
                     t.release_name,
                     t.platform,
@@ -584,6 +654,10 @@ impl Store {
             "DELETE FROM apm_rollups_1m WHERE rowid IN (SELECT rowid FROM apm_rollups_1m WHERE bucket_minute < ?1 LIMIT ?2)",
             params![rollup_before_minute, limit],
         )?;
+        let deleted_seg_rollups = tx.execute(
+            "DELETE FROM apm_segment_rollups_1m WHERE rowid IN (SELECT rowid FROM apm_segment_rollups_1m WHERE bucket_minute < ?1 LIMIT ?2)",
+            params![rollup_before_minute, limit],
+        )?;
         let deleted_sql = tx.execute(
             "DELETE FROM apm_sql_rollups_1m WHERE rowid IN (SELECT rowid FROM apm_sql_rollups_1m WHERE bucket_minute < ?1 LIMIT ?2)",
             params![rollup_before_minute, limit],
@@ -609,6 +683,7 @@ impl Store {
             "deleted_traces": deleted_traces,
             "deleted_profiles": deleted_profiles,
             "deleted_rollups": deleted_rollups,
+            "deleted_segment_rollups": deleted_seg_rollups,
             "deleted_sql_rollups": deleted_sql,
             "deleted_sessions": deleted_sessions,
             "deleted_checkins": deleted_checkins,
@@ -692,6 +767,9 @@ impl Store {
             }
         }
 
+        let mut seg_map =
+            self.load_segment_summaries(q.project_id, since_min, until_min, env_param, None)?;
+
         let mut total_count: u64 = 0;
         let mut items: Vec<(f64, Value)> = grouped
             .into_iter()
@@ -714,6 +792,7 @@ impl Store {
                 };
                 let error_rate = round4(agg.error_count as f64 / cnt);
                 let n_plus_one_rate = round4(agg.n_plus_one_count as f64 / cnt);
+                let segments = seg_map.remove(&tx_name).unwrap_or_default();
                 let sort_key = match q.sort.as_str() {
                     "rpm" | "count" => agg.count as f64,
                     "p95" => p95_ms,
@@ -741,6 +820,7 @@ impl Store {
                     "apdex": apdex,
                     "total_time_pct": total_time_pct,
                     "avg_allocations": (agg.sum_allocations as f64 / cnt).round() as u64,
+                    "segments": segments,
                     "breakdown_ms": {
                         "db": round2((agg.sum_db_us as f64 / cnt) / 1000.0),
                         "view": round2((agg.sum_view_us as f64 / cnt) / 1000.0),
@@ -766,7 +846,88 @@ impl Store {
         }))
     }
 
+    fn load_segment_summaries(
+        &self,
+        project_id: i64,
+        since_min: i64,
+        until_min: i64,
+        environment: Option<&str>,
+        transaction_filter: Option<&str>,
+    ) -> Result<HashMap<String, Vec<Value>>> {
+        #[derive(Default)]
+        struct SegAgg {
+            count: u64,
+            sum_dur_us: u64,
+            hist: LatencyHistogram,
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT transaction_name, segment, count, sum_duration_us, histogram
+             FROM apm_segment_rollups_1m
+             WHERE project_id = ?1 AND bucket_minute >= ?2 AND bucket_minute <= ?3
+               AND (?4 IS NULL OR environment = ?4)
+               AND (?5 IS NULL OR transaction_name = ?5)",
+        )?;
+        let mut rows = stmt.query(params![
+            project_id,
+            since_min,
+            until_min,
+            environment,
+            transaction_filter
+        ])?;
+        let mut by_tx: HashMap<String, HashMap<String, SegAgg>> = HashMap::new();
+        while let Some(row) = rows.next()? {
+            let tx: String = row.get(0)?;
+            let seg: String = row.get(1)?;
+            let cnt = row.get::<_, i64>(2)?.max(0) as u64;
+            let dur = row.get::<_, i64>(3)?.max(0) as u64;
+            let hist_blob: Vec<u8> = row.get(4)?;
+            let agg = by_tx.entry(tx).or_default().entry(seg).or_default();
+            agg.count = agg.count.saturating_add(cnt);
+            agg.sum_dur_us = agg.sum_dur_us.saturating_add(dur);
+            if let Some(h) = LatencyHistogram::from_bytes(&hist_blob) {
+                agg.hist.merge(&h);
+            }
+        }
+        let mut out: HashMap<String, Vec<Value>> = HashMap::with_capacity(by_tx.len());
+        for (tx, segs) in by_tx {
+            let mut list: Vec<(u64, Value)> = segs
+                .into_iter()
+                .map(|(seg, agg)| {
+                    let c = agg.count.max(1) as f64;
+                    (
+                        agg.count,
+                        json!({
+                            "segment": seg,
+                            "count": agg.count,
+                            "p50_ms": agg.hist.quantile_ms(0.50),
+                            "p95_ms": agg.hist.quantile_ms(0.95),
+                            "mean_ms": round2((agg.sum_dur_us as f64 / c) / 1000.0),
+                        }),
+                    )
+                })
+                .collect();
+            list.sort_by_key(|a| std::cmp::Reverse(a.0));
+            out.insert(tx, list.into_iter().map(|(_, v)| v).collect());
+        }
+        Ok(out)
+    }
+
     pub fn apm_endpoint_detail(&self, q: &EndpointDetailQuery) -> Result<Option<Value>> {
+        self.apm_endpoint_detail_with_options(q, None, &AggregateTraceOptions::default())
+    }
+
+    pub fn apm_endpoint_detail_with_options(
+        &self,
+        q: &EndpointDetailQuery,
+        segment: Option<&str>,
+        trace_opts: &AggregateTraceOptions,
+    ) -> Result<Option<Value>> {
+        let (base_tx, inline_seg) = oxi_ingest::apm::split_sk_segment(&q.transaction_name);
+        let effective_segment = segment
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or(inline_seg);
         let since_min = q.since_ms.div_euclid(60_000);
         let until_min = q.until_ms.div_euclid(60_000);
         let window_minutes = ((until_min - since_min + 1).max(1)) as f64;
@@ -784,7 +945,7 @@ impl Store {
         )?;
         let mut rows = stmt.query(params![
             q.project_id,
-            q.transaction_name,
+            &base_tx,
             since_min,
             until_min,
             env_param
@@ -902,13 +1063,7 @@ impl Store {
         )?;
         let sql_queries = sql_stmt
             .query_map(
-                params![
-                    q.project_id,
-                    q.transaction_name,
-                    since_min,
-                    until_min,
-                    env_param
-                ],
+                params![q.project_id, &base_tx, since_min, until_min, env_param],
                 |r| {
                     let source_location = r.get::<_, Option<String>>(2)?;
                     let call_stack_json = r.get::<_, Option<String>>(3)?;
@@ -936,7 +1091,7 @@ impl Store {
             .collect::<rusqlite::Result<Vec<_>>>()?;
 
         let mut trace_stmt = self.conn.prepare(
-            "SELECT event_id, trace_id, status, timestamp_ms, duration_us, db_us, view_us,
+            "SELECT event_id, trace_id, status, segment, timestamp_ms, duration_us, db_us, view_us,
                     cache_us, http_us, app_us, span_count, has_n_plus_one, sample_reason, release_name, platform,
                     EXISTS(
                         SELECT 1 FROM apm_profiles p
@@ -947,6 +1102,7 @@ impl Store {
              WHERE project_id = ?1 AND transaction_name = ?2
                AND timestamp_ms >= ?3 AND timestamp_ms <= ?4
                AND (?5 IS NULL OR environment = ?5)
+               AND (?6 IS NULL OR segment = ?6)
              ORDER BY timestamp_ms DESC
              LIMIT 20",
         )?;
@@ -954,41 +1110,49 @@ impl Store {
             .query_map(
                 params![
                     q.project_id,
-                    q.transaction_name,
+                    &base_tx,
                     q.since_ms,
                     q.until_ms,
-                    env_param
+                    env_param,
+                    effective_segment.as_deref()
                 ],
                 |r| {
                     Ok(json!({
                         "event_id": r.get::<_, String>(0)?,
                         "trace_id": r.get::<_, Option<String>>(1)?,
                         "status": r.get::<_, String>(2)?,
-                        "timestamp_ms": r.get::<_, i64>(3)?,
-                        "duration_ms": round2(r.get::<_, i64>(4)? as f64 / 1000.0),
-                        "db_ms": round2(r.get::<_, i64>(5)? as f64 / 1000.0),
-                        "view_ms": round2(r.get::<_, i64>(6)? as f64 / 1000.0),
-                        "cache_ms": round2(r.get::<_, i64>(7)? as f64 / 1000.0),
-                        "http_ms": round2(r.get::<_, i64>(8)? as f64 / 1000.0),
-                        "app_ms": round2(r.get::<_, i64>(9)? as f64 / 1000.0),
-                        "span_count": r.get::<_, i64>(10)?,
-                        "has_n_plus_one": r.get::<_, i64>(11)? != 0,
-                        "sample_reason": r.get::<_, String>(12)?,
-                        "release": r.get::<_, Option<String>>(13)?,
-                        "platform": r.get::<_, String>(14)?,
-                        "has_profile": r.get::<_, i64>(15)? != 0,
+                        "segment": r.get::<_, String>(3)?,
+                        "timestamp_ms": r.get::<_, i64>(4)?,
+                        "duration_ms": round2(r.get::<_, i64>(5)? as f64 / 1000.0),
+                        "db_ms": round2(r.get::<_, i64>(6)? as f64 / 1000.0),
+                        "view_ms": round2(r.get::<_, i64>(7)? as f64 / 1000.0),
+                        "cache_ms": round2(r.get::<_, i64>(8)? as f64 / 1000.0),
+                        "http_ms": round2(r.get::<_, i64>(9)? as f64 / 1000.0),
+                        "app_ms": round2(r.get::<_, i64>(10)? as f64 / 1000.0),
+                        "span_count": r.get::<_, i64>(11)?,
+                        "has_n_plus_one": r.get::<_, i64>(12)? != 0,
+                        "sample_reason": r.get::<_, String>(13)?,
+                        "release": r.get::<_, Option<String>>(14)?,
+                        "platform": r.get::<_, String>(15)?,
+                        "has_profile": r.get::<_, i64>(16)? != 0,
                     }))
                 },
             )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
 
-        let (profile_count, top_functions) = self.endpoint_top_functions(
+        let (profile_count, top_functions) =
+            self.endpoint_top_functions(q.project_id, &base_tx, q.since_ms, q.until_ms, env_param)?;
+
+        let mut seg_map = self.load_segment_summaries(
             q.project_id,
-            &q.transaction_name,
-            q.since_ms,
-            q.until_ms,
+            since_min,
+            until_min,
             env_param,
+            Some(&base_tx),
         )?;
+        let segments = seg_map.remove(&base_tx).unwrap_or_default();
+        let aggregate_trace =
+            self.compute_aggregate_trace(q, &base_tx, effective_segment.as_deref(), trace_opts)?;
 
         let cnt = count.max(1) as f64;
         let rpm = round2(count as f64 / window_minutes);
@@ -1000,7 +1164,8 @@ impl Store {
 
         Ok(Some(json!({
             "project_id": q.project_id,
-            "transaction": q.transaction_name,
+            "transaction": base_tx,
+            "active_segment": effective_segment,
             "op": op,
             "platform": platform,
             "count": count,
@@ -1014,6 +1179,7 @@ impl Store {
             "user_misery": user_misery,
             "apdex": apdex,
             "avg_allocations": (sum_allocations as f64 / cnt).round() as u64,
+            "segments": segments,
             "breakdown_ms": {
                 "db": round2((sum_db_us as f64 / cnt) / 1000.0),
                 "view": round2((sum_view_us as f64 / cnt) / 1000.0),
@@ -1025,6 +1191,7 @@ impl Store {
             "timeseries": timeseries,
             "sql_queries": sql_queries,
             "traces": traces,
+            "aggregate_trace": aggregate_trace,
             "profile_count": profile_count,
             "top_functions": top_functions,
         })))
@@ -1092,7 +1259,7 @@ impl Store {
         let row: Option<ApmTraceRecord> = self
             .conn
             .query_row(
-                "SELECT event_id, project_id, trace_id, transaction_name, environment, release_name,
+                "SELECT event_id, project_id, trace_id, transaction_name, segment, environment, release_name,
                         platform, op, status, timestamp_ms, duration_us, db_us, view_us, cache_us, http_us,
                         app_us, span_count, has_n_plus_one, sample_reason, payload_zstd
                  FROM apm_traces
@@ -1106,22 +1273,23 @@ impl Store {
                         project_id: r.get(1)?,
                         trace_id: r.get(2)?,
                         transaction_name: r.get(3)?,
-                        environment: r.get(4)?,
-                        release_name: r.get(5)?,
-                        platform: r.get(6)?,
-                        op: r.get(7)?,
-                        status: r.get(8)?,
-                        timestamp_ms: r.get(9)?,
-                        duration_us: r.get::<_, i64>(10)?.max(0) as u64,
-                        db_us: r.get::<_, i64>(11)?.max(0) as u64,
-                        view_us: r.get::<_, i64>(12)?.max(0) as u64,
-                        cache_us: r.get::<_, i64>(13)?.max(0) as u64,
-                        http_us: r.get::<_, i64>(14)?.max(0) as u64,
-                        app_us: r.get::<_, i64>(15)?.max(0) as u64,
-                        span_count: r.get::<_, i64>(16)?.max(0) as u32,
-                        has_n_plus_one: r.get::<_, i64>(17)? != 0,
-                        sample_reason: r.get(18)?,
-                        payload_zstd: r.get(19)?,
+                        segment: r.get(4)?,
+                        environment: r.get(5)?,
+                        release_name: r.get(6)?,
+                        platform: r.get(7)?,
+                        op: r.get(8)?,
+                        status: r.get(9)?,
+                        timestamp_ms: r.get(10)?,
+                        duration_us: r.get::<_, i64>(11)?.max(0) as u64,
+                        db_us: r.get::<_, i64>(12)?.max(0) as u64,
+                        view_us: r.get::<_, i64>(13)?.max(0) as u64,
+                        cache_us: r.get::<_, i64>(14)?.max(0) as u64,
+                        http_us: r.get::<_, i64>(15)?.max(0) as u64,
+                        app_us: r.get::<_, i64>(16)?.max(0) as u64,
+                        span_count: r.get::<_, i64>(17)?.max(0) as u32,
+                        has_n_plus_one: r.get::<_, i64>(18)? != 0,
+                        sample_reason: r.get(19)?,
+                        payload_zstd: r.get(20)?,
                     })
                 },
             )
@@ -1181,6 +1349,7 @@ impl Store {
             "project_id": trace.project_id,
             "trace_id": trace.trace_id,
             "transaction": trace.transaction_name,
+            "segment": trace.segment,
             "environment": trace.environment,
             "release": trace.release_name,
             "platform": trace.platform,
@@ -1476,7 +1645,7 @@ fn parse_call_stack(call_stack_json: Option<&str>, source_location: Option<&str>
         .unwrap_or_default()
 }
 
-fn decompress_zstd_json(bytes: &[u8]) -> Result<Value> {
+pub(crate) fn decompress_zstd_json(bytes: &[u8]) -> Result<Value> {
     let mut decoder = zstd::stream::read::Decoder::new(bytes).context("init zstd decoder")?;
     let mut raw_bytes = Vec::new();
     decoder

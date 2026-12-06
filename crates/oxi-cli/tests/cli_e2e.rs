@@ -97,6 +97,7 @@ fn seed_rich_store(dir: &Path) -> (String, String, String) {
                 project_id: 1,
                 trace_id: Some(trace_id.into()),
                 transaction_name: "OrdersController#create".into(),
+                segment: "error".into(),
                 environment: "production".into(),
                 release_name: Some("shop@2.0".into()),
                 platform: "ruby".into(),

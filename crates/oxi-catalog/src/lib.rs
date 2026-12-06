@@ -1,6 +1,7 @@
 //! SQLite POC store. Durable atomic error batches, multi-project registry,
 //! unified error+performance issues with regression detection, release health,
 //! cron monitors, structured logs, and schema-v5 APM rollups + Zstd exemplar traces.
+pub mod agg_trace;
 pub mod apm;
 pub mod logs;
 
@@ -169,10 +170,10 @@ impl Store {
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA cache_size=-4096;")?;
         let version: u32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if version > 6 {
+        if version > 7 {
             bail!("database schema is newer than this binary");
         }
-        if version < 6 {
+        if version < 7 {
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             tx.execute_batch("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS issues (
@@ -337,6 +338,17 @@ impl Store {
             CREATE INDEX IF NOT EXISTS logs_project_time ON logs(project_id, timestamp_ms DESC);
             CREATE INDEX IF NOT EXISTS logs_trace_id ON logs(trace_id, timestamp_ms ASC) WHERE trace_id IS NOT NULL;
             CREATE INDEX IF NOT EXISTS logs_pattern_time ON logs(project_id, pattern_fingerprint, timestamp_ms DESC);
+            CREATE TABLE IF NOT EXISTS apm_segment_rollups_1m (
+                project_id INTEGER NOT NULL,
+                environment TEXT NOT NULL,
+                transaction_name TEXT NOT NULL,
+                segment TEXT NOT NULL,
+                bucket_minute INTEGER NOT NULL,
+                count INTEGER NOT NULL,
+                sum_duration_us INTEGER NOT NULL,
+                histogram BLOB NOT NULL,
+                PRIMARY KEY(project_id, environment, transaction_name, segment, bucket_minute));
+            CREATE INDEX IF NOT EXISTS apm_segment_time ON apm_segment_rollups_1m(project_id, bucket_minute DESC);
             CREATE TABLE IF NOT EXISTS log_rollups_1m (
                 project_id INTEGER NOT NULL,
                 environment TEXT NOT NULL,
@@ -383,12 +395,13 @@ impl Store {
                 "TEXT NOT NULL DEFAULT 'unknown'",
             )?;
             ensure_column(&tx, "apm_sql_rollups_1m", "call_stack_json", "TEXT")?;
+            ensure_column(&tx, "apm_traces", "segment", "TEXT NOT NULL DEFAULT 'ok'")?;
             rename_column_if_exists(&tx, "apm_rollups_1m", "sum_ruby_us", "sum_app_us")?;
             rename_column_if_exists(&tx, "apm_traces", "ruby_us", "app_us")?;
             tx.execute_batch(
             "CREATE INDEX IF NOT EXISTS events_trace ON events(trace_id) WHERE trace_id IS NOT NULL;
              CREATE INDEX IF NOT EXISTS issues_filter ON issues(project_id, status, category, last_seen DESC);
-             PRAGMA user_version=6;",
+             PRAGMA user_version=7;",
         )?;
             for key in ["ingest_key", "api_token"] {
                 let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
@@ -1578,7 +1591,7 @@ mod inbox_tests {
                 .conn
                 .query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
                 .unwrap(),
-            6
+            7
         );
     }
 
@@ -1819,6 +1832,7 @@ mod apm_tests {
                 project_id: 2,
                 trace_id: Some(trace_id.into()),
                 transaction_name: "OrdersController#show".into(),
+                segment: "error".into(),
                 environment: "production".into(),
                 release_name: Some("shop@1.0".into()),
                 platform: "ruby".into(),

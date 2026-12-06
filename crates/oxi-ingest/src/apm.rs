@@ -1858,10 +1858,8 @@ pub fn normalize_graphql_op_candidate(raw: &str) -> Option<String> {
 pub fn parse_graphql_document_operation(doc: &str) -> Option<String> {
     let mut rest = doc.trim_start();
     while rest.starts_with('#') {
-        match rest.find('\n') {
-            Some(nl) => rest = rest[nl + 1..].trim_start(),
-            None => return None,
-        }
+        let nl = rest.find('\n')?;
+        rest = rest[nl + 1..].trim_start();
     }
     if rest.is_empty() {
         return None;

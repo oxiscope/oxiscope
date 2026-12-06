@@ -1788,6 +1788,7 @@ async fn mcp_streamable_http_enforces_bearer_auth_and_serves_tools_resources_pro
                 project_id: 1,
                 trace_id: Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into()),
                 transaction_name: "OrdersController#show".into(),
+                segment: "html".into(),
                 environment: "production".into(),
                 release_name: None,
                 platform: "ruby".into(),
