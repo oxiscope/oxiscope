@@ -21,6 +21,21 @@ end
 
 abort("oxiscope binary not found at #{OXISCOPE_BIN}; build with cargo build -p oxi-server") unless File.exist?(OXISCOPE_BIN)
 
+OXI_BIN = ENV["OXI_BIN"] || begin
+  rel = File.join(ROOT, "target/release/oxi")
+  dbg = File.join(ROOT, "target/debug/oxi")
+  if File.exist?(dbg) && (!File.exist?(rel) || File.mtime(dbg) >= File.mtime(rel))
+    dbg
+  elsif File.exist?(rel)
+    rel
+  else
+    dbg
+  end
+end
+unless File.exist?(OXI_BIN)
+  abort("failed to build oxi binary") unless system("cargo", "build", "--locked", "-p", "oxi-cli", chdir: ROOT)
+end
+
 def free_port
   s = TCPServer.new("127.0.0.1", 0)
   port = s.addr[1]
@@ -309,6 +324,59 @@ Dir.mktmpdir("oxiscope-rails-e2e-") do |tmpdir|
     raise "Expected sampled error trace on CheckoutsController#create" unless err_trace_entry
     err_trace = http_json(:get, "#{base_url}/api/v1/apm/traces/#{err_trace_entry['event_id']}", token: api_token)
     raise "Expected linked error on failing checkout trace!" if err_trace.fetch("linked_errors").empty?
+    failing_trace_id = err_trace.fetch("trace_id")
+
+    # Verify Sentry Structured Logs + Agent CLI (`oxi` dual-mode + stdin pipe + diagnose + cross-signal context)
+    ingest_key = proj.fetch("project").fetch("ingest_key")
+    log_env = [
+      JSON.generate({ sdk: { name: "sentry.ruby.rails" } }),
+      JSON.generate({ type: "log" }),
+      JSON.generate({
+        items: [
+          {
+            timestamp: Time.now.to_f,
+            level: "error",
+            trace_id: failing_trace_id,
+            body: "ActiveRecord pool saturated waiting 5000ms for order 1",
+            attributes: { "service.name" => { value: "rails-shop", type: "string" } }
+          }
+        ]
+      })
+    ].join("\n")
+    env_uri = URI.parse("#{base_url}/api/#{project_id}/envelope/?sentry_key=#{ingest_key}")
+    env_res = Net::HTTP.post(env_uri, log_env, "Content-Type" => "application/x-sentry-envelope")
+    raise "Sentry structured log envelope failed: #{env_res.code} #{env_res.body}" unless env_res.is_a?(Net::HTTPSuccess)
+
+    cli_env = { "OXISCOPE_CONFIG_DIR" => File.join(tmpdir, "oxi-cfg") }
+    run_oxi = ->(*args, stdin_data: nil) do
+      out, err, st = Open3.capture3(cli_env, OXI_BIN, *args, stdin_data: stdin_data)
+      raise "oxi #{args.join(' ')} failed (#{st.exitstatus}): #{err}" unless st.success?
+      out
+    end
+
+    run_oxi.call("auth", "login", "--url", base_url, "--token", api_token, "--project", project_id.to_s)
+    run_oxi.call("flush")
+    schema = JSON.parse(run_oxi.call("schema"))
+    raise "Expected schema logs command" unless schema.fetch("commands").any? { |c| c["name"] == "logs query" }
+
+    run_oxi.call(
+      "logs", "send", "--stdin", "--project", project_id.to_s, "--service", "rails-shop", "--trace-id", failing_trace_id,
+      stdin_data: "ERROR Payment gateway timeout order=991 latency=420ms\n{\"level\":\"warn\",\"msg\":\"Retrying webhook delivery 2\",\"attempt\":2}\n"
+    )
+    pats = JSON.parse(run_oxi.call("logs", "patterns", "--project", project_id.to_s, "--level", "warn+"))
+    raise "Expected clustered warning/error log patterns" if pats.fetch("items").empty?
+
+    ctx = JSON.parse(run_oxi.call("issue", "context", checkout_issue.fetch("id")))
+    raise "Expected >= 3 correlated logs in oxi issue context; got #{ctx['correlated_logs']}" unless ctx.fetch("correlated_logs").length >= 3
+
+    tr_cli = JSON.parse(run_oxi.call("trace", failing_trace_id))
+    raise "Expected correlated_logs on oxi trace" unless tr_cli.fetch("correlated_logs").length >= 3
+
+    diag_json = JSON.parse(run_oxi.call("diagnose", "--project", project_id.to_s))
+    raise "Expected non-empty diagnose findings" if diag_json.fetch("findings").empty?
+    diag_md = run_oxi.call("diagnose", "--project", project_id.to_s, "--format", "md")
+    raise "Expected Markdown header in diagnose --format md" unless diag_md.include?("## Oxiscope Diagnose:")
+    puts "Agent CLI (`oxi`) verified: schema, logs send/patterns, issue context (correlated_logs=#{ctx['correlated_logs'].length}), trace, diagnose"
 
     # Verify Resolve -> Reopen (Regression) -> Webhook notification!
     patched = http_json(:patch, "#{base_url}/api/v1/issues/#{checkout_issue['id']}", token: api_token, body: { status: "resolved" })

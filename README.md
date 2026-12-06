@@ -1,36 +1,35 @@
 # Oxiscope
 
-An agent-native error tracking server written in Rust, with Sentry SDK error-event ingestion.
-One executable, embedded SQLite, HTTP API, JSON CLI and read-only stdio MCP.
-Apache-2.0, retaining the public no-relicense commitment.
+An Apache-2.0, clean-room **OpenTelemetry + Sentry** error tracking, APM, and structured log platform written in Rust.
+One executable, embedded SQLite (Schema v5), multi-protocol HTTP API (`/envelope/`, `/api/tunnel`, `/v1/traces`, `/v1/logs`), dual-mode agent-native CLI (`oxi` & `oxiscope`), embedded Web UI (`/ui`), and read-only stdio MCP.
 
-**Status: working POC, single project (`1`), single server.** No external database,
-Node.js runtime or LLM account is required to run the server. This is not full
-Sentry compatibility. Source maps, tracing, structured logs, replay, attachments,
-issue state changes and retention automation are not implemented.
+> See [RFC 0003](docs/rfcs/0003-sentry-otel-apm-and-scale.md), [Full-Stack Capacity Report (1x–300x)](docs/fullstack-apm-benchmark.md), and [Agent-Native CLI Guide](docs/agent-cli.md).
 
 ## Run locally
 
 From this checkout, with a current stable Rust toolchain and C compiler (bundled SQLite):
 
 ```sh
-cargo build --locked --release -p oxi-server
+cargo build --locked --release -p oxi-server -p oxi-cli
 ./target/release/oxiscope config
 ./target/release/oxiscope serve
 ```
 
 `config` creates storage if necessary and prints a DSN and **private read API token**.
-Use the DSN in your Sentry SDK. Defaults: `127.0.0.1:8080`, `./oxiscope-data`.
+Use the DSN in your Sentry SDK (Ruby/Rails, Sidekiq, Next.js Node/Browser). Defaults: `127.0.0.1:8080`, `./oxiscope-data`.
 Credentials survive restarts. Keep `config` output private; the server does not log tokens.
 
 ```sh
-# In a second terminal, same data directory:
-./target/release/oxiscope issues
-./target/release/oxiscope event EVENT_ID
+# Local SQLite or Remote HTTP mode (`oxi auth login --url ... --token ...`):
+./target/release/oxi schema
+./target/release/oxi diagnose --format md
+./target/release/oxi logs patterns --level warn+
+./target/release/oxi issue context ISSUE_ID
+./target/release/oxi trace TRACE_ID
 ./target/release/oxiscope healthcheck
 ```
 
-For an installed command: `cargo install --locked --path crates/oxi-server`.
+For installed binaries: `cargo install --locked --path crates/oxi-server --path crates/oxi-cli`.
 The experimental Arrow/DataFusion crates remain in the workspace but are not
 linked into this server.
 

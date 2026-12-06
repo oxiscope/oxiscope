@@ -10,15 +10,20 @@ import { chromium } from "playwright";
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, "../..");
 
-function findOxiscopeBin() {
-  if (process.env.OXISCOPE_BIN) return process.env.OXISCOPE_BIN;
-  const rel = path.join(ROOT, "target/release/oxiscope");
-  const dbg = path.join(ROOT, "target/debug/oxiscope");
+function findBinary(name, crate) {
+  const envKey = `${name.toUpperCase()}_BIN`;
+  if (process.env[envKey]) return process.env[envKey];
+  const rel = path.join(ROOT, `target/release/${name}`);
+  const dbg = path.join(ROOT, `target/debug/${name}`);
   if (fs.existsSync(dbg) && (!fs.existsSync(rel) || fs.statSync(dbg).mtimeMs >= fs.statSync(rel).mtimeMs)) {
     return dbg;
   }
   if (fs.existsSync(rel)) return rel;
-  throw new Error("oxiscope binary not found; build with `cargo build -p oxi-server`");
+  if (crate) {
+    execFileSync("cargo", ["build", "--locked", "-p", crate], { cwd: ROOT, stdio: "inherit" });
+    return dbg;
+  }
+  throw new Error(`${name} binary not found`);
 }
 
 function freePort() {
@@ -59,9 +64,11 @@ async function waitFor(fn, timeoutMs = 15000, msg = "condition timed out") {
   throw new Error(msg);
 }
 
-const bin = findOxiscopeBin();
+const bin = findBinary("oxiscope", "oxi-server");
+const oxiBin = findBinary("oxi", "oxi-cli");
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "oxiscope-nextjs-e2e-"));
 const dataDir = path.join(tmpDir, "oxi-data");
+const cliCfgDir = path.join(tmpDir, "oxi-cfg");
 const oxiPort = await freePort();
 const nextPort = await freePort();
 const webhookPort = await freePort();
@@ -251,6 +258,64 @@ try {
   const reopened = await apiJson(`${oxiBase}/api/v1/issues/${checkoutIssue.id}`, { token: apiToken });
   assert(reopened.status === "unresolved" && reopened.regression_count >= 1, `Expected regression reopen: ${JSON.stringify(reopened)}`);
   await waitFor(() => alerts.some((a) => a.event === "issue.regression"), 5000, "Missing issue.regression webhook");
+  // 4. Native OTLP /v1/logs JSON ingestion + Agent CLI (`oxi`) cross-signal verification
+  const nowNs = BigInt(Date.now()) * 1_000_000n;
+  const otlpLogsRes = await fetch(`${oxiBase}/v1/logs`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${ingestKey}`,
+    },
+    body: JSON.stringify({
+      resourceLogs: [
+        {
+          resource: {
+            attributes: [
+              { key: "service.name", value: { stringValue: "nextjs-web" } },
+              { key: "deployment.environment.name", value: { stringValue: "production" } },
+            ],
+          },
+          scopeLogs: [
+            {
+              logRecords: [
+                {
+                  timeUnixNano: nowNs.toString(),
+                  severityNumber: 17,
+                  severityText: "ERROR",
+                  body: { stringValue: "OTLP batch sync aborted on order 9102" },
+                  traceId: otlpBody.protoTraceId,
+                },
+                {
+                  timeUnixNano: (nowNs + 5_000_000n).toString(),
+                  severityNumber: 13,
+                  severityText: "WARN",
+                  body: { stringValue: "Stripe checkout slow call 820ms" },
+                  traceId: checkoutBody.traceId,
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    }),
+  });
+  assert(otlpLogsRes.ok, `POST /v1/logs failed: ${otlpLogsRes.status}`);
+
+  const runOxi = (args) =>
+    execFileSync(oxiBin, args, {
+      encoding: "utf8",
+      env: { ...process.env, OXISCOPE_CONFIG_DIR: cliCfgDir, OXISCOPE_URL: oxiBase, OXISCOPE_API_TOKEN: apiToken },
+    });
+
+  runOxi(["flush"]);
+  const otlpTraceLogs = JSON.parse(runOxi(["logs", "query", "--project", String(projectId), "--trace-id", otlpBody.protoTraceId]));
+  assert(otlpTraceLogs.items.length >= 1, `Expected OTLP log correlated by protoTraceId; got ${JSON.stringify(otlpTraceLogs)}`);
+  const logStats = JSON.parse(runOxi(["logs", "stats", "--project", String(projectId)]));
+  assert(logStats.total_logs >= 2 && logStats.error_logs >= 1, `Expected log stats >= 2; got ${JSON.stringify(logStats)}`);
+  const diagOut = JSON.parse(runOxi(["diagnose", "--project", String(projectId)]));
+  assert(diagOut.health_status !== "healthy" && diagOut.findings.length >= 1, "Expected oxi diagnose findings for Next.js");
+  console.log("Agent CLI (`oxi`) + OTLP /v1/logs verified:", diagOut.summary);
+
   console.log("ALL NEXT.JS + BROWSER TUNNEL + OTLP + PLAYWRIGHT E2E ASSERTIONS PASSED!");
 } finally {
   if (browser) await browser.close().catch(() => {});
