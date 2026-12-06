@@ -1318,7 +1318,9 @@ impl Store {
         rows.sort_by(|a, b| {
             b.1.self_samples
                 .cmp(&a.1.self_samples)
+                .then_with(|| b.1.in_app.cmp(&a.1.in_app))
                 .then_with(|| b.1.total_samples.cmp(&a.1.total_samples))
+                .then_with(|| a.0.cmp(&b.0))
         });
         rows.truncate(20);
         let top_functions = rows

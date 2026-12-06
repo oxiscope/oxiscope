@@ -232,8 +232,8 @@ pub fn extract_profile(
     ranked.sort_by(|a, b| {
         b.self_samples
             .cmp(&a.self_samples)
-            .then_with(|| b.total_samples.cmp(&a.total_samples))
             .then_with(|| b.in_app.cmp(&a.in_app))
+            .then_with(|| b.total_samples.cmp(&a.total_samples))
             .then_with(|| a.function.cmp(&b.function))
     });
     ranked.truncate(MAX_TOP_FUNCTIONS);
@@ -525,5 +525,54 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn zero_self_in_app_frames_rank_ahead_of_zero_self_middleware_wrappers() {
+        let mut frames = vec![
+            json!({"function": "Digest::Class.digest", "filename": "digest.rb", "lineno": 1, "in_app": false}),
+            json!({"function": "compute_digest", "module": "TaxSignatureCalculator", "filename": "app/services/tax_signature_calculator.rb", "lineno": 8, "in_app": true}),
+            json!({"function": "Kernel#sleep", "filename": "kernel.rb", "lineno": 1, "in_app": false}),
+        ];
+        for idx in 0..35 {
+            frames.push(json!({
+                "function": format!("Middleware{idx:02}#call"),
+                "filename": format!("gems/rack/mw_{idx:02}.rb"),
+                "lineno": 10,
+                "in_app": false
+            }));
+        }
+        let wrapper_stack: Vec<usize> = (3..38).collect();
+        let mut hot_stack = vec![0, 1];
+        hot_stack.extend(wrapper_stack.iter().copied());
+        let mut sleep_stack = vec![2];
+        sleep_stack.extend(wrapper_stack.iter().copied());
+
+        let payload = json!({
+            "contexts": { "trace": { "name": "OrdersController#show" } },
+            "profile": {
+                "frames": frames,
+                "stacks": [hot_stack, sleep_stack],
+                "samples": [
+                    {"stack_id": 0, "thread_id": "0", "elapsed_since_start_ns": "10000000"},
+                    {"stack_id": 0, "thread_id": "0", "elapsed_since_start_ns": "20000000"},
+                    {"stack_id": 0, "thread_id": "0", "elapsed_since_start_ns": "30000000"},
+                    {"stack_id": 0, "thread_id": "0", "elapsed_since_start_ns": "40000000"},
+                    {"stack_id": 1, "thread_id": "0", "elapsed_since_start_ns": "50000000"}
+                ]
+            }
+        });
+
+        let extracted = extract_profile(payload.to_string().as_bytes(), &json!({}))
+            .unwrap()
+            .expect("non-empty profile");
+        let parsed: Value = serde_json::from_slice(&extracted.compact_payload).unwrap();
+        let top_functions = parsed["top_functions"].as_array().unwrap();
+        assert_eq!(top_functions.len(), 30);
+        let idx = top_functions
+            .iter()
+            .position(|f| f["function"] == "TaxSignatureCalculator#compute_digest")
+            .expect("in_app caller should remain in top_functions ahead of zero-self wrappers");
+        assert_eq!(idx, 2);
     }
 }
