@@ -34,6 +34,7 @@ module Oxiscope
       end
 
       def call(env)
+        Oxiscope::Rails.inject_rails_event_trace_context!
         capture_allocs = Oxiscope::Rails.config.capture_allocations
         alloc_start = capture_allocs ? ::GC.stat(:total_allocated_objects) : 0
         response_headers = nil
@@ -60,6 +61,22 @@ module Oxiscope
 
         str = ct.to_s.strip
         str.empty? ? nil : str
+      end
+    end
+
+    # Sidekiq server middleware measuring per-job Ruby object allocation deltas and
+    # propagating the active trace_id into Rails.event context for structured logs.
+    class SidekiqMiddleware
+      def call(_worker, _job, _queue)
+        Oxiscope::Rails.inject_rails_event_trace_context!
+        capture_allocs = Oxiscope::Rails.config.capture_allocations
+        alloc_start = capture_allocs ? ::GC.stat(:total_allocated_objects) : 0
+        yield
+      ensure
+        if capture_allocs
+          alloc_delta = [::GC.stat(:total_allocated_objects) - alloc_start, 0].max
+          Oxiscope::Rails.annotate_request_telemetry(allocations: alloc_delta)
+        end
       end
     end
 
@@ -116,12 +133,25 @@ module Oxiscope
 
         if defined?(::ActiveSupport::Notifications)
           @subscriptions ||= []
-          @subscriptions << ::ActiveSupport::Notifications.subscribe("sql.active_record") do |*args|
+          @sql_subscription = ::ActiveSupport::Notifications.subscribe("sql.active_record") do |*args|
             handle_sql_notification(args)
           end
+          @subscriptions << @sql_subscription
           if config.capture_instantiation
             @subscriptions << ::ActiveSupport::Notifications.subscribe("instantiation.active_record") do |*args|
               handle_instantiation_notification(args)
+            end
+          end
+        end
+
+        if defined?(::Sidekiq) && ::Sidekiq.respond_to?(:configure_server)
+          ::Sidekiq.configure_server do |cfg|
+            cfg.server_middleware do |chain|
+              if defined?(::Sentry::Sidekiq::SentryContextServerMiddleware) && chain.exists?(::Sentry::Sidekiq::SentryContextServerMiddleware)
+                chain.insert_after(::Sentry::Sidekiq::SentryContextServerMiddleware, Oxiscope::Rails::SidekiqMiddleware)
+              else
+                chain.add(Oxiscope::Rails::SidekiqMiddleware)
+              end
             end
           end
         end
@@ -134,8 +164,26 @@ module Oxiscope
           @subscriptions.each { |sub| ::ActiveSupport::Notifications.unsubscribe(sub) }
         end
         @subscriptions = []
+        @sql_subscription = nil
+        @resubscribed_sql = false
         @installed = false
         @config = Configuration.new
+      end
+
+      def inject_rails_event_trace_context!
+        return unless defined?(::Rails) && ::Rails.respond_to?(:event) && ::Rails.event.respond_to?(:set_context)
+
+        trace_id = nil
+        if defined?(::Sentry)
+          tx = ::Sentry.get_current_scope&.get_transaction
+          trace_id = tx.trace_id if tx.respond_to?(:trace_id)
+        end
+        if trace_id.nil? && defined?(::OpenTelemetry::Trace)
+          sp = ::OpenTelemetry::Trace.current_span
+          ctx = sp.respond_to?(:context) ? sp.context : nil
+          trace_id = ctx.hex_trace_id if ctx.respond_to?(:hex_trace_id) && sp.respond_to?(:recording?) && sp.recording?
+        end
+        ::Rails.event.set_context(trace_id: trace_id) if trace_id && !trace_id.to_s.empty?
       end
 
       def installed?
@@ -257,17 +305,24 @@ module Oxiscope
         frames = extract_in_app_stack(skip: 2)
         return if frames.empty?
 
+        sql = payload.is_a?(Hash) ? payload[:sql].to_s : ""
+
         if defined?(::Sentry)
-          spans = ::Sentry.get_current_scope&.get_transaction&.span_recorder&.spans
-          span = spans&.reverse_each&.find { |s| s.op.to_s.start_with?("db") }
-          if span
+          tx = ::Sentry.get_current_scope&.get_transaction
+          spans = tx&.span_recorder&.spans
+          span = find_matching_sql_span(spans, sql)
+          if span.nil? && tx && !@resubscribed_sql
+            resubscribe_sql_at_tail!
+          elsif span
+            span.data ||= {} if span.respond_to?(:data=) && span.data.nil?
             span.set_data("call_stack", frames)
             span.set_data("code.stacktrace", frames.join("\n"))
             span.set_data("oxiscope.category", "db")
             if (top = parse_top_frame(frames.first))
-              span.set_data("code.filepath", top[0]) unless span.data["code.filepath"]
-              span.set_data("code.lineno", top[1]) if top[1] && !span.data["code.lineno"]
-              span.set_data("code.function", top[2]) if top[2] && !span.data["code.function"]
+              cur_data = span.respond_to?(:data) && span.data.is_a?(Hash) ? span.data : {}
+              span.set_data("code.filepath", top[0]) unless cur_data["code.filepath"]
+              span.set_data("code.lineno", top[1]) if top[1] && !cur_data["code.lineno"]
+              span.set_data("code.function", top[2]) if top[2] && !cur_data["code.function"]
             end
           end
         end
@@ -279,6 +334,35 @@ module Oxiscope
             span.set_attribute("oxiscope.category", "db")
           end
         end
+      end
+
+      def find_matching_sql_span(spans, sql)
+        return nil unless spans
+
+        spans.reverse_each.find do |s|
+          next false unless s.op.to_s.start_with?("db.sql")
+
+          cur_data = s.respond_to?(:data) && s.data.is_a?(Hash) ? s.data : {}
+          next false if cur_data.key?("code.stacktrace")
+
+          desc = s.respond_to?(:description) ? s.description.to_s : ""
+          sql.empty? || desc.empty? || desc == sql
+        end
+      end
+
+      def resubscribe_sql_at_tail!
+        return unless defined?(::ActiveSupport::Notifications)
+
+        @resubscribed_sql = true
+        if @sql_subscription
+          ::ActiveSupport::Notifications.unsubscribe(@sql_subscription)
+          @subscriptions&.delete(@sql_subscription)
+        end
+        @sql_subscription = ::ActiveSupport::Notifications.subscribe("sql.active_record") do |*args|
+          handle_sql_notification(args)
+        end
+        @subscriptions ||= []
+        @subscriptions << @sql_subscription
       end
 
       def handle_instantiation_notification(args)
@@ -309,8 +393,10 @@ module Oxiscope
           app.config.middleware.use Oxiscope::Rails::RackMiddleware
         end
 
-        config.after_initialize do |app|
-          Oxiscope::Rails.install!(app_root: app.root.to_s)
+        initializer "oxiscope_rails.defer_install", after: :load_config_initializers do |app|
+          app.config.after_initialize do |initialized_app|
+            Oxiscope::Rails.install!(app_root: initialized_app.root.to_s)
+          end
         end
       end
     end

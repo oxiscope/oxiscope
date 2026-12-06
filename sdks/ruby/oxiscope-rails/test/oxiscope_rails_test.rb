@@ -4,14 +4,14 @@ require "minitest/autorun"
 require "oxiscope-rails"
 
 class OxiscopeRailsTest < Minitest::Test
-  FakeSentrySpan = Struct.new(:op, :data) do
+  FakeSentrySpan = Struct.new(:op, :data, :description) do
     def set_data(k, v)
       self.data ||= {}
       data[k] = v
     end
   end
 
-  FakeSentryTx = Struct.new(:measurements, :data, :span_recorder) do
+  FakeSentryTx = Struct.new(:measurements, :data, :span_recorder, :trace_id) do
     def set_measurement(k, v, unit)
       self.measurements ||= {}
       measurements[k] = { value: v, unit: unit }
@@ -126,5 +126,70 @@ class OxiscopeRailsTest < Minitest::Test
     assert_equal "mw", otel_mw.attributes["oxiscope.category"]
     assert_equal 0, proc.force_flush
     assert_equal 0, proc.shutdown
+  end
+
+  def test_sql_notification_ignores_redis_spans_and_matches_exact_sql_description
+    Oxiscope::Rails.configure do |c|
+      c.app_root = File.expand_path("..", __dir__)
+      c.ignored_files = []
+    end
+
+    redis_span = FakeSentrySpan.new("db.redis", {}, "GET rack::attack:allow2ban:ban:")
+    sql1 = FakeSentrySpan.new("db.sql.active_record", {}, 'SELECT "schools".* FROM "schools" LIMIT 1')
+    sql2 = FakeSentrySpan.new("db.sql.active_record", {}, 'SELECT "courses".* FROM "courses" LIMIT 1')
+    tx = FakeSentryTx.new({}, {}, FakeRecorder.new([redis_span, sql1]), "abc123")
+    scope = Struct.new(:tx).new(tx)
+    scope.define_singleton_method(:get_transaction) { self.tx }
+    sentry_mod = Module.new
+    sentry_mod.define_singleton_method(:get_current_scope) { scope }
+    Object.const_set(:Sentry, sentry_mod)
+
+    # First query arrives when only redis_span + sql1 exist; redis_span must stay untouched.
+    Oxiscope::Rails.send(:handle_sql_notification, ["sql.active_record", 0.0, 0.01, "1", { name: "School Load", sql: 'SELECT "schools".* FROM "schools" LIMIT 1' }])
+    refute redis_span.data.key?("call_stack")
+    assert_kind_of Array, sql1.data["call_stack"]
+
+    # Second query pushes sql2; sql1 already has code.stacktrace so only sql2 gets annotated,
+    # and if sql3 arrives BEFORE Sentry pushes sql3 (off-by-one), sql1/sql2 must NOT be overwritten.
+    tx.span_recorder.spans << sql2
+    Oxiscope::Rails.send(:handle_sql_notification, ["sql.active_record", 0.0, 0.01, "2", { name: "Course Load", sql: 'SELECT "courses".* FROM "courses" LIMIT 1' }])
+    assert_kind_of Array, sql2.data["call_stack"]
+
+    Oxiscope::Rails.send(:handle_sql_notification, ["sql.active_record", 0.0, 0.01, "3", { name: "Order Load", sql: 'SELECT "orders".* FROM "orders" LIMIT 1' }])
+    assert_equal 1, tx.span_recorder.spans.count { |s| s.description == 'SELECT "courses".* FROM "courses" LIMIT 1' }
+    refute redis_span.data.key?("code.stacktrace")
+  end
+
+  def test_sidekiq_middleware_records_allocations_and_sets_rails_event_trace_id
+    tx = FakeSentryTx.new({}, {}, FakeRecorder.new([]), "tracedeadbeef1234")
+    scope = Struct.new(:tx).new(tx)
+    scope.define_singleton_method(:get_transaction) { self.tx }
+    sentry_mod = Module.new
+    sentry_mod.define_singleton_method(:get_current_scope) { scope }
+    Object.const_set(:Sentry, sentry_mod)
+
+    captured_context = {}
+    fake_event = Object.new
+    fake_event.define_singleton_method(:set_context) { |**kwargs| captured_context.merge!(kwargs) }
+    rails_stub = Module.new
+    rails_stub.define_singleton_method(:event) { fake_event }
+    removed_rails = false
+    unless defined?(::Rails)
+      Object.const_set(:Rails, rails_stub)
+      removed_rails = true
+    end
+
+    mw = Oxiscope::Rails::SidekiqMiddleware.new
+    assert_raises(RuntimeError) do
+      mw.call(Object.new, {}, "default") do
+        Array.new(120) { +"job-alloc" }
+        raise "job boom"
+      end
+    end
+    assert_equal "tracedeadbeef1234", captured_context[:trace_id]
+    assert_operator tx.measurements.dig("oxiscope.allocations", :value), :>=, 80
+    assert_operator tx.data["oxiscope.allocations"], :>=, 80
+  ensure
+    Object.send(:remove_const, :Rails) if removed_rails && defined?(::Rails)
   end
 end
