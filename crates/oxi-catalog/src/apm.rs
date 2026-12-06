@@ -1191,7 +1191,12 @@ impl Store {
 fn matches_op_class(op: &str, op_class: &str) -> bool {
     match op_class {
         "web" => op.starts_with("http.server") || op == "default" || op.starts_with("rpc.server"),
-        "browser" => op == "pageload" || op == "navigation" || op.starts_with("ui.action"),
+        "browser" => {
+            op == "pageload"
+                || op == "navigation"
+                || op.starts_with("ui.")
+                || op.starts_with("browser.")
+        }
         "job" => {
             op.starts_with("queue")
                 || op.contains("active_job")
