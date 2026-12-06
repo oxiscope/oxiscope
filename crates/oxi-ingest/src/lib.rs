@@ -3,6 +3,7 @@
 pub mod apm;
 pub mod logs;
 pub mod otlp;
+pub mod profile;
 
 use brotli::Decompressor;
 use flate2::read::{GzDecoder, ZlibDecoder};
@@ -24,6 +25,7 @@ pub struct Envelope {
     pub header: Value,
     pub events: Vec<Value>,
     pub transactions: Vec<apm::ExtractedTransaction>,
+    pub profiles: Vec<profile::ExtractedProfile>,
     pub sessions: Vec<apm::SessionBucket>,
     pub check_ins: Vec<apm::ExtractedCheckIn>,
     pub client_reports: Vec<apm::ClientReport>,
@@ -113,6 +115,7 @@ fn parse(bytes: &[u8]) -> Result<Envelope, DecodeError> {
         header,
         events: vec![],
         transactions: vec![],
+        profiles: vec![],
         sessions: vec![],
         check_ins: vec![],
         client_reports: vec![],
@@ -190,6 +193,14 @@ fn parse(bytes: &[u8]) -> Result<Envelope, DecodeError> {
                         &envelope.header,
                     )?);
             }
+            "profile" => {
+                if payload.len() > profile::MAX_PROFILE {
+                    return Err(DecodeError("profile exceeds 4 MiB"));
+                }
+                if let Some(prof) = profile::extract_profile(payload, &envelope.header)? {
+                    envelope.profiles.push(prof);
+                }
+            }
             "session" => {
                 if let Some(sess) = apm::extract_session(payload)? {
                     envelope.sessions.push(sess);
@@ -243,6 +254,28 @@ mod tests {
         let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
         gzip.write_all(&vec![b' '; MAX_DECODED + 1]).unwrap();
         assert!(decode(&gzip.finish().unwrap(), "gzip").is_err());
+    }
+    #[test]
+    fn decodes_profile_item_in_envelope() {
+        let prof = serde_json::json!({
+            "event_id": "11111111111141118111111111111111",
+            "platform": "ruby",
+            "transaction": {"id": "22222222222242228222222222222222", "name": "OrdersController#show"},
+            "profile": {
+                "frames": [{"function": "work", "filename": "app/services/work.rb", "lineno": 7, "in_app": true}],
+                "stacks": [[0]],
+                "samples": [{"stack_id": 0, "thread_id": "0", "elapsed_since_start_ns": "5000000"}]
+            }
+        })
+        .to_string();
+        let bytes = format!(
+            "{{}}\n{{\"type\":\"profile\",\"length\":{}}}\n{}\n",
+            prof.len(),
+            prof
+        );
+        let env = decode(bytes.as_bytes(), "identity").unwrap();
+        assert_eq!(env.profiles.len(), 1);
+        assert_eq!(env.profiles[0].top_function.as_deref(), Some("work"));
     }
 }
 

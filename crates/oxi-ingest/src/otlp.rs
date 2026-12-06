@@ -588,36 +588,6 @@ fn build_transactions_and_events(spans: Vec<NormSpan>) -> Result<OtlpDecoded, De
             || attr_i64(&root.attrs, "http.response.status_code").is_some_and(|c| c >= 500);
         let status = if has_err { "internal_error" } else { "ok" }.to_owned();
 
-        let span_inputs: Vec<SpanMetricInput<'_>> = group
-            .iter()
-            .take(MAX_SPANS_PER_TX)
-            .map(|s| {
-                let s_op = child_op_for_span(s);
-                let sql_override = attr_str(&s.attrs, "db.query.text")
-                    .or_else(|| attr_str(&s.attrs, "db.statement"));
-                let db_sys = attr_str(&s.attrs, "db.system");
-                let cached = s
-                    .attrs
-                    .get("cache.hit")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                let src = extract_otel_source(&s.attrs);
-                SpanMetricInput {
-                    op: Box::leak(s_op.into_boxed_str()),
-                    description: Some(s.name.as_str()),
-                    start_us: Some((s.start_ns / 1000) as i64),
-                    end_us: Some((s.end_ns / 1000) as i64),
-                    cached,
-                    sql_override,
-                    db_system: db_sys,
-                    source_location: src,
-                    allocations: 0,
-                }
-            })
-            .collect();
-        // Wait: avoid leaking strings on hot path! Compute static/borrowed ops cleanly instead.
-        drop(span_inputs);
-
         let child_ops: Vec<String> = group
             .iter()
             .take(MAX_SPANS_PER_TX)
@@ -627,6 +597,11 @@ fn build_transactions_and_events(spans: Vec<NormSpan>) -> Result<OtlpDecoded, De
             .iter()
             .take(MAX_SPANS_PER_TX)
             .map(|s| extract_otel_source(&s.attrs))
+            .collect();
+        let child_stacks: Vec<Vec<String>> = group
+            .iter()
+            .take(MAX_SPANS_PER_TX)
+            .map(|s| extract_otel_call_stack(&s.attrs))
             .collect();
 
         let metrics = compute_span_metrics(
@@ -648,6 +623,7 @@ fn build_transactions_and_events(spans: Vec<NormSpan>) -> Result<OtlpDecoded, De
                         .or_else(|| attr_str(&s.attrs, "db.statement")),
                     db_system: attr_str(&s.attrs, "db.system"),
                     source_location: child_sources[i].clone(),
+                    call_stack: child_stacks[i].clone(),
                     allocations: 0,
                 }),
             tx_start_us,
@@ -853,6 +829,21 @@ fn extract_otel_source(attrs: &HashMap<String, Value>) -> Option<String> {
         out.push_str(func);
     }
     Some(out.chars().take(200).collect())
+}
+
+fn extract_otel_call_stack(attrs: &HashMap<String, Value>) -> Vec<String> {
+    let mut frames = Vec::new();
+    if let Some(raw) = attrs.get("code.stacktrace") {
+        crate::apm::push_call_stack_value(raw, &mut frames);
+    } else if let Some(raw) = attrs.get("call_stack") {
+        crate::apm::push_call_stack_value(raw, &mut frames);
+    }
+    if frames.is_empty()
+        && let Some(src) = extract_otel_source(attrs)
+    {
+        frames.push(src);
+    }
+    frames
 }
 
 fn attr_str<'a>(attrs: &'a HashMap<String, Value>, key: &str) -> Option<&'a str> {

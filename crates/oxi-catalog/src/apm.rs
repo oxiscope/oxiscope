@@ -9,7 +9,7 @@ use rusqlite::{OptionalExtension, params};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     io::Read,
 };
 use uuid::Uuid;
@@ -53,6 +53,7 @@ pub struct ApmSqlRollupDelta {
     pub bucket_minute: i64,
     pub sample_sql: String,
     pub source_location: Option<String>,
+    pub call_stack_json: Option<String>,
     pub exec_count: u64,
     pub tx_count: u64,
     pub n_plus_one_tx_count: u64,
@@ -80,6 +81,23 @@ pub struct ApmTraceRecord {
     pub span_count: u32,
     pub has_n_plus_one: bool,
     pub sample_reason: String,
+    pub payload_zstd: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ApmProfileRecord {
+    pub profile_id: String,
+    pub project_id: i64,
+    pub transaction_id: Option<String>,
+    pub trace_id: Option<String>,
+    pub transaction_name: String,
+    pub environment: String,
+    pub release_name: Option<String>,
+    pub platform: String,
+    pub timestamp_ms: i64,
+    pub duration_us: u64,
+    pub sample_count: u32,
+    pub top_function: Option<String>,
     pub payload_zstd: Vec<u8>,
 }
 
@@ -123,6 +141,7 @@ pub struct ApmFlushBatch {
     pub rollups: Vec<ApmRollupDelta>,
     pub sql_rollups: Vec<ApmSqlRollupDelta>,
     pub traces: Vec<ApmTraceRecord>,
+    pub profiles: Vec<ApmProfileRecord>,
     pub client_reports: Vec<ClientReportDelta>,
     pub sessions: Vec<SessionRollupDelta>,
     pub check_ins: Vec<CheckInRecord>,
@@ -135,6 +154,7 @@ pub struct ApmFlushStats {
     pub rollups_written: usize,
     pub sql_rollups_written: usize,
     pub traces_written: usize,
+    pub profiles_written: usize,
     pub sessions_written: usize,
     pub check_ins_written: usize,
     pub logs_written: usize,
@@ -216,6 +236,7 @@ impl Store {
         if batch.rollups.is_empty()
             && batch.sql_rollups.is_empty()
             && batch.traces.is_empty()
+            && batch.profiles.is_empty()
             && batch.client_reports.is_empty()
             && batch.sessions.is_empty()
             && batch.check_ins.is_empty()
@@ -301,14 +322,15 @@ impl Store {
             let mut upsert_sql = tx.prepare_cached(
                 "INSERT INTO apm_sql_rollups_1m (
                     project_id, environment, transaction_name, sql_fingerprint, bucket_minute,
-                    sample_sql, source_location, exec_count, tx_count, n_plus_one_tx_count, sum_duration_us
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                    sample_sql, source_location, call_stack_json, exec_count, tx_count, n_plus_one_tx_count, sum_duration_us
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
                 ON CONFLICT(project_id, environment, transaction_name, sql_fingerprint, bucket_minute) DO UPDATE SET
                     exec_count = exec_count + excluded.exec_count,
                     tx_count = tx_count + excluded.tx_count,
                     n_plus_one_tx_count = n_plus_one_tx_count + excluded.n_plus_one_tx_count,
                     sum_duration_us = sum_duration_us + excluded.sum_duration_us,
-                    source_location = COALESCE(apm_sql_rollups_1m.source_location, excluded.source_location)",
+                    source_location = COALESCE(apm_sql_rollups_1m.source_location, excluded.source_location),
+                    call_stack_json = COALESCE(excluded.call_stack_json, apm_sql_rollups_1m.call_stack_json)",
             )?;
             for s in &batch.sql_rollups {
                 upsert_sql.execute(params![
@@ -319,6 +341,7 @@ impl Store {
                     s.bucket_minute,
                     s.sample_sql,
                     s.source_location,
+                    s.call_stack_json,
                     s.exec_count as i64,
                     s.tx_count as i64,
                     s.n_plus_one_tx_count as i64,
@@ -409,6 +432,31 @@ impl Store {
                     i64::from(t.has_n_plus_one),
                     t.sample_reason,
                     t.payload_zstd.as_slice(),
+                ])?;
+            }
+
+            let mut insert_profile = tx.prepare_cached(
+                "INSERT OR IGNORE INTO apm_profiles (
+                    profile_id, project_id, transaction_id, trace_id, transaction_name,
+                    environment, release_name, platform, timestamp_ms, duration_us,
+                    sample_count, top_function, payload_zstd
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            )?;
+            for p in &batch.profiles {
+                insert_profile.execute(params![
+                    p.profile_id,
+                    p.project_id,
+                    p.transaction_id,
+                    p.trace_id,
+                    p.transaction_name,
+                    p.environment,
+                    p.release_name,
+                    p.platform,
+                    p.timestamp_ms,
+                    p.duration_us as i64,
+                    i64::from(p.sample_count),
+                    p.top_function,
+                    p.payload_zstd.as_slice(),
                 ])?;
             }
 
@@ -506,6 +554,7 @@ impl Store {
             rollups_written: batch.rollups.len(),
             sql_rollups_written: batch.sql_rollups.len(),
             traces_written: batch.traces.len(),
+            profiles_written: batch.profiles.len(),
             sessions_written: batch.sessions.len(),
             check_ins_written: batch.check_ins.len(),
             logs_written: batch.logs.len(),
@@ -525,6 +574,10 @@ impl Store {
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let deleted_traces = tx.execute(
             "DELETE FROM apm_traces WHERE rowid IN (SELECT rowid FROM apm_traces WHERE timestamp_ms < ?1 LIMIT ?2)",
+            params![trace_before_ms, limit],
+        )?;
+        let deleted_profiles = tx.execute(
+            "DELETE FROM apm_profiles WHERE rowid IN (SELECT rowid FROM apm_profiles WHERE timestamp_ms < ?1 LIMIT ?2)",
             params![trace_before_ms, limit],
         )?;
         let deleted_rollups = tx.execute(
@@ -554,6 +607,7 @@ impl Store {
         tx.commit()?;
         Ok(json!({
             "deleted_traces": deleted_traces,
+            "deleted_profiles": deleted_profiles,
             "deleted_rollups": deleted_rollups,
             "deleted_sql_rollups": deleted_sql,
             "deleted_sessions": deleted_sessions,
@@ -836,7 +890,7 @@ impl Store {
             .collect();
 
         let mut sql_stmt = self.conn.prepare(
-            "SELECT sql_fingerprint, sample_sql, MAX(source_location),
+            "SELECT sql_fingerprint, sample_sql, MAX(source_location), MAX(call_stack_json),
                     SUM(exec_count), SUM(tx_count), SUM(n_plus_one_tx_count), SUM(sum_duration_us)
              FROM apm_sql_rollups_1m
              WHERE project_id = ?1 AND transaction_name = ?2
@@ -856,14 +910,19 @@ impl Store {
                     env_param
                 ],
                 |r| {
-                    let exec_count = r.get::<_, i64>(3)?.max(0) as u64;
-                    let tx_count = r.get::<_, i64>(4)?.max(1) as u64;
-                    let n1_tx = r.get::<_, i64>(5)?.max(0) as u64;
-                    let dur_us = r.get::<_, i64>(6)?.max(0) as u64;
+                    let source_location = r.get::<_, Option<String>>(2)?;
+                    let call_stack_json = r.get::<_, Option<String>>(3)?;
+                    let exec_count = r.get::<_, i64>(4)?.max(0) as u64;
+                    let tx_count = r.get::<_, i64>(5)?.max(1) as u64;
+                    let n1_tx = r.get::<_, i64>(6)?.max(0) as u64;
+                    let dur_us = r.get::<_, i64>(7)?.max(0) as u64;
+                    let call_stack =
+                        parse_call_stack(call_stack_json.as_deref(), source_location.as_deref());
                     Ok(json!({
                         "sql_fingerprint": r.get::<_, String>(0)?,
                         "sample_sql": r.get::<_, String>(1)?,
-                        "source_location": r.get::<_, Option<String>>(2)?,
+                        "source_location": source_location,
+                        "call_stack": call_stack,
                         "exec_count": exec_count,
                         "tx_count": tx_count,
                         "avg_calls_per_tx": round2(exec_count as f64 / tx_count as f64),
@@ -878,7 +937,12 @@ impl Store {
 
         let mut trace_stmt = self.conn.prepare(
             "SELECT event_id, trace_id, status, timestamp_ms, duration_us, db_us, view_us,
-                    cache_us, http_us, app_us, span_count, has_n_plus_one, sample_reason, release_name, platform
+                    cache_us, http_us, app_us, span_count, has_n_plus_one, sample_reason, release_name, platform,
+                    EXISTS(
+                        SELECT 1 FROM apm_profiles p
+                        WHERE p.transaction_id = apm_traces.event_id
+                           OR (apm_traces.trace_id IS NOT NULL AND p.trace_id = apm_traces.trace_id)
+                    ) AS has_profile
              FROM apm_traces
              WHERE project_id = ?1 AND transaction_name = ?2
                AND timestamp_ms >= ?3 AND timestamp_ms <= ?4
@@ -912,10 +976,19 @@ impl Store {
                         "sample_reason": r.get::<_, String>(12)?,
                         "release": r.get::<_, Option<String>>(13)?,
                         "platform": r.get::<_, String>(14)?,
+                        "has_profile": r.get::<_, i64>(15)? != 0,
                     }))
                 },
             )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        let (profile_count, top_functions) = self.endpoint_top_functions(
+            q.project_id,
+            &q.transaction_name,
+            q.since_ms,
+            q.until_ms,
+            env_param,
+        )?;
 
         let cnt = count.max(1) as f64;
         let rpm = round2(count as f64 / window_minutes);
@@ -952,6 +1025,8 @@ impl Store {
             "timeseries": timeseries,
             "sql_queries": sql_queries,
             "traces": traces,
+            "profile_count": profile_count,
+            "top_functions": top_functions,
         })))
     }
 
@@ -967,7 +1042,7 @@ impl Store {
         let until_min = until_ms.div_euclid(60_000);
         let limit = limit.clamp(1, 100);
         let mut stmt = self.conn.prepare(
-            "SELECT transaction_name, sql_fingerprint, sample_sql, MAX(source_location),
+            "SELECT transaction_name, sql_fingerprint, sample_sql, MAX(source_location), MAX(call_stack_json),
                     SUM(exec_count), SUM(tx_count), SUM(n_plus_one_tx_count), SUM(sum_duration_us)
              FROM apm_sql_rollups_1m
              WHERE project_id = ?1 AND bucket_minute >= ?2 AND bucket_minute <= ?3
@@ -981,15 +1056,20 @@ impl Store {
             .query_map(
                 params![project_id, since_min, until_min, environment, limit as i64],
                 |r| {
-                    let exec_count = r.get::<_, i64>(4)?.max(0) as u64;
-                    let tx_count = r.get::<_, i64>(5)?.max(1) as u64;
-                    let n1_tx = r.get::<_, i64>(6)?.max(0) as u64;
-                    let dur_us = r.get::<_, i64>(7)?.max(0) as u64;
+                    let source_location = r.get::<_, Option<String>>(3)?;
+                    let call_stack_json = r.get::<_, Option<String>>(4)?;
+                    let exec_count = r.get::<_, i64>(5)?.max(0) as u64;
+                    let tx_count = r.get::<_, i64>(6)?.max(1) as u64;
+                    let n1_tx = r.get::<_, i64>(7)?.max(0) as u64;
+                    let dur_us = r.get::<_, i64>(8)?.max(0) as u64;
+                    let call_stack =
+                        parse_call_stack(call_stack_json.as_deref(), source_location.as_deref());
                     Ok(json!({
                         "transaction": r.get::<_, String>(0)?,
                         "sql_fingerprint": r.get::<_, String>(1)?,
                         "sample_sql": r.get::<_, String>(2)?,
-                        "source_location": r.get::<_, Option<String>>(3)?,
+                        "source_location": source_location,
+                        "call_stack": call_stack,
                         "exec_count": exec_count,
                         "tx_count": tx_count,
                         "avg_calls_per_tx": round2(exec_count as f64 / tx_count as f64),
@@ -1093,6 +1173,9 @@ impl Store {
             Vec::new()
         };
 
+        let event_sequence = build_event_sequence(&payload);
+        let profile = self.find_trace_profile(&trace.event_id, trace.trace_id.as_deref())?;
+
         Ok(Some(json!({
             "event_id": trace.event_id,
             "project_id": trace.project_id,
@@ -1117,8 +1200,137 @@ impl Store {
             "sample_reason": trace.sample_reason,
             "linked_errors": linked_errors,
             "correlated_logs": correlated_logs,
+            "event_sequence": event_sequence,
+            "profile": profile,
             "payload": payload,
         })))
+    }
+
+    fn find_trace_profile(
+        &self,
+        transaction_id: &str,
+        trace_id: Option<&str>,
+    ) -> Result<Option<Value>> {
+        let blob: Option<Vec<u8>> = self
+            .conn
+            .query_row(
+                "SELECT payload_zstd FROM apm_profiles
+                 WHERE transaction_id = ?1
+                    OR (?2 IS NOT NULL AND trace_id = ?2)
+                 ORDER BY timestamp_ms DESC
+                 LIMIT 1",
+                params![transaction_id, trace_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        blob.as_deref().map(decompress_zstd_json).transpose()
+    }
+
+    fn endpoint_top_functions(
+        &self,
+        project_id: i64,
+        transaction_name: &str,
+        since_ms: i64,
+        until_ms: i64,
+        environment: Option<&str>,
+    ) -> Result<(usize, Vec<Value>)> {
+        let mut stmt = self.conn.prepare(
+            "SELECT payload_zstd FROM apm_profiles
+             WHERE project_id = ?1 AND transaction_name = ?2
+               AND timestamp_ms >= ?3 AND timestamp_ms <= ?4
+               AND (?5 IS NULL OR environment = ?5)
+             ORDER BY timestamp_ms DESC
+             LIMIT 10",
+        )?;
+        let blobs: Vec<Vec<u8>> = stmt
+            .query_map(
+                params![
+                    project_id,
+                    transaction_name,
+                    since_ms,
+                    until_ms,
+                    environment
+                ],
+                |r| r.get(0),
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let profile_count = blobs.len();
+        if blobs.is_empty() {
+            return Ok((0, Vec::new()));
+        }
+
+        #[derive(Default)]
+        struct FnAgg {
+            module: Option<String>,
+            filename: Option<String>,
+            lineno: Option<i64>,
+            in_app: bool,
+            self_samples: u64,
+            total_samples: u64,
+            self_ms: f64,
+            total_ms: f64,
+        }
+        let mut map: HashMap<(String, String, bool), FnAgg> = HashMap::new();
+        let mut grand_samples = 0u64;
+
+        for blob in &blobs {
+            let Ok(v) = decompress_zstd_json(blob) else {
+                continue;
+            };
+            grand_samples += v["sample_count"].as_u64().unwrap_or(0);
+            if let Some(arr) = v["top_functions"].as_array() {
+                for item in arr {
+                    let Some(func) = item["function"].as_str() else {
+                        continue;
+                    };
+                    let fname = item["filename"].as_str().unwrap_or("").to_owned();
+                    let in_app = item["in_app"].as_bool().unwrap_or(false);
+                    let entry = map
+                        .entry((func.to_owned(), fname.clone(), in_app))
+                        .or_insert_with(|| FnAgg {
+                            module: item["module"].as_str().map(str::to_owned),
+                            filename: (!fname.is_empty()).then_some(fname),
+                            lineno: item["lineno"].as_i64(),
+                            in_app,
+                            ..Default::default()
+                        });
+                    entry.self_samples += item["self_samples"].as_u64().unwrap_or(0);
+                    entry.total_samples += item["total_samples"].as_u64().unwrap_or(0);
+                    entry.self_ms += item["self_ms"].as_f64().unwrap_or(0.0);
+                    entry.total_ms += item["total_ms"].as_f64().unwrap_or(0.0);
+                }
+            }
+        }
+
+        let denom = grand_samples.max(1) as f64;
+        let prof_n = profile_count.max(1) as f64;
+        let mut rows: Vec<(String, FnAgg)> =
+            map.into_iter().map(|((f, _, _), agg)| (f, agg)).collect();
+        rows.sort_by(|a, b| {
+            b.1.self_samples
+                .cmp(&a.1.self_samples)
+                .then_with(|| b.1.total_samples.cmp(&a.1.total_samples))
+        });
+        rows.truncate(20);
+        let top_functions = rows
+            .into_iter()
+            .map(|(func, agg)| {
+                json!({
+                    "function": func,
+                    "module": agg.module,
+                    "filename": agg.filename,
+                    "lineno": agg.lineno,
+                    "in_app": agg.in_app,
+                    "self_samples": agg.self_samples,
+                    "total_samples": agg.total_samples,
+                    "self_pct": round2((agg.self_samples as f64 / denom) * 100.0),
+                    "total_pct": round2((agg.total_samples as f64 / denom) * 100.0),
+                    "avg_self_ms": round2(agg.self_ms / prof_n),
+                    "avg_total_ms": round2(agg.total_ms / prof_n),
+                })
+            })
+            .collect();
+        Ok((profile_count, top_functions))
     }
 
     pub fn release_health(
@@ -1239,4 +1451,274 @@ fn round2(v: f64) -> f64 {
 
 fn round4(v: f64) -> f64 {
     (v * 10000.0).round() / 10000.0
+}
+
+fn parse_call_stack(call_stack_json: Option<&str>, source_location: Option<&str>) -> Vec<String> {
+    if let Some(raw) = call_stack_json
+        && let Ok(arr) = serde_json::from_str::<Vec<String>>(raw)
+        && !arr.is_empty()
+    {
+        return arr;
+    }
+    source_location
+        .map(|s| vec![s.to_owned()])
+        .unwrap_or_default()
+}
+
+fn decompress_zstd_json(bytes: &[u8]) -> Result<Value> {
+    let mut decoder = zstd::stream::read::Decoder::new(bytes).context("init zstd decoder")?;
+    let mut raw_bytes = Vec::new();
+    decoder
+        .by_ref()
+        .take((oxi_ingest::MAX_TRANSACTION + 1) as u64)
+        .read_to_end(&mut raw_bytes)?;
+    ensure!(
+        raw_bytes.len() <= oxi_ingest::MAX_TRANSACTION,
+        "stored payload exceeds max limit"
+    );
+    Ok(serde_json::from_slice(&raw_bytes)?)
+}
+
+fn span_timestamp_us(val: &Value) -> Option<i64> {
+    serde_json::from_value::<oxi_ingest::apm::EpochMicros>(val.clone())
+        .ok()
+        .map(|t| t.0)
+}
+
+struct SeqSpan {
+    span_id: String,
+    parent_span_id: Option<String>,
+    op: String,
+    description: String,
+    group_key: String,
+    start_us: i64,
+    dur_us: u64,
+    source_location: Option<String>,
+    call_stack: Vec<String>,
+}
+
+/// Build a Skylight-style hierarchical Event Sequence from stored transaction spans,
+/// collapsing consecutive repeated leaf spans (such as N+1 SQL queries).
+pub fn build_event_sequence(payload: &Value) -> Vec<Value> {
+    let Some(raw_spans) = payload["spans"].as_array() else {
+        return Vec::new();
+    };
+    if raw_spans.is_empty() {
+        return Vec::new();
+    }
+
+    let root_span_id = payload
+        .pointer("/contexts/trace/span_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let tx_start_us = payload
+        .get("start_timestamp")
+        .and_then(span_timestamp_us)
+        .or_else(|| {
+            raw_spans
+                .iter()
+                .filter_map(|s| s.get("start_timestamp").and_then(span_timestamp_us))
+                .min()
+        })
+        .unwrap_or(0);
+    let tx_end_us = payload
+        .get("timestamp")
+        .and_then(span_timestamp_us)
+        .unwrap_or(tx_start_us);
+    let tx_dur_us = tx_end_us.saturating_sub(tx_start_us).max(1) as u64;
+
+    let mut nodes: Vec<SeqSpan> = Vec::with_capacity(raw_spans.len().min(512));
+    let mut id_to_idx: HashMap<String, usize> = HashMap::new();
+
+    for (idx, s) in raw_spans.iter().take(512).enumerate() {
+        let sid = s["span_id"]
+            .as_str()
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("span-{idx}"));
+        let parent = s["parent_span_id"]
+            .as_str()
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned);
+        let op = s["op"]
+            .as_str()
+            .filter(|v| !v.is_empty())
+            .unwrap_or("span")
+            .to_owned();
+        let raw_desc = s["description"].as_str().unwrap_or("").to_owned();
+        let group_desc = if op.starts_with("db.sql") || op == "db.query" || op == "db.prisma" {
+            oxi_ingest::apm::normalize_sql(&raw_desc)
+        } else {
+            raw_desc.clone()
+        };
+        let s_us = s
+            .get("start_timestamp")
+            .and_then(span_timestamp_us)
+            .unwrap_or(tx_start_us);
+        let e_us = s
+            .get("timestamp")
+            .and_then(span_timestamp_us)
+            .unwrap_or(s_us)
+            .max(s_us);
+        let call_stack = oxi_ingest::apm::extract_call_stack_from_value(&s["data"]);
+        let source_location = call_stack.first().cloned();
+        let node_idx = nodes.len();
+        id_to_idx.insert(sid.clone(), node_idx);
+        nodes.push(SeqSpan {
+            span_id: sid,
+            parent_span_id: parent,
+            group_key: format!("{op}\0{group_desc}"),
+            op,
+            description: if group_desc.is_empty() {
+                raw_desc
+            } else {
+                group_desc
+            },
+            start_us: s_us,
+            dur_us: (e_us - s_us) as u64,
+            source_location,
+            call_stack,
+        });
+    }
+
+    let mut children: HashMap<Option<usize>, Vec<usize>> = HashMap::new();
+    for (idx, n) in nodes.iter().enumerate() {
+        let parent_idx = n.parent_span_id.as_deref().and_then(|pid| {
+            if !root_span_id.is_empty() && pid == root_span_id {
+                None
+            } else {
+                id_to_idx.get(pid).copied().filter(|&p| p != idx)
+            }
+        });
+        children.entry(parent_idx).or_default().push(idx);
+    }
+    for list in children.values_mut() {
+        list.sort_by_key(|&i| nodes[i].start_us);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_level(
+        parent: Option<usize>,
+        depth: usize,
+        nodes: &[SeqSpan],
+        children: &HashMap<Option<usize>, Vec<usize>>,
+        tx_start_us: i64,
+        tx_dur_us: u64,
+        visited: &mut HashSet<usize>,
+        out: &mut Vec<Value>,
+    ) {
+        if depth > 12 || out.len() >= 200 {
+            return;
+        }
+        let Some(list) = children.get(&parent) else {
+            return;
+        };
+
+        let mut i = 0usize;
+        while i < list.len() && out.len() < 200 {
+            let idx = list[i];
+            if !visited.insert(idx) {
+                i += 1;
+                continue;
+            }
+            let node = &nodes[idx];
+            let has_kids = children.get(&Some(idx)).is_some_and(|c| !c.is_empty());
+
+            // Group consecutive sibling leaves with identical (op, normalized_description).
+            if !has_kids {
+                let mut group_idxs = vec![idx];
+                let mut j = i + 1;
+                while j < list.len() {
+                    let next_idx = list[j];
+                    let next_has_kids =
+                        children.get(&Some(next_idx)).is_some_and(|c| !c.is_empty());
+                    if !next_has_kids
+                        && nodes[next_idx].group_key == node.group_key
+                        && visited.insert(next_idx)
+                    {
+                        group_idxs.push(next_idx);
+                        j += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let count = group_idxs.len();
+                let sum_dur_us: u64 = group_idxs.iter().map(|&k| nodes[k].dur_us).sum();
+                let start_off_ms = round2((node.start_us - tx_start_us).max(0) as f64 / 1000.0);
+                let dur_ms = round2(sum_dur_us as f64 / 1000.0);
+                let span_ids: Vec<&str> = group_idxs
+                    .iter()
+                    .take(25)
+                    .map(|&k| nodes[k].span_id.as_str())
+                    .collect();
+                let is_sql = node.op.starts_with("db.sql")
+                    || node.op == "db.query"
+                    || node.op == "db.prisma";
+                out.push(json!({
+                    "depth": depth,
+                    "op": node.op,
+                    "description": node.description,
+                    "count": count,
+                    "start_offset_ms": start_off_ms,
+                    "duration_ms": dur_ms,
+                    "self_ms": dur_ms,
+                    "pct_of_trace": round2(((sum_dur_us as f64 / tx_dur_us as f64) * 100.0).min(100.0)),
+                    "is_n_plus_one": is_sql && count >= 5 && (sum_dur_us >= 2_000 || count >= 10),
+                    "source_location": node.source_location,
+                    "call_stack": node.call_stack,
+                    "span_ids": span_ids,
+                }));
+                i = j;
+                continue;
+            }
+
+            let child_sum_us: u64 = children
+                .get(&Some(idx))
+                .into_iter()
+                .flatten()
+                .map(|&k| nodes[k].dur_us)
+                .sum();
+            let self_us = node.dur_us.saturating_sub(child_sum_us);
+            out.push(json!({
+                "depth": depth,
+                "op": node.op,
+                "description": node.description,
+                "count": 1,
+                "start_offset_ms": round2((node.start_us - tx_start_us).max(0) as f64 / 1000.0),
+                "duration_ms": round2(node.dur_us as f64 / 1000.0),
+                "self_ms": round2(self_us as f64 / 1000.0),
+                "pct_of_trace": round2(((node.dur_us as f64 / tx_dur_us as f64) * 100.0).min(100.0)),
+                "is_n_plus_one": false,
+                "source_location": node.source_location,
+                "call_stack": node.call_stack,
+                "span_ids": [node.span_id],
+            }));
+            emit_level(
+                Some(idx),
+                depth + 1,
+                nodes,
+                children,
+                tx_start_us,
+                tx_dur_us,
+                visited,
+                out,
+            );
+            i += 1;
+        }
+    }
+
+    let mut visited = HashSet::with_capacity(nodes.len());
+    let mut out = Vec::new();
+    emit_level(
+        None,
+        0,
+        &nodes,
+        &children,
+        tx_start_us,
+        tx_dur_us,
+        &mut visited,
+        &mut out,
+    );
+    out
 }

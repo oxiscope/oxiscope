@@ -1505,3 +1505,214 @@ async fn structured_logs_otlp_patterns_issue_context_and_diagnose() {
     assert_ne!(diag_v["health_status"], "healthy");
     assert!(!diag_v["findings"].as_array().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn profiles_and_sql_call_stacks_reconcile_end_to_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let keys = store.credentials().unwrap();
+    let app = oxi_server::router(oxi_server::App::new(store).unwrap());
+
+    let tx_id = "11112222333344445555666677778888";
+    let trace_id = "abcdef0123456789abcdef0123456789";
+    let now_s = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64();
+    let mut spans = Vec::new();
+    for i in 0..6 {
+        let st = now_s - 0.050 + (i as f64) * 0.004;
+        spans.push(json!({
+            "span_id": format!("aaaa00000000000{i}"),
+            "parent_span_id": "bbbb000000000001",
+            "op": "db.sql.active_record",
+            "description": format!("SELECT \"products\".* FROM \"products\" WHERE \"id\" = {}", i + 1),
+            "start_timestamp": st,
+            "timestamp": st + 0.002,
+            "data": {
+                "code.stacktrace": "app/services/catalog_pricing_service.rb:12 in line_item_payload\napp/presenters/order_summary_presenter.rb:14 in present\napp.rb:166 in show"
+            }
+        }));
+    }
+    let tx_json = json!({
+        "event_id": tx_id,
+        "type": "transaction",
+        "platform": "ruby",
+        "transaction": "OrdersController#show",
+        "environment": "production",
+        "start_timestamp": now_s - 0.060,
+        "timestamp": now_s,
+        "contexts": {"trace": {"trace_id": trace_id, "span_id": "bbbb000000000001", "op": "http.server"}},
+        "spans": spans,
+    })
+    .to_string();
+    let prof_json = json!({
+        "event_id": "99992222333344445555666677778888",
+        "platform": "ruby",
+        "environment": "production",
+        "transaction": {"id": tx_id, "name": "OrdersController#show", "trace_id": trace_id, "active_thread_id": "0"},
+        "profile": {
+            "frames": [
+                {"function": "compute_digest", "module": "TaxSignatureCalculator", "filename": "app/services/tax_signature_calculator.rb", "lineno": 15, "in_app": true},
+                {"function": "show", "module": "OrdersController", "filename": "app.rb", "lineno": 166, "in_app": true}
+            ],
+            "stacks": [[0, 1]],
+            "samples": [
+                {"stack_id": 0, "thread_id": "0", "elapsed_since_start_ns": "10000000"},
+                {"stack_id": 0, "thread_id": "0", "elapsed_since_start_ns": "20000000"},
+                {"stack_id": 0, "thread_id": "0", "elapsed_since_start_ns": "30000000"}
+            ]
+        }
+    })
+    .to_string();
+    let env_body = format!(
+        "{{\"dsn\":\"http://{}@localhost/1\"}}\n{{\"type\":\"transaction\",\"length\":{}}}\n{}\n{{\"type\":\"profile\",\"length\":{}}}\n{}\n",
+        keys.ingest_key,
+        tx_json.len(),
+        tx_json,
+        prof_json.len(),
+        prof_json
+    );
+    let res = app
+        .clone()
+        .oneshot(
+            Request::post("/api/1/envelope/")
+                .header("content-type", "application/x-sentry-envelope")
+                .body(Body::from(env_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let ack: Value =
+        serde_json::from_slice(&to_bytes(res.into_body(), 65536).await.unwrap()).unwrap();
+    assert_eq!(ack["transactions_accepted"], 1);
+    assert_eq!(ack["profiles_accepted"], 1);
+
+    let flush_r = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/apm/flush")
+                .header("authorization", format!("Bearer {}", keys.api_token))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(flush_r.status(), StatusCode::OK);
+
+    let since = ((now_s - 300.0) * 1000.0) as i64;
+    let until = ((now_s + 300.0) * 1000.0) as i64;
+    let det_r = app
+        .clone()
+        .oneshot(
+            Request::get(format!(
+                "/api/v1/apm/endpoints/detail?project_id=1&transaction=OrdersController%23show&since_ms={since}&until_ms={until}"
+            ))
+            .header("authorization", format!("Bearer {}", keys.api_token))
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(det_r.status(), StatusCode::OK);
+    let det: Value =
+        serde_json::from_slice(&to_bytes(det_r.into_body(), 131072).await.unwrap()).unwrap();
+    assert_eq!(
+        det["sql_queries"][0]["call_stack"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    assert_eq!(det["profile_count"], 1);
+    assert_eq!(
+        det["top_functions"][0]["function"],
+        "TaxSignatureCalculator#compute_digest"
+    );
+    assert_eq!(det["traces"][0]["has_profile"], true);
+
+    let tr_r = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/api/v1/apm/traces/{tx_id}"))
+                .header("authorization", format!("Bearer {}", keys.api_token))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(tr_r.status(), StatusCode::OK);
+    let tr: Value =
+        serde_json::from_slice(&to_bytes(tr_r.into_body(), 131072).await.unwrap()).unwrap();
+    assert_eq!(tr["event_sequence"][0]["count"], 6);
+    assert_eq!(tr["event_sequence"][0]["is_n_plus_one"], true);
+    assert_eq!(tr["profile"]["sample_count"], 3);
+}
+
+#[tokio::test]
+async fn ui_dir_serves_nsh_bundle_rejects_traversal_and_enables_api_cors() {
+    let db_dir = tempfile::tempdir().unwrap();
+    let ui_dir = tempfile::tempdir().unwrap();
+    std::fs::write(ui_dir.path().join("index.html"), "<html>NSH Studio</html>").unwrap();
+    std::fs::write(ui_dir.path().join("nsh.abc.wasm"), b"\0asm\x01\0\0\0").unwrap();
+
+    let store = Store::open(db_dir.path()).unwrap();
+    let apm_cfg = oxi_server::ApmConfig {
+        ui_dir: Some(ui_dir.path().to_path_buf()),
+        ..Default::default()
+    };
+    let app = oxi_server::router(
+        oxi_server::App::with_configs(store, oxi_server::IngestConfig::default(), apm_cfg).unwrap(),
+    );
+
+    let idx = app
+        .clone()
+        .oneshot(Request::get("/ui/").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(idx.status(), StatusCode::OK);
+    let idx_body =
+        String::from_utf8(to_bytes(idx.into_body(), 1024).await.unwrap().to_vec()).unwrap();
+    assert!(idx_body.contains("NSH Studio"));
+
+    let wasm = app
+        .clone()
+        .oneshot(
+            Request::get("/ui/nsh.abc.wasm")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wasm.status(), StatusCode::OK);
+    assert_eq!(wasm.headers()["content-type"], "application/wasm");
+
+    let trav = app
+        .clone()
+        .oneshot(
+            Request::get("/ui/..%2Foxiscope.sqlite")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(trav.status(), StatusCode::BAD_REQUEST);
+
+    let cors = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("OPTIONS")
+                .uri("/api/v1/projects")
+                .header("origin", "http://127.0.0.1:4173")
+                .header("access-control-request-method", "GET")
+                .header("access-control-request-headers", "authorization")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cors.status(), StatusCode::OK);
+    assert_eq!(cors.headers()["access-control-allow-origin"], "*");
+}

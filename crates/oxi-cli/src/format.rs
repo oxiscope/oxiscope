@@ -355,6 +355,52 @@ fn render_markdown(value: &Value, view: RenderView) -> String {
                 value["linked_errors"].as_array().map_or(0, Vec::len),
                 value["correlated_logs"].as_array().map_or(0, Vec::len),
             );
+            if let Some(seq) = value["event_sequence"].as_array()
+                && !seq.is_empty()
+            {
+                let _ = writeln!(out, "\n### Event Sequence ({})", seq.len());
+                for node in seq.iter().take(20) {
+                    let depth = node["depth"].as_u64().unwrap_or(0) as usize;
+                    let pad = "  ".repeat(depth.min(4));
+                    let cnt = node["count"].as_u64().unwrap_or(1);
+                    let cnt_str = if cnt > 1 {
+                        format!("{cnt}x ")
+                    } else {
+                        String::new()
+                    };
+                    let n1 = if node["is_n_plus_one"].as_bool().unwrap_or(false) {
+                        " [N+1]"
+                    } else {
+                        ""
+                    };
+                    let _ = writeln!(
+                        out,
+                        "{pad}- {cnt_str}**{}** `{}` ({:.2}ms){n1}",
+                        node["op"].as_str().unwrap_or("span"),
+                        node["description"].as_str().unwrap_or(""),
+                        node["duration_ms"].as_f64().unwrap_or(0.0)
+                    );
+                }
+            }
+            if let Some(fns) = value["profile"]["top_functions"].as_array()
+                && !fns.is_empty()
+            {
+                let _ = writeln!(out, "\n### Top Profiled Functions");
+                for f in fns.iter().take(10) {
+                    let _ = writeln!(
+                        out,
+                        "- `{}` self={:.1}% ({:.2}ms) total={:.1}%{}",
+                        f["function"].as_str().unwrap_or(""),
+                        f["self_pct"].as_f64().unwrap_or(0.0),
+                        f["self_ms"].as_f64().unwrap_or(0.0),
+                        f["total_pct"].as_f64().unwrap_or(0.0),
+                        f["filename"]
+                            .as_str()
+                            .map(|s| format!(" ({s})"))
+                            .unwrap_or_default()
+                    );
+                }
+            }
         }
         _ => {
             let _ = writeln!(

@@ -190,6 +190,7 @@ pub struct SqlGroupSummary {
     pub fingerprint: String,
     pub sample_sql: String,
     pub source_location: Option<String>,
+    pub call_stack: Vec<String>,
     pub exec_count: u64,
     pub sum_duration_us: u64,
     pub is_n_plus_one: bool,
@@ -612,6 +613,10 @@ pub fn extract_transaction(
 
     let span_inputs = raw.spans.iter().take(MAX_SPANS_PER_TX).map(|span| {
         let data = span.data.as_ref();
+        let call_stack = data.map(extract_span_call_stack).unwrap_or_default();
+        let source_location = data
+            .and_then(extract_source_location)
+            .or_else(|| call_stack.first().cloned());
         SpanMetricInput {
             op: span.op.as_deref().unwrap_or(""),
             description: span.description.as_deref(),
@@ -621,7 +626,8 @@ pub fn extract_transaction(
             sql_override: data
                 .and_then(|d| d.db_query_text.as_deref().or(d.db_statement.as_deref())),
             db_system: data.and_then(|d| d.db_system.as_deref()),
-            source_location: data.and_then(extract_source_location),
+            source_location,
+            call_stack,
             allocations: data.and_then(|d| d.ruby_allocations).unwrap_or(0),
         }
     });
@@ -910,6 +916,22 @@ pub fn extract_span_v2_transactions(
             })
             .collect();
 
+        let child_stacks: Vec<Vec<String>> = spans
+            .iter()
+            .take(MAX_SPANS_PER_TX)
+            .map(|s| {
+                let mut frames = Vec::new();
+                if let Some(raw_st) = s
+                    .attributes
+                    .get("code.stacktrace")
+                    .or_else(|| s.attributes.get("call_stack"))
+                {
+                    push_call_stack_value(unwrap_span_v2_attr(raw_st), &mut frames);
+                }
+                frames
+            })
+            .collect();
+
         let metrics = compute_span_metrics(
             spans
                 .iter()
@@ -929,7 +951,14 @@ pub fn extract_span_v2_transactions(
                     sql_override: span_v2_attr_str(&s.attributes, "db.query.text")
                         .or_else(|| span_v2_attr_str(&s.attributes, "db.statement")),
                     db_system: span_v2_attr_str(&s.attributes, "db.system"),
-                    source_location: child_sources[i].clone(),
+                    source_location: child_sources[i]
+                        .clone()
+                        .or_else(|| child_stacks[i].first().cloned()),
+                    call_stack: if child_stacks[i].is_empty() {
+                        child_sources[i].iter().cloned().collect()
+                    } else {
+                        child_stacks[i].clone()
+                    },
                     allocations: 0,
                 }),
             tx_start,
@@ -1026,6 +1055,7 @@ pub struct SpanMetricInput<'a> {
     pub sql_override: Option<&'a str>,
     pub db_system: Option<&'a str>,
     pub source_location: Option<String>,
+    pub call_stack: Vec<String>,
     pub allocations: u64,
 }
 
@@ -1092,9 +1122,16 @@ pub fn compute_span_metrics<'a>(
             let norm = normalize_sql(raw_sql);
             if !norm.is_empty() {
                 let fp = sql_fingerprint(&norm);
+                let mut stack = span.call_stack;
+                if stack.is_empty()
+                    && let Some(src) = span.source_location.as_ref()
+                {
+                    stack.push(src.clone());
+                }
                 let entry = sql_map.entry(fp).or_insert_with(|| SqlAccum {
                     sample_sql: norm,
                     source_location: span.source_location.clone(),
+                    call_stack: stack.clone(),
                     exec_count: 0,
                     sum_duration_us: 0,
                 });
@@ -1102,6 +1139,9 @@ pub fn compute_span_metrics<'a>(
                 entry.sum_duration_us = entry.sum_duration_us.saturating_add(span_dur);
                 if entry.source_location.is_none() && span.source_location.is_some() {
                     entry.source_location = span.source_location;
+                }
+                if entry.call_stack.len() <= 1 && stack.len() > entry.call_stack.len() {
+                    entry.call_stack = stack;
                 }
             }
         }
@@ -1142,6 +1182,7 @@ pub fn compute_span_metrics<'a>(
                 fingerprint,
                 sample_sql: acc.sample_sql,
                 source_location: acc.source_location,
+                call_stack: acc.call_stack,
                 exec_count: acc.exec_count,
                 sum_duration_us: acc.sum_duration_us,
                 is_n_plus_one,
@@ -1249,6 +1290,166 @@ fn extract_source_location(data: &RawSpanData) -> Option<String> {
     Some(out.chars().take(200).collect())
 }
 
+pub fn push_call_stack_value(raw: &Value, out: &mut Vec<String>) {
+    const MAX_FRAMES: usize = 16;
+    if out.len() >= MAX_FRAMES {
+        return;
+    }
+    match raw {
+        Value::String(s) => {
+            for line in s.lines() {
+                if out.len() >= MAX_FRAMES {
+                    break;
+                }
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    let item: String = trimmed.chars().take(200).collect();
+                    if !out.contains(&item) {
+                        out.push(item);
+                    }
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                if out.len() >= MAX_FRAMES {
+                    break;
+                }
+                if let Some(s) = item.as_str() {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() {
+                        let line: String = trimmed.chars().take(200).collect();
+                        if !out.contains(&line) {
+                            out.push(line);
+                        }
+                    }
+                } else if let Some(line) = format_stack_frame_obj(item)
+                    && !out.contains(&line)
+                {
+                    out.push(line);
+                }
+            }
+        }
+        Value::Object(map) => {
+            if let Some(frames) = map.get("frames").and_then(Value::as_array) {
+                // Sentry stacktrace frames are oldest->newest; reverse to inner/callsite first.
+                for item in frames.iter().rev() {
+                    if out.len() >= MAX_FRAMES {
+                        break;
+                    }
+                    if let Some(line) = format_stack_frame_obj(item)
+                        && !out.contains(&line)
+                    {
+                        out.push(line);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn format_stack_frame_obj(v: &Value) -> Option<String> {
+    let file = v
+        .get("filename")
+        .or_else(|| v.get("abs_path"))
+        .or_else(|| v.get("file"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())?;
+    let mut out = file.trim().to_owned();
+    if let Some(line) = v
+        .get("lineno")
+        .or_else(|| v.get("line"))
+        .and_then(Value::as_u64)
+    {
+        out.push(':');
+        out.push_str(&line.to_string());
+    }
+    if let Some(func) = v
+        .get("function")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        out.push_str(" in ");
+        out.push_str(func.trim());
+    }
+    Some(out.chars().take(200).collect())
+}
+
+pub fn extract_call_stack_from_value(data: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(v) = data.get("call_stack") {
+        push_call_stack_value(v, &mut out);
+    }
+    if out.is_empty()
+        && let Some(v) = data.get("code.stacktrace")
+    {
+        push_call_stack_value(v, &mut out);
+    }
+    if out.is_empty()
+        && let Some(v) = data.get("stacktrace")
+    {
+        push_call_stack_value(v, &mut out);
+    }
+    if out.is_empty() {
+        let file = data
+            .get("code.filepath")
+            .or_else(|| data.get("filepath"))
+            .and_then(|v| v.get("value").unwrap_or(v).as_str())
+            .filter(|s| !s.trim().is_empty());
+        if let Some(file) = file {
+            let mut single = file.trim().to_owned();
+            if let Some(line) = data
+                .get("code.lineno")
+                .or_else(|| data.get("lineno"))
+                .and_then(|v| v.get("value").unwrap_or(v).as_u64())
+            {
+                single.push(':');
+                single.push_str(&line.to_string());
+            }
+            if let Some(func) = data
+                .get("code.function")
+                .or_else(|| data.get("function"))
+                .and_then(|v| v.get("value").unwrap_or(v).as_str())
+                .filter(|s| !s.trim().is_empty())
+            {
+                single.push_str(" in ");
+                single.push_str(func.trim());
+            }
+            out.push(single.chars().take(200).collect());
+        }
+    }
+    out
+}
+
+fn extract_span_call_stack(data: &RawSpanData) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(raw) = &data.call_stack {
+        push_call_stack_value(raw, &mut out);
+    }
+    if out.is_empty()
+        && let Some(st) = &data.code_stacktrace
+    {
+        for line in st.lines().take(16) {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                out.push(trimmed.chars().take(200).collect());
+            }
+        }
+    }
+    if out.is_empty()
+        && let Some(st) = &data.stacktrace
+    {
+        push_call_stack_value(st, &mut out);
+    }
+    if out.is_empty()
+        && let Some(src) = extract_source_location(data)
+    {
+        out.push(src);
+    }
+    out
+}
+
 fn normalize_hex_id(raw: &str) -> String {
     raw.chars()
         .filter(|c| c.is_ascii_hexdigit())
@@ -1259,6 +1460,7 @@ fn normalize_hex_id(raw: &str) -> String {
 struct SqlAccum {
     sample_sql: String,
     source_location: Option<String>,
+    call_stack: Vec<String>,
     exec_count: u64,
     sum_duration_us: u64,
 }
@@ -1630,6 +1832,10 @@ struct RawSpanData {
     code_lineno: Option<u64>,
     #[serde(rename = "code.function")]
     code_function: Option<String>,
+    #[serde(rename = "code.stacktrace")]
+    code_stacktrace: Option<String>,
+    call_stack: Option<Value>,
+    stacktrace: Option<Value>,
     #[serde(rename = "db.query.text")]
     db_query_text: Option<String>,
     #[serde(rename = "db.statement")]
@@ -1875,5 +2081,42 @@ mod tests {
         let b_txs = extract_span_v2_transactions(browser_single.as_bytes(), &json!({})).unwrap();
         assert_eq!(b_txs[0].platform, "javascript");
         assert_eq!(b_txs[0].op, "pageload");
+    }
+
+    #[test]
+    fn extracts_multi_frame_call_stack_from_sql_spans() {
+        let tx = json!({
+            "event_id": "a73646571773420fa4932148737b6789",
+            "type": "transaction",
+            "platform": "ruby",
+            "transaction": "OrdersController#show",
+            "start_timestamp": 1764974880.000,
+            "timestamp": 1764974880.050,
+            "spans": [
+                {
+                    "op": "db.sql.active_record",
+                    "description": "SELECT \"products\".* FROM \"products\" WHERE \"id\" = 1",
+                    "start_timestamp": 1764974880.010,
+                    "timestamp": 1764974880.020,
+                    "data": {
+                        "code.stacktrace": "app/services/catalog_pricing_service.rb:12 in line_item_payload\napp/presenters/order_summary_presenter.rb:14 in present\napp.rb:166 in show"
+                    }
+                }
+            ]
+        });
+        let extracted = extract_transaction(tx.to_string().as_bytes(), &json!({})).unwrap();
+        assert_eq!(extracted.sql_groups.len(), 1);
+        assert_eq!(
+            extracted.sql_groups[0].call_stack,
+            vec![
+                "app/services/catalog_pricing_service.rb:12 in line_item_payload",
+                "app/presenters/order_summary_presenter.rb:14 in present",
+                "app.rb:166 in show",
+            ]
+        );
+        assert_eq!(
+            extracted.sql_groups[0].source_location.as_deref(),
+            Some("app/services/catalog_pricing_service.rb:12 in line_item_payload")
+        );
     }
 }

@@ -252,7 +252,7 @@ impl Backend {
                 Ok(json!({
                     "mode": "local",
                     "data_dir": data_dir,
-                    "schema_version": 5,
+                    "schema_version": 6,
                     "queue": queue,
                     "projects": projects,
                 }))

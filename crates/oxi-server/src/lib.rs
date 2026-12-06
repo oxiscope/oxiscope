@@ -181,14 +181,7 @@ pub fn router(app: App) -> Router {
                     HeaderName::from_static("x-sentry-rate-limits"),
                 ]),
         );
-    Router::new()
-        .merge(ingest)
-        .route("/", get(|| async { Json(json!({"name":"oxiscope","status":"apm+errors+otlp","project_id":1,"ui":"/ui","capabilities":"/api/v1/capabilities"})) }))
-        .route("/ui", get(|| async { Html(include_str!("ui.html")) }))
-        .route("/ui/", get(|| async { Html(include_str!("ui.html")) }))
-        .route("/health/live", get(|| async { Json(json!({"status":"ok"})) }))
-        .route("/health/ready", get(ready))
-        .route("/api/v1/capabilities", get(|| async { Json(json!({"schema_version":5,"signals":["errors","transactions","sessions","check_ins","client_reports","logs","otlp_traces","otlp_logs"],"projects":"multi","tunnel":"/api/tunnel","otlp":"/v1/traces","otlp_logs":"/v1/logs","diagnose":"/api/v1/diagnose","mcp":"stdio","ui":"/ui","max_event_bytes":oxi_ingest::MAX_EVENT,"max_transaction_bytes":oxi_ingest::MAX_TRANSACTION,"unsupported":["source_maps","replay","profiles","attachments"],"durability":"SQLite inbox WAL synchronous=FULL for errors; sharded 1m rollups + Zstd exemplars for APM & logs","ingest_receipt":"durable_queue","queue_status":"/api/v1/queue"})) }))
+    let read_api = Router::new()
         .route("/api/v1/queue", get(queue))
         .route("/api/v1/diagnose", get(diagnose))
         .route("/api/v1/projects", get(list_projects).post(create_project))
@@ -208,11 +201,77 @@ pub fn router(app: App) -> Router {
         .route("/api/v1/apm/flush", post(apm_flush))
         .route("/api/v1/releases", get(releases))
         .route("/api/v1/monitors", get(monitors))
+        .layer(
+            CorsLayer::new()
+                .allow_origin(Any)
+                .allow_methods([Method::GET, Method::POST, Method::PATCH, Method::OPTIONS])
+                .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE]),
+        );
+
+    Router::new()
+        .merge(ingest)
+        .merge(read_api)
+        .route("/", get(|| async { Json(json!({"name":"oxiscope","status":"apm+errors+otlp","project_id":1,"ui":"/ui","capabilities":"/api/v1/capabilities"})) }))
+        .route("/ui", get(serve_ui_index))
+        .route("/ui/", get(serve_ui_index))
+        .route("/ui/{*path}", get(serve_ui_asset))
+        .route("/health/live", get(|| async { Json(json!({"status":"ok"})) }))
+        .route("/health/ready", get(ready))
+        .route("/api/v1/capabilities", get(|| async { Json(json!({"schema_version":6,"signals":["errors","transactions","profiles","sessions","check_ins","client_reports","logs","otlp_traces","otlp_logs"],"projects":"multi","tunnel":"/api/tunnel","otlp":"/v1/traces","otlp_logs":"/v1/logs","diagnose":"/api/v1/diagnose","mcp":"stdio","ui":"/ui","max_event_bytes":oxi_ingest::MAX_EVENT,"max_transaction_bytes":oxi_ingest::MAX_TRANSACTION,"unsupported":["source_maps","replay","attachments"],"durability":"SQLite inbox WAL synchronous=FULL for errors; sharded 1m rollups + Zstd exemplars for APM & logs","ingest_receipt":"durable_queue","queue_status":"/api/v1/queue"})) }))
         .layer(DefaultBodyLimit::max(oxi_ingest::MAX_BODY))
         .layer(TimeoutLayer::with_status_code(StatusCode::REQUEST_TIMEOUT, Duration::from_secs(15)))
         .layer(middleware::from_fn_with_state(app.clone(), capacity))
         .layer(middleware::from_fn(error_contract))
         .with_state(app)
+}
+
+async fn serve_ui_index(State(app): State<App>) -> Response {
+    if let Some(dir) = app.apm_config.ui_dir.as_ref()
+        && let Ok(bytes) = tokio::fs::read(dir.join("index.html")).await
+    {
+        return (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+            bytes,
+        )
+            .into_response();
+    }
+    Html(include_str!("ui.html")).into_response()
+}
+
+async fn serve_ui_asset(State(app): State<App>, Path(path): Path<String>) -> Response {
+    let Some(dir) = app.apm_config.ui_dir.as_ref() else {
+        return ApiError(StatusCode::NOT_FOUND, "ui asset not found").into_response();
+    };
+    let clean = path.trim_start_matches('/');
+    if clean.is_empty() || clean.contains('\\') || clean.contains('\0') {
+        return ApiError(StatusCode::BAD_REQUEST, "invalid ui asset path").into_response();
+    }
+    let rel = std::path::Path::new(clean);
+    if rel
+        .components()
+        .any(|c| !matches!(c, std::path::Component::Normal(_)))
+    {
+        return ApiError(StatusCode::BAD_REQUEST, "invalid ui asset path").into_response();
+    }
+    let target = dir.join(rel);
+    let Ok(bytes) = tokio::fs::read(&target).await else {
+        return ApiError(StatusCode::NOT_FOUND, "ui asset not found").into_response();
+    };
+    let mime = match rel.extension().and_then(|e| e.to_str()).unwrap_or("") {
+        "html" => "text/html; charset=utf-8",
+        "js" | "mjs" => "application/javascript; charset=utf-8",
+        "wasm" => "application/wasm",
+        "css" => "text/css; charset=utf-8",
+        "json" | "webmanifest" => "application/json; charset=utf-8",
+        "png" => "image/png",
+        "svg" => "image/svg+xml",
+        "ico" => "image/x-icon",
+        "ttf" => "font/ttf",
+        "woff2" => "font/woff2",
+        _ => "application/octet-stream",
+    };
+    (StatusCode::OK, [(header::CONTENT_TYPE, mime)], bytes).into_response()
 }
 
 // Normalize framework rejections as well as application errors. Keep status and
@@ -278,7 +337,11 @@ async fn error_contract(request: Request, next: Next) -> Response {
 }
 
 async fn capacity(State(app): State<App>, request: Request, next: Next) -> Response {
-    let slots = if is_ingest_path(request.uri().path()) {
+    let path = request.uri().path();
+    if path == "/ui" || path.starts_with("/ui/") {
+        return next.run(request).await;
+    }
+    let slots = if is_ingest_path(path) {
         &app.slots
     } else {
         &app.control_slots
@@ -461,13 +524,19 @@ async fn process_decoded_envelope(
     }
 
     let tx_count = decoded.transactions.len();
+    let prof_count = decoded.profiles.len();
     let sess_count = decoded.sessions.len();
     let ci_count = decoded.check_ins.len();
     let log_count = decoded.logs.len();
-    if (tx_count > 0 || sess_count > 0 || ci_count > 0 || !decoded.client_reports.is_empty())
+    if (tx_count > 0
+        || prof_count > 0
+        || sess_count > 0
+        || ci_count > 0
+        || !decoded.client_reports.is_empty())
         && let Err(apm::ApmOverload) = app.apm.record_telemetry(
             project_id,
             decoded.transactions,
+            decoded.profiles,
             decoded.sessions,
             decoded.check_ins,
             decoded.client_reports,
@@ -487,6 +556,7 @@ async fn process_decoded_envelope(
         "duplicates": duplicates,
         "event_ids": event_ids,
         "transactions_accepted": tx_count,
+        "profiles_accepted": prof_count,
         "sessions_accepted": sess_count,
         "check_ins_accepted": ci_count,
         "logs_accepted": log_count,
@@ -799,9 +869,14 @@ async fn ingest_otlp_traces(
     }
 
     if !decoded.transactions.is_empty()
-        && let Err(apm::ApmOverload) =
-            app.apm
-                .record_telemetry(project_id, decoded.transactions, vec![], vec![], vec![])
+        && let Err(apm::ApmOverload) = app.apm.record_telemetry(
+            project_id,
+            decoded.transactions,
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+        )
     {
         return rate_limited_transactions_response();
     }

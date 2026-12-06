@@ -86,6 +86,7 @@ fn seed_rich_store(dir: &Path) -> (String, String, String) {
                 bucket_minute: minute,
                 sample_sql: "SELECT * FROM line_items WHERE order_id = ?".into(),
                 source_location: Some("app/models/order.rb:19".into()),
+                call_stack_json: None,
                 exec_count: 20,
                 tx_count: 2,
                 n_plus_one_tx_count: 2,
@@ -220,7 +221,7 @@ async fn spawn_store_http_adapter(
                 } else {
                     let mut guard = st.lock().unwrap();
                     match (method, path) {
-                        ("GET", "/api/v1/capabilities") => ("200 OK", json!({"schema_version":5})),
+                        ("GET", "/api/v1/capabilities") => ("200 OK", json!({"schema_version":6})),
                         ("GET", "/api/v1/queue") => ("200 OK", guard.queue_stats().unwrap()),
                         ("GET", "/api/v1/projects") => {
                             ("200 OK", json!({"items": guard.projects().unwrap()}))

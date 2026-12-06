@@ -169,10 +169,10 @@ impl Store {
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA cache_size=-4096;")?;
         let version: u32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if version > 5 {
+        if version > 6 {
             bail!("database schema is newer than this binary");
         }
-        if version < 5 {
+        if version < 6 {
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             tx.execute_batch("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS issues (
@@ -232,6 +232,7 @@ impl Store {
                 bucket_minute INTEGER NOT NULL,
                 sample_sql TEXT NOT NULL,
                 source_location TEXT,
+                call_stack_json TEXT,
                 exec_count INTEGER NOT NULL,
                 tx_count INTEGER NOT NULL,
                 n_plus_one_tx_count INTEGER NOT NULL,
@@ -261,6 +262,23 @@ impl Store {
                 payload_zstd BLOB NOT NULL);
             CREATE INDEX IF NOT EXISTS apm_traces_lookup ON apm_traces(project_id, transaction_name, timestamp_ms DESC);
             CREATE INDEX IF NOT EXISTS apm_traces_trace_id ON apm_traces(trace_id) WHERE trace_id IS NOT NULL;
+            CREATE TABLE IF NOT EXISTS apm_profiles (
+                profile_id TEXT PRIMARY KEY,
+                project_id INTEGER NOT NULL,
+                transaction_id TEXT,
+                trace_id TEXT,
+                transaction_name TEXT NOT NULL,
+                environment TEXT NOT NULL,
+                release_name TEXT,
+                platform TEXT NOT NULL DEFAULT 'unknown',
+                timestamp_ms INTEGER NOT NULL,
+                duration_us INTEGER NOT NULL,
+                sample_count INTEGER NOT NULL,
+                top_function TEXT,
+                payload_zstd BLOB NOT NULL);
+            CREATE INDEX IF NOT EXISTS apm_profiles_lookup ON apm_profiles(project_id, transaction_name, timestamp_ms DESC);
+            CREATE INDEX IF NOT EXISTS apm_profiles_tx_id ON apm_profiles(transaction_id) WHERE transaction_id IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS apm_profiles_trace_id ON apm_profiles(trace_id) WHERE trace_id IS NOT NULL;
             CREATE TABLE IF NOT EXISTS client_reports_1m (
                 project_id INTEGER NOT NULL,
                 bucket_minute INTEGER NOT NULL,
@@ -364,12 +382,13 @@ impl Store {
                 "platform",
                 "TEXT NOT NULL DEFAULT 'unknown'",
             )?;
+            ensure_column(&tx, "apm_sql_rollups_1m", "call_stack_json", "TEXT")?;
             rename_column_if_exists(&tx, "apm_rollups_1m", "sum_ruby_us", "sum_app_us")?;
             rename_column_if_exists(&tx, "apm_traces", "ruby_us", "app_us")?;
             tx.execute_batch(
             "CREATE INDEX IF NOT EXISTS events_trace ON events(trace_id) WHERE trace_id IS NOT NULL;
              CREATE INDEX IF NOT EXISTS issues_filter ON issues(project_id, status, category, last_seen DESC);
-             PRAGMA user_version=5;",
+             PRAGMA user_version=6;",
         )?;
             for key in ["ingest_key", "api_token"] {
                 let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
@@ -1559,7 +1578,7 @@ mod inbox_tests {
                 .conn
                 .query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
                 .unwrap(),
-            5
+            6
         );
     }
 
@@ -1690,10 +1709,70 @@ mod apm_tests {
         let raw_tx = json!({
             "event_id": tx_event_id,
             "transaction": "OrdersController#show",
-            "spans": []
+            "start_timestamp": 1764974880.0,
+            "timestamp": 1764974880.120,
+            "contexts": {"trace": {"trace_id": trace_id, "span_id": "1111222233334444", "op": "http.server"}},
+            "spans": [
+                {
+                    "span_id": "cccc000000000001",
+                    "parent_span_id": "1111222233334444",
+                    "op": "view.process_action.action_controller",
+                    "description": "OrdersController#show",
+                    "start_timestamp": 1764974880.005,
+                    "timestamp": 1764974880.115
+                },
+                {
+                    "span_id": "aaaa000000000001",
+                    "parent_span_id": "cccc000000000001",
+                    "op": "db.sql.active_record",
+                    "description": "SELECT * FROM products WHERE id = 1",
+                    "start_timestamp": 1764974880.010,
+                    "timestamp": 1764974880.015,
+                    "data": {"code.stacktrace": "app/services/catalog_pricing_service.rb:12 in line_item_payload\napp/controllers/orders_controller.rb:14 in show"}
+                },
+                {
+                    "span_id": "aaaa000000000002",
+                    "parent_span_id": "cccc000000000001",
+                    "op": "db.sql.active_record",
+                    "description": "SELECT * FROM products WHERE id = 2",
+                    "start_timestamp": 1764974880.016,
+                    "timestamp": 1764974880.021,
+                    "data": {"code.stacktrace": "app/services/catalog_pricing_service.rb:12 in line_item_payload\napp/controllers/orders_controller.rb:14 in show"}
+                }
+            ]
         })
         .to_string();
         let payload_zstd = zstd::bulk::compress(raw_tx.as_bytes(), 1).unwrap();
+        let prof_payload = json!({
+            "profile_id": "p73646571773420fa4932148737b6789",
+            "transaction_id": tx_event_id,
+            "trace_id": trace_id,
+            "transaction": "OrdersController#show",
+            "platform": "ruby",
+            "sample_count": 4,
+            "duration_ms": 40.0,
+            "in_app_sample_pct": 100.0,
+            "top_function": "CatalogPricingService#line_item_payload",
+            "top_functions": [
+                {
+                    "function": "CatalogPricingService#line_item_payload",
+                    "filename": "app/services/catalog_pricing_service.rb",
+                    "lineno": 12,
+                    "in_app": true,
+                    "self_samples": 3,
+                    "total_samples": 4,
+                    "self_pct": 75.0,
+                    "total_pct": 100.0,
+                    "self_ms": 30.0,
+                    "total_ms": 40.0
+                }
+            ],
+            "frames": [{"function": "CatalogPricingService#line_item_payload", "filename": "app/services/catalog_pricing_service.rb", "lineno": 12, "in_app": true}],
+            "stacks": [[0]],
+            "samples": [{"stack_id": 0, "elapsed_us": 10000, "thread_id": "0"}]
+        })
+        .to_string();
+        let profile_zstd = zstd::bulk::compress(prof_payload.as_bytes(), 1).unwrap();
 
         let batch = ApmFlushBatch {
             rollups: vec![ApmRollupDelta {
@@ -1723,6 +1802,13 @@ mod apm_tests {
                 bucket_minute,
                 sample_sql: "SELECT * FROM products WHERE id = ?".into(),
                 source_location: Some("app/controllers/orders_controller.rb:14".into()),
+                call_stack_json: Some(
+                    json!([
+                        "app/services/catalog_pricing_service.rb:12 in line_item_payload",
+                        "app/controllers/orders_controller.rb:14 in show"
+                    ])
+                    .to_string(),
+                ),
                 exec_count: 15,
                 tx_count: 2,
                 n_plus_one_tx_count: 1,
@@ -1749,6 +1835,21 @@ mod apm_tests {
                 has_n_plus_one: true,
                 sample_reason: "error".into(),
                 payload_zstd,
+            }],
+            profiles: vec![ApmProfileRecord {
+                profile_id: "p73646571773420fa4932148737b6789".into(),
+                project_id: 2,
+                transaction_id: Some(tx_event_id.into()),
+                trace_id: Some(trace_id.into()),
+                transaction_name: "OrdersController#show".into(),
+                environment: "production".into(),
+                release_name: Some("shop@1.0".into()),
+                platform: "ruby".into(),
+                timestamp_ms: now_ms,
+                duration_us: 40_000,
+                sample_count: 4,
+                top_function: Some("CatalogPricingService#line_item_payload".into()),
+                payload_zstd: profile_zstd,
             }],
             client_reports: vec![ClientReportDelta {
                 project_id: 2,
@@ -1783,6 +1884,7 @@ mod apm_tests {
         };
         let stats = store.flush_apm_batch(&batch).unwrap();
         assert_eq!(stats.rollups_written, 1);
+        assert_eq!(stats.profiles_written, 1);
         assert_eq!(stats.sessions_written, 1);
         assert_eq!(stats.check_ins_written, 1);
         assert_eq!(stats.alerts.len(), 1);
@@ -1850,17 +1952,36 @@ mod apm_tests {
             .unwrap();
         assert_eq!(detail["count"], 4);
         assert_eq!(detail["sql_queries"][0]["is_n_plus_one"], true);
+        assert_eq!(
+            detail["sql_queries"][0]["call_stack"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
         assert_eq!(detail["traces"].as_array().unwrap().len(), 1);
+        assert_eq!(detail["traces"][0]["has_profile"], true);
+        assert_eq!(
+            detail["top_functions"][0]["function"],
+            "CatalogPricingService#line_item_payload"
+        );
 
         let n1 = store
             .apm_n_plus_one(2, None, now_ms - 60_000, now_ms + 60_000, 10)
             .unwrap();
         assert_eq!(n1["items"][0]["n_plus_one_tx_count"], 2);
+        assert_eq!(n1["items"][0]["call_stack"].as_array().unwrap().len(), 2);
 
         let trace = store.apm_trace(trace_id).unwrap().unwrap();
         assert_eq!(trace["event_id"], tx_event_id);
         assert_eq!(trace["linked_errors"].as_array().unwrap().len(), 1);
         assert_eq!(trace["linked_errors"][0]["title"], "Checkout failed");
+        assert!(trace["event_sequence"].as_array().unwrap().len() >= 2);
+        assert_eq!(trace["event_sequence"][1]["count"], 2);
+        assert_eq!(
+            trace["profile"]["top_function"],
+            "CatalogPricingService#line_item_payload"
+        );
 
         let rel = store
             .release_health(2, Some("production"), now_ms - 60_000, now_ms + 60_000, 10)

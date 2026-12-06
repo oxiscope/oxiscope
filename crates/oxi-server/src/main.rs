@@ -47,6 +47,9 @@ struct ServeOptions {
     /// Optional webhook URL for issue.created and issue.regression JSON alerts (Slack/Discord/custom).
     #[arg(long, env = "OXISCOPE_ALERT_WEBHOOK_URL")]
     alert_webhook_url: Option<String>,
+    /// Optional packaged NSH Web bundle directory served under `/ui/`.
+    #[arg(long, env = "OXISCOPE_UI_DIR")]
+    ui_dir: Option<std::path::PathBuf>,
 }
 
 #[derive(Subcommand)]
@@ -118,6 +121,14 @@ async fn run_serve(global: GlobalArgs, options: ServeOptions) -> anyhow::Result<
                 decode_slots: options.decode_slots as usize,
                 forward_errors_dsn: options.forward_errors_dsn,
                 alert_webhook_url: options.alert_webhook_url,
+                ui_dir: options.ui_dir.or_else(|| {
+                    let default_ui =
+                        std::path::PathBuf::from("apps/oxiscope-app/.nsh/out/Oxiscope");
+                    default_ui
+                        .join("index.html")
+                        .is_file()
+                        .then_some(default_ui)
+                }),
                 ..Default::default()
             },
         )?),

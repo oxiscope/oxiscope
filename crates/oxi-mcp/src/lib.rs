@@ -545,6 +545,7 @@ mod tests {
                     bucket_minute: minute,
                     sample_sql: "SELECT * FROM items WHERE id = ?".into(),
                     source_location: Some("app/controllers/orders_controller.rb:8".into()),
+                    call_stack_json: None,
                     exec_count: 10,
                     tx_count: 1,
                     n_plus_one_tx_count: 1,

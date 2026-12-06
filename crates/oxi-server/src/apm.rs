@@ -5,17 +5,19 @@ use dashmap::DashMap;
 use oxi_catalog::{
     IssueAlert, Store,
     apm::{
-        ApmFlushBatch, ApmFlushStats, ApmRollupDelta, ApmSqlRollupDelta, ApmTraceRecord,
-        CheckInRecord, ClientReportDelta, SessionRollupDelta,
+        ApmFlushBatch, ApmFlushStats, ApmProfileRecord, ApmRollupDelta, ApmSqlRollupDelta,
+        ApmTraceRecord, CheckInRecord, ClientReportDelta, SessionRollupDelta,
     },
     logs::{LogEntry, LogRollupDelta},
 };
 use oxi_ingest::{
     apm::{ClientReport, ExtractedCheckIn, ExtractedTransaction, LatencyHistogram, SessionBucket},
     logs::ExtractedLog,
+    profile::ExtractedProfile,
 };
 use serde_json::{Value, json};
 use std::{
+    collections::HashSet,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -37,6 +39,7 @@ pub struct ApmConfig {
     pub forward_errors_dsn: Option<String>,
     pub alert_webhook_url: Option<String>,
     pub max_logs_per_sec: usize,
+    pub ui_dir: Option<std::path::PathBuf>,
 }
 
 impl Default for ApmConfig {
@@ -52,6 +55,7 @@ impl Default for ApmConfig {
             forward_errors_dsn: None,
             alert_webhook_url: None,
             max_logs_per_sec: 2000,
+            ui_dir: None,
         }
     }
 }
@@ -158,6 +162,7 @@ struct SqlRollupKey {
 struct SqlRollupAcc {
     sample_sql: String,
     source_location: Option<String>,
+    call_stack_json: Option<String>,
     exec_count: u64,
     tx_count: u64,
     n_plus_one_tx_count: u64,
@@ -204,6 +209,7 @@ struct SharedState {
     log_rollups: DashMap<LogRollupKey, LogRollupAcc>,
     check_ins: Mutex<Vec<CheckInRecord>>,
     traces: Mutex<Vec<ApmTraceRecord>>,
+    profiles: Mutex<Vec<ApmProfileRecord>>,
     logs: Mutex<Vec<LogEntry>>,
     sample_seq: AtomicU64,
     exemplar_window: AtomicU64,
@@ -260,6 +266,7 @@ impl ApmAggregator {
             log_rollups: DashMap::with_shard_amount(32),
             check_ins: Mutex::new(Vec::with_capacity(64)),
             traces: Mutex::new(Vec::with_capacity(64)),
+            profiles: Mutex::new(Vec::with_capacity(64)),
             logs: Mutex::new(Vec::with_capacity(128)),
             sample_seq: AtomicU64::new(0),
             exemplar_window: AtomicU64::new(0),
@@ -327,14 +334,56 @@ impl ApmAggregator {
         &self,
         project_id: i64,
         transactions: Vec<ExtractedTransaction>,
+        profiles: Vec<ExtractedProfile>,
         sessions: Vec<SessionBucket>,
         check_ins: Vec<ExtractedCheckIn>,
         client_reports: Vec<ClientReport>,
     ) -> Result<(), ApmOverload> {
         let shared = &self.0.shared;
         let hard_cap = shared.config.max_active_endpoints.saturating_mul(4);
-        if !transactions.is_empty() && shared.rollups.len() >= hard_cap {
+        if (!transactions.is_empty() || !profiles.is_empty()) && shared.rollups.len() >= hard_cap {
             return Err(ApmOverload);
+        }
+
+        let mut profiled_tx_ids: HashSet<String> = HashSet::new();
+        let mut profiled_trace_ids: HashSet<String> = HashSet::new();
+        if !profiles.is_empty() {
+            let mut buffered_profiles = Vec::with_capacity(profiles.len());
+            for prof in profiles {
+                if let Some(tid) = prof.transaction_id.as_ref() {
+                    profiled_tx_ids.insert(tid.clone());
+                }
+                if let Some(trid) = prof.trace_id.as_ref() {
+                    profiled_trace_ids.insert(trid.clone());
+                }
+                if let Ok(payload_zstd) = zstd::bulk::compress(&prof.compact_payload, 1) {
+                    buffered_profiles.push(ApmProfileRecord {
+                        profile_id: prof.profile_id,
+                        project_id,
+                        transaction_id: prof.transaction_id,
+                        trace_id: prof.trace_id,
+                        transaction_name: prof.transaction_name,
+                        environment: prof.environment,
+                        release_name: prof.release_name,
+                        platform: prof.platform,
+                        timestamp_ms: prof.timestamp_ms,
+                        duration_us: prof.duration_us,
+                        sample_count: prof.sample_count,
+                        top_function: prof.top_function,
+                        payload_zstd,
+                    });
+                }
+            }
+            if !buffered_profiles.is_empty()
+                && let Ok(mut guard) = shared.profiles.lock()
+            {
+                for rec in buffered_profiles {
+                    if guard.len() >= 256 {
+                        break;
+                    }
+                    guard.push(rec);
+                }
+            }
         }
 
         let fallback_minute = now_millis().div_euclid(60_000);
@@ -442,6 +491,9 @@ impl ApmAggregator {
                         sql_fingerprint: sql.fingerprint.clone(),
                         bucket_minute,
                     };
+                    let call_stack_json = (!sql.call_stack.is_empty())
+                        .then(|| serde_json::to_string(&sql.call_stack).ok())
+                        .flatten();
                     let mut entry =
                         shared
                             .sql_rollups
@@ -449,6 +501,7 @@ impl ApmAggregator {
                             .or_insert_with(|| SqlRollupAcc {
                                 sample_sql: sql.sample_sql.clone(),
                                 source_location: sql.source_location.clone(),
+                                call_stack_json: call_stack_json.clone(),
                                 exec_count: 0,
                                 tx_count: 0,
                                 n_plus_one_tx_count: 0,
@@ -464,10 +517,23 @@ impl ApmAggregator {
                     if entry.source_location.is_none() && sql.source_location.is_some() {
                         entry.source_location = sql.source_location.clone();
                     }
+                    if sql.call_stack.len() > 1
+                        && entry.call_stack_json.as_deref().is_none_or(|prev| {
+                            prev.len() < call_stack_json.as_deref().map_or(0, str::len)
+                        })
+                    {
+                        entry.call_stack_json = call_stack_json;
+                    }
                 }
             }
 
-            if let Some(reason) = choose_sample_reason(shared, &tx)
+            let is_profiled = profiled_tx_ids.contains(&tx.event_id)
+                || tx
+                    .trace_id
+                    .as_deref()
+                    .is_some_and(|id| profiled_trace_ids.contains(id));
+
+            if let Some(reason) = choose_sample_reason(shared, &tx, is_profiled)
                 && let Ok(payload_zstd) = zstd::bulk::compress(&tx.raw_payload, 1)
                 && let Ok(mut guard) = shared.traces.lock()
                 && guard.len() < 512
@@ -590,11 +656,17 @@ fn take_per_sec_slot(window: &AtomicU64, cap: u32) -> bool {
     }
 }
 
-fn choose_sample_reason(shared: &SharedState, tx: &ExtractedTransaction) -> Option<&'static str> {
+fn choose_sample_reason(
+    shared: &SharedState,
+    tx: &ExtractedTransaction,
+    is_profiled: bool,
+) -> Option<&'static str> {
     let reason = if tx.is_error {
         "error"
     } else if tx.has_n_plus_one {
         "n_plus_one"
+    } else if is_profiled {
+        "profiled"
     } else if tx.duration_us >= 250_000 {
         "slow"
     } else if (shared.sample_seq.fetch_add(1, Ordering::Relaxed) & 63) == 0 {
@@ -605,6 +677,8 @@ fn choose_sample_reason(shared: &SharedState, tx: &ExtractedTransaction) -> Opti
 
     let limit = if tx.is_error {
         (shared.config.max_exemplars_per_sec * 2) as u32
+    } else if is_profiled {
+        (shared.config.max_exemplars_per_sec * 4) as u32
     } else {
         shared.config.max_exemplars_per_sec as u32
     };
@@ -654,6 +728,7 @@ fn flush_once(store: &mut Store, shared: &SharedState) -> anyhow::Result<ApmFlus
                 bucket_minute: key.bucket_minute,
                 sample_sql: acc.sample_sql,
                 source_location: acc.source_location,
+                call_stack_json: acc.call_stack_json,
                 exec_count: acc.exec_count,
                 tx_count: acc.tx_count,
                 n_plus_one_tx_count: acc.n_plus_one_tx_count,
@@ -705,6 +780,12 @@ fn flush_once(store: &mut Store, shared: &SharedState) -> anyhow::Result<ApmFlus
         && !guard.is_empty()
     {
         batch.traces = std::mem::take(&mut *guard);
+    }
+
+    if let Ok(mut guard) = shared.profiles.lock()
+        && !guard.is_empty()
+    {
+        batch.profiles = std::mem::take(&mut *guard);
     }
 
     let log_keys: Vec<LogRollupKey> = shared.log_rollups.iter().map(|r| r.key().clone()).collect();
