@@ -1,0 +1,360 @@
+# frozen_string_literal: true
+
+require "json"
+require "net/http"
+require "socket"
+require "tempfile"
+require "tmpdir"
+require "uri"
+require "open3"
+
+ROOT = File.expand_path("../..", __dir__)
+OXISCOPE_BIN = ENV["OXISCOPE_BIN"] || begin
+  rel = File.join(ROOT, "target/release/oxiscope")
+  dbg = File.join(ROOT, "target/debug/oxiscope")
+  if File.exist?(dbg) && (!File.exist?(rel) || File.mtime(dbg) >= File.mtime(rel))
+    dbg
+  else
+    rel
+  end
+end
+
+abort("oxiscope binary not found at #{OXISCOPE_BIN}; build with cargo build -p oxi-server") unless File.exist?(OXISCOPE_BIN)
+
+def free_port
+  s = TCPServer.new("127.0.0.1", 0)
+  port = s.addr[1]
+  s.close
+  port
+end
+
+def http_json(method, url, token: nil, body: nil)
+  uri = URI.parse(url)
+  http = Net::HTTP.new(uri.host, uri.port)
+  req = case method
+        when :get then Net::HTTP::Get.new(uri.request_uri)
+        when :post then Net::HTTP::Post.new(uri.request_uri)
+        when :patch then Net::HTTP::Patch.new(uri.request_uri)
+        else raise "unsupported method #{method}"
+        end
+  req["Authorization"] = "Bearer #{token}" if token
+  if body
+    req["Content-Type"] = "application/json"
+    req.body = JSON.generate(body)
+  end
+  res = http.request(req)
+  raise "HTTP #{res.code} for #{method} #{url}: #{res.body}" unless res.is_a?(Net::HTTPSuccess)
+  JSON.parse(res.body)
+end
+
+def find_redis_server
+  %w[redis-server /opt/homebrew/bin/redis-server /usr/local/bin/redis-server /usr/bin/redis-server].find do |bin|
+    system("command -v #{bin} >/dev/null 2>&1") || File.executable?(bin)
+  end
+end
+
+Dir.mktmpdir("oxiscope-rails-e2e-") do |tmpdir|
+  data_dir = File.join(tmpdir, "oxi-data")
+  rails_db = File.join(tmpdir, "rails.sqlite3")
+  wire_path = File.join(ROOT, "examples/rails-shop/golden-envelopes.ndjson")
+  File.delete(wire_path) if File.exist?(wire_path)
+
+  # Start ephemeral webhook receiver for issue.created & issue.regression notifications.
+  webhook_port = free_port
+  received_alerts = []
+  alert_mutex = Mutex.new
+  webhook_server = TCPServer.new("127.0.0.1", webhook_port)
+  webhook_running = true
+  webhook_thread = Thread.new do
+    while webhook_running
+      begin
+        sock = webhook_server.accept_nonblock
+      rescue IO::WaitReadable, Errno::EINTR
+        begin
+          IO.select([webhook_server], nil, nil, 0.05)
+        rescue IOError, Errno::EBADF
+          break
+        end
+        retry if webhook_running
+        break
+      rescue IOError, StandardError
+        break
+      end
+      Thread.new(sock) do |client|
+        headers = {}
+        while (line = client.gets) && line != "\r\n"
+          k, v = line.split(":", 2)
+          headers[k.downcase.strip] = v.strip if k && v
+        end
+        len = headers["content-length"].to_i
+        body = len > 0 ? client.read(len) : ""
+        payload = JSON.parse(body) rescue nil
+        alert_mutex.synchronize { received_alerts << payload } if payload
+        client.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+      ensure
+        client.close rescue nil
+      end
+    end
+  end
+
+  port = free_port
+  base_url = "http://127.0.0.1:#{port}"
+
+  cfg_out, status = Open3.capture2(
+    OXISCOPE_BIN, "--data-dir", data_dir, "--port", port.to_s, "--base-url", base_url, "config"
+  )
+  abort("oxiscope config failed") unless status.success?
+  cfg = JSON.parse(cfg_out)
+  api_token = cfg.fetch("api_token")
+
+  proj_out, p_status = Open3.capture2(
+    OXISCOPE_BIN, "--data-dir", data_dir, "--port", port.to_s, "--base-url", base_url,
+    "project-create", "rails-shop", "--name", "Rails Shop"
+  )
+  abort("oxiscope project-create failed") unless p_status.success?
+  proj = JSON.parse(proj_out)
+  dsn = proj.fetch("dsn")
+  project_id = proj.fetch("project").fetch("id")
+  puts "Created project #{project_id} DSN: #{dsn}"
+
+  server_log = File.join(tmpdir, "oxiscope.log")
+  server_pid = Process.spawn(
+    OXISCOPE_BIN,
+    "--data-dir", data_dir,
+    "--host", "127.0.0.1",
+    "--port", port.to_s,
+    "serve",
+    "--apm-flush-ms", "200",
+    "--alert-webhook-url", "http://127.0.0.1:#{webhook_port}/hook",
+    out: server_log, err: server_log
+  )
+
+  redis_pid = nil
+  sidekiq_capsule = nil
+
+  begin
+    ready = false
+    100.times do
+      _res, _err, st = Open3.capture3(OXISCOPE_BIN, "--host", "127.0.0.1", "--port", port.to_s, "healthcheck")
+      if st.success?
+        ready = true
+        break
+      end
+      sleep 0.05
+    end
+    abort("oxiscope server failed to become ready:\n#{File.read(server_log)}") unless ready
+
+    if (redis_bin = find_redis_server)
+      redis_port = free_port
+      redis_dir = File.join(tmpdir, "redis")
+      Dir.mkdir(redis_dir)
+      redis_log = File.join(tmpdir, "redis.log")
+      redis_pid = Process.spawn(
+        redis_bin,
+        "--port", redis_port.to_s,
+        "--bind", "127.0.0.1",
+        "--save", "",
+        "--appendonly", "no",
+        "--dir", redis_dir,
+        out: redis_log, err: redis_log
+      )
+      50.times do
+        begin
+          TCPSocket.new("127.0.0.1", redis_port).close
+          break
+        rescue Errno::ECONNREFUSED
+          sleep 0.05
+        end
+      end
+      ENV["REDIS_URL"] = "redis://127.0.0.1:#{redis_port}/0"
+      puts "Started ephemeral redis-server on 127.0.0.1:#{redis_port}"
+    end
+
+    ENV["SENTRY_DSN"] = dsn
+    ENV["RAILS_DB_PATH"] = rails_db
+    ENV["CAPTURE_WIRE_PATH"] = wire_path
+
+    require_relative "app"
+    rails_app = RailsShop.boot!(db_path: rails_db)
+    mock = Rack::MockRequest.new(rails_app)
+
+    2.times do
+      r = mock.get("/api/products")
+      abort("products failed: #{r.status} #{r.body}") unless r.status == 200
+    end
+    3.times { abort("orders/1 failed") unless mock.get("/orders/1").status == 200 }
+    abort("checkout ok failed") unless mock.post("/checkouts").status == 200
+    fail_res = mock.post("/checkouts?fail=1")
+    abort("expected 500 on checkout?fail=1, got #{fail_res.status}") unless fail_res.status == 500
+    abort("reports/heavy failed") unless mock.get("/reports/heavy").status == 200
+
+    OrderSyncJob.perform_now(1)
+
+    if redis_pid
+      sidekiq_capsule = Sidekiq.configure_embed do |sc|
+        sc.redis = { url: ENV["REDIS_URL"] }
+        sc.queues = %w[default]
+        sc.concurrency = 2
+        sc.logger = Logger.new(File::NULL)
+        sc.error_handlers << Sentry::Sidekiq::ErrorHandler.new
+        sc.server_middleware { |chain| chain.add Sentry::Sidekiq::SentryContextServerMiddleware }
+        sc.client_middleware { |chain| chain.add Sentry::Sidekiq::SentryContextClientMiddleware }
+      end
+      sidekiq_capsule.run
+
+      OrderFulfillmentWorker.perform_async(1)
+      FailingWebhookWorker.perform_async(1)
+      NightlySettlementCronWorker.perform_async
+
+      60.times do
+        break if Order.find(1).status == "fulfilled"
+        sleep 0.05
+      end
+      abort("Sidekiq OrderFulfillmentWorker did not finish") unless Order.find(1).status == "fulfilled"
+      # Give Sidekiq threads a brief beat to run FailingWebhookWorker & NightlySettlementCronWorker
+      sleep 0.4
+      sidekiq_capsule.stop
+      sidekiq_capsule = nil
+    else
+      puts "redis-server not found; exercising Sidekiq middleware inline fallback"
+      OrderFulfillmentWorker.new.perform(1)
+      NightlySettlementCronWorker.new.perform
+    end
+
+    # Closing Sentry flushes background worker events, transactions, check-ins, and session aggregates cleanly.
+    Sentry.close
+
+    # Wait for error inbox drain + flush APM metrics, traces, release health & cron monitors.
+    50.times do
+      q = http_json(:get, "#{base_url}/api/v1/queue", token: api_token)
+      break if q["pending_events"] == 0 && q["indexed_events"] >= 2
+      sleep 0.05
+    end
+    flush_stats = http_json(:post, "#{base_url}/api/v1/apm/flush", token: api_token)
+    puts "APM flush stats: #{flush_stats}"
+
+    # Verify HTTP + Sidekiq APM endpoints with OTel/Sentry standard metrics (app, platform, apdex, user_misery, impact_score)
+    endpoints = http_json(:get, "#{base_url}/api/v1/apm/endpoints?project_id=#{project_id}&limit=50", token: api_token)
+    names = endpoints.fetch("items").map { |i| i["transaction"] }
+    puts "Endpoints captured: #{names.join(', ')}"
+    %w[ProductsController#index OrdersController#show CheckoutsController#create ReportsController#heavy OrderSyncJob].each do |expected|
+      raise "Missing expected transaction #{expected}; got #{names}" unless names.include?(expected)
+    end
+    orders_ep = endpoints["items"].find { |i| i["transaction"] == "OrdersController#show" }
+    raise "Expected platform == ruby on OrdersController#show" unless orders_ep["platform"] == "ruby"
+    raise "Expected impact_score & user_misery & apdex on OrdersController#show" unless orders_ep.key?("impact_score") && orders_ep.key?("user_misery") && orders_ep.key?("apdex")
+    raise "Expected breakdown_ms.app on OrdersController#show" unless orders_ep.dig("breakdown_ms", "app").is_a?(Numeric)
+
+    job_endpoints = http_json(:get, "#{base_url}/api/v1/apm/endpoints?project_id=#{project_id}&op_class=job&limit=50", token: api_token)
+    job_names = job_endpoints.fetch("items").map { |i| i["transaction"] }
+    puts "Job endpoints (op_class=job): #{job_names.join(', ')}"
+    if redis_pid
+      raise "Expected Sidekiq::OrderFulfillmentWorker in job endpoints, got #{job_names}" unless job_names.any? { |n| n.include?("OrderFulfillmentWorker") }
+    end
+
+    orders_detail = http_json(
+      :get,
+      "#{base_url}/api/v1/apm/endpoints/detail?project_id=#{project_id}&transaction=#{URI.encode_www_form_component('OrdersController#show')}",
+      token: api_token
+    )
+    raise "Expected N+1 count >= 1 on OrdersController#show" unless orders_detail["n_plus_one_count"] >= 1
+    raise "Expected view breakdown > 0 on OrdersController#show" unless orders_detail["breakdown_ms"]["view"] > 0
+    raise "Expected db breakdown > 0 on OrdersController#show" unless orders_detail["breakdown_ms"]["db"] > 0
+
+    n1 = http_json(:get, "#{base_url}/api/v1/apm/n-plus-one?project_id=#{project_id}", token: api_token)
+    n1_top = n1.fetch("items").find { |i| i["transaction"] == "OrdersController#show" }
+    raise "Expected OrdersController#show in N+1 offenders" unless n1_top
+    puts "N+1 detected: #{n1_top['avg_calls_per_tx']}x #{n1_top['sample_sql']} @ #{n1_top['source_location']}"
+
+    # Verify Unified Issues: both error issues (CheckoutGatewayError + WebhookDeliveryError) AND performance N+1 issues!
+    err_issues = http_json(:get, "#{base_url}/api/v1/issues?project_id=#{project_id}&category=error", token: api_token)
+    checkout_issue = err_issues["items"].find { |i| i["title"].include?("CheckoutGatewayError") }
+    raise "Expected CheckoutGatewayError issue" unless checkout_issue
+    if redis_pid
+      raise "Expected Sidekiq WebhookDeliveryError issue" unless err_issues["items"].any? { |i| i["title"].include?("WebhookDeliveryError") }
+    end
+
+    perf_issues = http_json(:get, "#{base_url}/api/v1/issues?project_id=#{project_id}&category=performance", token: api_token)
+    raise "Expected automatic N+1 performance issue" if perf_issues["items"].empty?
+    puts "Unified Performance Issue: #{perf_issues['items'].first['title']} (#{perf_issues['items'].first['culprit']})"
+
+    # Verify Cron Monitors (`NightlySettlementCronWorker` check-in)
+    monitors = http_json(:get, "#{base_url}/api/v1/monitors?project_id=#{project_id}", token: api_token)
+    settlement_mon = monitors.fetch("items").find { |m| m["monitor_slug"] == "nightly-settlement" }
+    raise "Expected nightly-settlement cron monitor; got #{monitors}" unless settlement_mon && settlement_mon["last_status"] == "ok"
+    puts "Cron Monitor verified: #{settlement_mon['monitor_slug']} (#{settlement_mon['last_status']}, ok_count=#{settlement_mon['ok_count']})"
+
+    # Verify Release Health (`rails-shop@1.0.0` auto session tracking)
+    releases = http_json(:get, "#{base_url}/api/v1/releases?project_id=#{project_id}", token: api_token)
+    rel = releases.fetch("items").find { |r| r["release"] == "rails-shop@1.0.0" }
+    raise "Expected Release Health for rails-shop@1.0.0; got #{releases}" unless rel && rel["total_sessions"] >= 1
+    puts "Release Health verified: #{rel['release']} sessions=#{rel['total_sessions']} crash_free=#{rel['crash_free_rate']}"
+
+    # Verify Trace <-> Error correlation
+    heavy_detail = http_json(
+      :get,
+      "#{base_url}/api/v1/apm/endpoints/detail?project_id=#{project_id}&transaction=#{URI.encode_www_form_component('ReportsController#heavy')}",
+      token: api_token
+    )
+    heavy_trace_id = heavy_detail.fetch("traces").first.fetch("event_id")
+    heavy_trace = http_json(:get, "#{base_url}/api/v1/apm/traces/#{heavy_trace_id}", token: api_token)
+    raise "Expected >= 120 spans on ReportsController#heavy" unless heavy_trace["span_count"] >= 120
+
+    checkouts_detail = http_json(
+      :get,
+      "#{base_url}/api/v1/apm/endpoints/detail?project_id=#{project_id}&transaction=#{URI.encode_www_form_component('CheckoutsController#create')}",
+      token: api_token
+    )
+    err_trace_entry = checkouts_detail.fetch("traces").find { |t| t["sample_reason"] == "error" }
+    raise "Expected sampled error trace on CheckoutsController#create" unless err_trace_entry
+    err_trace = http_json(:get, "#{base_url}/api/v1/apm/traces/#{err_trace_entry['event_id']}", token: api_token)
+    raise "Expected linked error on failing checkout trace!" if err_trace.fetch("linked_errors").empty?
+
+    # Verify Resolve -> Reopen (Regression) -> Webhook notification!
+    patched = http_json(:patch, "#{base_url}/api/v1/issues/#{checkout_issue['id']}", token: api_token, body: { status: "resolved" })
+    raise "Expected resolved status" unless patched["status"] == "resolved"
+
+    # Re-trigger CheckoutGatewayError by re-initializing Sentry quickly in-process
+    # (or posting to local rails_app after Sentry is still open — wait: Sentry.close was called above, so send via Net::HTTP?
+    # Better: restart a lightweight Sentry client in-process or move this before Sentry.close!).
+    Sentry.init do |c|
+      c.dsn = dsn
+      c.environment = "production"
+      c.release = "rails-shop@1.0.0"
+      c.traces_sample_rate = 1.0
+      c.background_worker_threads = 1
+    end
+    fail_res2 = mock.post("/checkouts?fail=1")
+    abort("expected 500 on second checkout?fail=1") unless fail_res2.status == 500
+    Sentry.close
+
+    40.times do
+      q = http_json(:get, "#{base_url}/api/v1/queue", token: api_token)
+      break if q["pending_events"] == 0
+      sleep 0.05
+    end
+    reopened = http_json(:get, "#{base_url}/api/v1/issues/#{checkout_issue['id']}", token: api_token)
+    raise "Expected regression to reopen issue; got #{reopened}" unless reopened["status"] == "unresolved" && reopened["regression_count"] >= 1
+
+    30.times do
+      break if alert_mutex.synchronize { received_alerts.any? { |a| a["event"] == "issue.regression" } }
+      sleep 0.05
+    end
+    kinds = alert_mutex.synchronize { received_alerts.map { |a| a["event"] } }
+    raise "Expected webhook issue.created & issue.regression; got #{kinds}" unless kinds.include?("issue.created") && kinds.include?("issue.regression")
+    puts "Lifecycle & Webhooks verified: resolved -> regression (#{reopened['regression_count']}x), webhook events=#{kinds.uniq.join(',')}"
+
+    puts "ALL RAILS-SHOP + SIDEKIQ E2E ASSERTIONS PASSED!"
+  ensure
+    sidekiq_capsule&.stop rescue nil
+    if redis_pid
+      Process.kill("TERM", redis_pid) rescue nil
+      Process.wait(redis_pid) rescue nil
+    end
+    Process.kill("TERM", server_pid) rescue nil
+    Process.wait(server_pid) rescue nil
+    webhook_running = false
+    webhook_server.close rescue nil
+    webhook_thread.join(2) rescue nil
+  end
+end

@@ -9,3 +9,9 @@ web/dist/
 /dist/
 *.sqlite-wal
 *.sqlite-shm
+examples/rails-shop/vendor/
+examples/rails-shop/.bundle/
+examples/rails-shop/golden-envelopes.ndjson
+examples/nextjs-web/node_modules/
+examples/nextjs-web/.next/
+examples/nextjs-web/next-env.d.ts
