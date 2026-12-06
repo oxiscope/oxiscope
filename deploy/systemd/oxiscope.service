@@ -10,10 +10,12 @@ StateDirectoryMode=0700
 Environment=OXISCOPE_DATA_DIR=/var/lib/oxiscope
 Environment=OXISCOPE_HOST=127.0.0.1
 Environment=PORT=8080
+EnvironmentFile=-/etc/oxiscope/oxiscope.env
 ExecStart=/usr/local/bin/oxiscope serve
 Restart=on-failure
 RestartSec=3
 TimeoutStopSec=30
+LimitNOFILE=65536
 UMask=0077
 NoNewPrivileges=yes
 ProtectSystem=strict
