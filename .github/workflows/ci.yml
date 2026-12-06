@@ -20,7 +20,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo xtask check
       - run: cargo install cargo-llvm-cov --version 0.8.7 --locked
-      - run: cargo llvm-cov --locked -p oxi-server -p oxi-ingest -p oxi-catalog -p oxi-mcp --fail-under-lines 90 --lcov --output-path target/coverage.lcov
+      - run: cargo llvm-cov --locked -p oxi-server -p oxi-cli -p oxi-ingest -p oxi-catalog -p oxi-mcp --fail-under-lines 90 --lcov --output-path target/coverage.lcov
       - uses: actions/upload-artifact@v4
         with:
           name: rust-coverage

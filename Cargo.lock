@@ -2850,6 +2850,21 @@ dependencies = [
 [[package]]
 name = "oxi-cli"
 version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "clap",
+ "oxi-catalog",
+ "oxi-ingest",
+ "oxi-mcp",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "url",
+ "zstd",
+]
 
 [[package]]
 name = "oxi-cloud"
@@ -2897,6 +2912,7 @@ dependencies = [
  "flate2",
  "fs2",
  "oxi-catalog",
+ "oxi-cli",
  "oxi-ingest",
  "oxi-mcp",
  "reqwest",

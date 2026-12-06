@@ -1,0 +1,368 @@
+//! Agent-friendly output rendering (`json`, `jsonl`, and token-compact `md`)
+//! plus bounded byte truncation that always preserves valid JSON.
+
+use clap::ValueEnum;
+use serde_json::{Value, json};
+use std::fmt::Write as _;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum OutputFormat {
+    Json,
+    Jsonl,
+    Md,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RenderView {
+    Generic,
+    Pretty,
+    Diagnose,
+    Logs,
+    LogPatterns,
+    LogStats,
+    Issues,
+    IssueContext,
+    Endpoints,
+    EndpointDetail,
+    NPlusOne,
+    Trace,
+    Releases,
+    Monitors,
+    Queue,
+    Auth,
+}
+
+pub fn render_output(
+    value: &Value,
+    view: RenderView,
+    format: OutputFormat,
+    max_bytes: Option<usize>,
+    full: bool,
+) -> anyhow::Result<String> {
+    let limit = if full { None } else { max_bytes };
+    match format {
+        OutputFormat::Json => {
+            let text = if matches!(view, RenderView::Pretty) {
+                serde_json::to_string_pretty(value)?
+            } else {
+                serde_json::to_string(value)?
+            };
+            if let Some(max) = limit
+                && text.len() > max
+            {
+                let truncated = truncate_json_value(value, max)?;
+                return Ok(truncated);
+            }
+            Ok(text)
+        }
+        OutputFormat::Jsonl => {
+            let mut lines = Vec::new();
+            if let Some(arr) = value
+                .get("items")
+                .or_else(|| value.get("findings"))
+                .and_then(Value::as_array)
+            {
+                for item in arr {
+                    lines.push(serde_json::to_string(item)?);
+                }
+            } else {
+                lines.push(serde_json::to_string(value)?);
+            }
+            let joined = lines.join("\n");
+            if let Some(max) = limit
+                && joined.len() > max
+            {
+                let mut kept = String::new();
+                for line in lines {
+                    if !kept.is_empty() && kept.len() + 1 + line.len() > max {
+                        break;
+                    }
+                    if line.len() > max && kept.is_empty() {
+                        break;
+                    }
+                    if !kept.is_empty() {
+                        kept.push('\n');
+                    }
+                    kept.push_str(&line);
+                }
+                return Ok(kept);
+            }
+            Ok(joined)
+        }
+        OutputFormat::Md => {
+            let md = render_markdown(value, view);
+            if let Some(max) = limit
+                && md.len() > max
+            {
+                let mut end = max.min(md.len());
+                while end > 0 && !md.is_char_boundary(end) {
+                    end -= 1;
+                }
+                return Ok(format!(
+                    "{}\n\n... (truncated at {end} bytes; re-run with --full)",
+                    &md[..end]
+                ));
+            }
+            Ok(md)
+        }
+    }
+}
+
+fn truncate_json_value(value: &Value, max_bytes: usize) -> anyhow::Result<String> {
+    // First attempt preserving schema shape by slicing array fields (`items` / `findings`).
+    for key in ["items", "findings", "correlated_logs"] {
+        if let Some(arr) = value.get(key).and_then(Value::as_array) {
+            let mut lo = 0usize;
+            let mut hi = arr.len();
+            let mut best = None;
+            while lo <= hi {
+                let mid = (lo + hi) / 2;
+                let mut cloned = value.clone();
+                if let Some(obj) = cloned.as_object_mut() {
+                    obj.insert(key.to_owned(), Value::Array(arr[..mid].to_vec()));
+                    obj.insert("truncated".to_owned(), Value::Bool(true));
+                    obj.insert("hint".to_owned(), json!("re-run with --full"));
+                }
+                let s = serde_json::to_string(&cloned)?;
+                if s.len() <= max_bytes {
+                    best = Some(s);
+                    lo = mid + 1;
+                } else if mid == 0 {
+                    break;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            if let Some(s) = best {
+                return Ok(s);
+            }
+        }
+    }
+    let raw = serde_json::to_string(value)?;
+    let budget = max_bytes.saturating_sub(140).max(64);
+    let mut end = budget.min(raw.len());
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    Ok(serde_json::to_string(&json!({
+        "truncated": true,
+        "original_bytes": raw.len(),
+        "preview": &raw[..end],
+        "hint": "re-run with --full"
+    }))?)
+}
+
+fn render_markdown(value: &Value, view: RenderView) -> String {
+    let mut out = String::new();
+    match view {
+        RenderView::Diagnose => {
+            let status = value["health_status"].as_str().unwrap_or("unknown");
+            let summary = value["summary"].as_str().unwrap_or("");
+            let _ = writeln!(out, "## Oxiscope Diagnose: `{status}`");
+            let _ = writeln!(out, "{summary}\n");
+            if let Some(findings) = value["findings"].as_array() {
+                if findings.is_empty() {
+                    let _ = writeln!(out, "No active anomalies detected in the selected window.");
+                } else {
+                    let _ = writeln!(out, "### Findings");
+                    for f in findings {
+                        let sev = f["severity"].as_str().unwrap_or("info");
+                        let sig = f["signal"].as_str().unwrap_or("");
+                        let title = f["title"].as_str().unwrap_or("");
+                        let cmd = f["command"].as_str().unwrap_or("");
+                        let detail = f["detail"].as_str().unwrap_or("");
+                        let _ = write!(out, "- **[{sev}/{sig}]** {title}");
+                        if !detail.is_empty() {
+                            let _ = write!(out, " — {detail}");
+                        }
+                        if !cmd.is_empty() {
+                            let _ = write!(out, " (`{cmd}`)");
+                        }
+                        out.push('\n');
+                    }
+                }
+            }
+            if let Some(cmds) = value["recommended_commands"].as_array()
+                && !cmds.is_empty()
+            {
+                let _ = writeln!(out, "\n### Next Commands");
+                for c in cmds {
+                    if let Some(s) = c.as_str() {
+                        let _ = writeln!(out, "- `{s}`");
+                    }
+                }
+            }
+        }
+        RenderView::Logs => {
+            let items = value["items"].as_array();
+            let _ = writeln!(out, "## Logs ({} items)", items.map_or(0, Vec::len));
+            if let Some(arr) = items {
+                for l in arr {
+                    let lvl = l["level"].as_str().unwrap_or("info");
+                    let svc = l["service"].as_str().unwrap_or("app");
+                    let ts = l["timestamp_ms"].as_i64().unwrap_or(0);
+                    let body = l["body"].as_str().unwrap_or("");
+                    let tid = l["trace_id"]
+                        .as_str()
+                        .map(|t| format!(" trace={}", &t[..t.len().min(12)]))
+                        .unwrap_or_default();
+                    let _ = writeln!(out, "- `{ts}` [{lvl}/{svc}{tid}] {body}");
+                }
+            }
+        }
+        RenderView::LogPatterns => {
+            let _ = writeln!(out, "## Log Patterns");
+            let _ = writeln!(
+                out,
+                "| Level | Service | Count | Delta | New | Template | Trace |"
+            );
+            let _ = writeln!(out, "|---|---|---:|---:|:---:|---|---|");
+            if let Some(arr) = value["items"].as_array() {
+                for p in arr {
+                    let delta = p["delta_pct"]
+                        .as_f64()
+                        .map(|d| format!("{d:+.1}%"))
+                        .unwrap_or_else(|| "-".into());
+                    let is_new = if p["is_new"].as_bool().unwrap_or(false) {
+                        "yes"
+                    } else {
+                        "no"
+                    };
+                    let tid = p["sample_trace_id"]
+                        .as_str()
+                        .map(|s| &s[..s.len().min(12)])
+                        .unwrap_or("-");
+                    let _ = writeln!(
+                        out,
+                        "| {} | {} | {} | {} | {} | `{}` | `{}` |",
+                        p["level"].as_str().unwrap_or(""),
+                        p["service"].as_str().unwrap_or(""),
+                        p["count"].as_u64().unwrap_or(0),
+                        delta,
+                        is_new,
+                        p["pattern_template"].as_str().unwrap_or(""),
+                        tid
+                    );
+                }
+            }
+        }
+        RenderView::LogStats => {
+            let _ = writeln!(
+                out,
+                "## Log Stats\ntotal={} error={} warn={} error_rate={:.2}%",
+                value["total_logs"].as_u64().unwrap_or(0),
+                value["error_logs"].as_u64().unwrap_or(0),
+                value["warn_logs"].as_u64().unwrap_or(0),
+                value["error_rate"].as_f64().unwrap_or(0.0) * 100.0
+            );
+        }
+        RenderView::IssueContext => {
+            let issue = &value["issue"];
+            let _ = writeln!(
+                out,
+                "## Issue `{}` — {}",
+                issue["id"].as_str().unwrap_or(""),
+                issue["title"].as_str().unwrap_or("")
+            );
+            let _ = writeln!(
+                out,
+                "category={} status={} count={} culprit={}",
+                issue["category"].as_str().unwrap_or(""),
+                issue["status"].as_str().unwrap_or(""),
+                issue["count"].as_i64().unwrap_or(0),
+                issue["culprit"].as_str().unwrap_or("-")
+            );
+            if let Some(frames) = value["in_app_frames"].as_array()
+                && !frames.is_empty()
+            {
+                let _ = writeln!(out, "\n### Top In-App Frames");
+                for f in frames {
+                    let _ = writeln!(
+                        out,
+                        "- `{}`:`{}` in `{}`",
+                        f["filename"].as_str().unwrap_or("?"),
+                        f["lineno"].as_i64().unwrap_or(0),
+                        f["function"].as_str().unwrap_or("?")
+                    );
+                }
+            }
+            if let Some(logs) = value["correlated_logs"].as_array()
+                && !logs.is_empty()
+            {
+                let _ = writeln!(out, "\n### Correlated Logs ({})", logs.len());
+                for l in logs.iter().take(10) {
+                    let _ = writeln!(
+                        out,
+                        "- [{}] {}",
+                        l["level"].as_str().unwrap_or(""),
+                        l["body"].as_str().unwrap_or("")
+                    );
+                }
+            }
+        }
+        RenderView::Endpoints => {
+            let _ = writeln!(out, "## APM Endpoints");
+            let _ = writeln!(
+                out,
+                "| Endpoint | Platform | RPM | p95 | Apdex | Misery | Impact |"
+            );
+            let _ = writeln!(out, "|---|---|---:|---:|---:|---:|---:|");
+            if let Some(arr) = value["items"].as_array() {
+                for e in arr {
+                    let _ = writeln!(
+                        out,
+                        "| `{}` | {} | {:.1} | {:.1}ms | {:.2} | {:.1}% | {:.2} |",
+                        e["transaction"].as_str().unwrap_or(""),
+                        e["platform"].as_str().unwrap_or("unknown"),
+                        e["rpm"].as_f64().unwrap_or(0.0),
+                        e["p95_ms"].as_f64().unwrap_or(0.0),
+                        e["apdex"].as_f64().unwrap_or(1.0),
+                        e["user_misery"].as_f64().unwrap_or(0.0) * 100.0,
+                        e["impact_score"].as_f64().unwrap_or(0.0),
+                    );
+                }
+            }
+        }
+        RenderView::Issues => {
+            let _ = writeln!(out, "## Issues");
+            if let Some(arr) = value["items"].as_array() {
+                for i in arr {
+                    let _ = writeln!(
+                        out,
+                        "- `[{}]` **{}** (x{}, status={}, id=`{}`)",
+                        i["category"].as_str().unwrap_or("error"),
+                        i["title"].as_str().unwrap_or(""),
+                        i["count"].as_i64().unwrap_or(0),
+                        i["status"].as_str().unwrap_or(""),
+                        i["id"].as_str().unwrap_or("")
+                    );
+                }
+            }
+        }
+        RenderView::Trace => {
+            let _ = writeln!(
+                out,
+                "## Trace `{}` — {}",
+                value["trace_id"].as_str().unwrap_or(""),
+                value["transaction"].as_str().unwrap_or("")
+            );
+            let _ = writeln!(
+                out,
+                "duration={:.2}ms spans={} n+1={} errors={} logs={}",
+                value["duration_ms"].as_f64().unwrap_or(0.0),
+                value["span_count"].as_u64().unwrap_or(0),
+                value["has_n_plus_one"].as_bool().unwrap_or(false),
+                value["linked_errors"].as_array().map_or(0, Vec::len),
+                value["correlated_logs"].as_array().map_or(0, Vec::len),
+            );
+        }
+        _ => {
+            let _ = writeln!(
+                out,
+                "```json\n{}\n```",
+                serde_json::to_string_pretty(value).unwrap_or_default()
+            );
+        }
+    }
+    out.trim_end().to_owned()
+}

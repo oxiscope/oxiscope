@@ -1,43 +1,23 @@
-use anyhow::{Context, Result};
+use anyhow::Context;
 use clap::{Parser, Subcommand};
 use fs2::FileExt;
 use oxi_catalog::Store;
-use serde_json::json;
-use std::{
-    io::{Read, Write},
-    net::{IpAddr, SocketAddr, TcpStream},
-    path::PathBuf,
-    time::Duration,
-};
+use oxi_cli::{GlobalArgs, SharedCommand, exit_for_result, print_error, run_shared};
+use std::{net::SocketAddr, time::Duration};
 
 #[derive(Parser)]
 #[command(
     name = "oxiscope",
     version,
-    about = "Agent-native error tracking. One binary, one SQLite database."
+    about = "Agent-native error tracking, APM & structured logs. One binary, one SQLite database."
 )]
 struct Args {
-    #[arg(
-        long,
-        global = true,
-        env = "OXISCOPE_DATA_DIR",
-        default_value = "oxiscope-data"
-    )]
-    data_dir: PathBuf,
-    #[arg(
-        long,
-        global = true,
-        env = "OXISCOPE_HOST",
-        default_value = "127.0.0.1"
-    )]
-    host: IpAddr,
-    #[arg(long, global = true, env = "PORT", default_value = "8080")]
-    port: u16,
-    #[arg(long, global = true, env = "OXISCOPE_BASE_URL")]
-    base_url: Option<String>,
+    #[command(flatten)]
+    global: GlobalArgs,
     #[command(subcommand)]
     command: Option<Command>,
 }
+
 #[derive(Parser)]
 struct ServeOptions {
     /// Maximum logical bytes waiting for indexing (SQLite/WAL may use more disk).
@@ -76,41 +56,8 @@ enum Command {
         #[command(flatten)]
         options: ServeOptions,
     },
-
-    /// Initialize storage and print DSN + private API token as JSON. Keep output private.
-    Config,
-    /// List configured projects as JSON.
-    Projects,
-    /// Create a new project and print its DSN as JSON.
-    ProjectCreate {
-        slug: String,
-        #[arg(long, default_value = "")]
-        name: String,
-    },
-    /// Query APM endpoints ranked by Impact / User Misery directly from local storage as JSON.
-    Endpoints {
-        #[arg(long, default_value_t = 1)]
-        project: i64,
-        #[arg(long)]
-        env: Option<String>,
-        #[arg(long, default_value = "20", value_parser = parse_limit)]
-        limit: usize,
-    },
-    /// Query recent issues directly from local storage as JSON.
-    Issues {
-        #[arg(long, default_value = "20", value_parser = parse_limit)]
-        limit: usize,
-        #[arg(long, default_value = "0", value_parser = parse_offset)]
-        offset: usize,
-    },
-    /// Read a full event directly from local storage as JSON.
-    Event { id: String },
-    /// Inspect durable pending and indexed event counts as JSON.
-    Queue,
-    /// Read-only MCP over stdio. Uses local filesystem access, no Node.js needed.
-    Mcp,
-    /// Check HTTP readiness. No external curl/wget dependency.
-    Healthcheck,
+    #[command(flatten)]
+    Shared(SharedCommand),
 }
 
 #[tokio::main]
@@ -131,254 +78,56 @@ async fn main() -> std::process::ExitCode {
             return std::process::ExitCode::from(2);
         }
     };
-    match run(args).await {
-        Ok(()) => std::process::ExitCode::SUCCESS,
-        Err(error) => {
-            let code = error
-                .downcast_ref::<CliError>()
-                .map_or("operation_failed", |error| error.code);
-            print_error(code, &format!("{error:#}"));
-            std::process::ExitCode::FAILURE
-        }
-    }
+
+    let res = match args.command.expect("default serve populated") {
+        Command::Serve { options } => run_serve(args.global, options).await,
+        Command::Shared(cmd) => run_shared(args.global, cmd).await,
+    };
+    exit_for_result(res)
 }
 
-fn print_error(code: &str, message: &str) {
+async fn run_serve(global: GlobalArgs, options: ServeOptions) -> anyhow::Result<()> {
+    let data_dir = global.require_local_dir_for_serve();
+    let store = Store::open(&data_dir)?;
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(data_dir.join("server.lock"))?;
+    lock.try_lock_exclusive()
+        .context("another server already owns this data directory")?;
+    let listener = tokio::net::TcpListener::bind(SocketAddr::new(global.host, global.port)).await?;
     eprintln!(
-        "{}",
-        json!({"schema_version":1,"error":{"code":code,"message":message}})
+        "Oxiscope listening on {} (data: {}). Run `oxiscope --data-dir <directory> config` for credentials.",
+        listener.local_addr()?,
+        data_dir.display()
     );
-}
-
-#[derive(Debug)]
-struct CliError {
-    code: &'static str,
-    message: &'static str,
-}
-
-impl std::fmt::Display for CliError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.message)
-    }
-}
-
-impl std::error::Error for CliError {}
-
-fn parse_limit(input: &str) -> std::result::Result<usize, String> {
-    let value = input.parse::<usize>().map_err(|e| e.to_string())?;
-    if (1..=100).contains(&value) {
-        Ok(value)
-    } else {
-        Err("limit must be between 1 and 100".into())
-    }
-}
-
-fn parse_offset(input: &str) -> std::result::Result<usize, String> {
-    let value = input.parse::<usize>().map_err(|e| e.to_string())?;
-    if value <= 1_000_000 {
-        Ok(value)
-    } else {
-        Err("offset must be at most 1000000".into())
-    }
-}
-
-async fn run(args: Args) -> Result<()> {
-    if matches!(args.command, Some(Command::Healthcheck)) {
-        let host = if args.host.is_unspecified() {
-            "127.0.0.1".parse()?
-        } else {
-            args.host
-        };
-        let mut stream =
-            TcpStream::connect_timeout(&SocketAddr::new(host, args.port), Duration::from_secs(3))?;
-        stream.set_read_timeout(Some(Duration::from_secs(3)))?;
-        stream.set_write_timeout(Some(Duration::from_secs(3)))?;
-        stream.write_all(
-            b"GET /health/ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-        )?;
-        let mut response = String::new();
-        stream.take(4096).read_to_string(&mut response)?;
-        anyhow::ensure!(response.starts_with("HTTP/1.1 200"), "server is not ready");
-        return Ok(());
-    }
-    if matches!(
-        args.command,
-        Some(
-            Command::Issues { .. }
-                | Command::Event { .. }
-                | Command::Mcp
-                | Command::Queue
-                | Command::Projects
-                | Command::Endpoints { .. }
-        )
-    ) && !args.data_dir.join("oxiscope.sqlite").is_file()
-    {
-        return Err(CliError {
-            code: "storage_not_initialized",
-            message: "storage does not exist; run config or serve with this data directory first",
-        }
-        .into());
-    }
-    let mut store = Store::open(&args.data_dir)?;
-    match args.command.unwrap_or(Command::Serve {
-        options: ServeOptions {
-            queue_max_bytes: 268435456,
-            index_delay_ms: 10,
-            index_batch_bytes: oxi_catalog::MAX_INDEX_BATCH_BYTES as u64,
-            index_catch_up: false,
-            http_slots: 128,
-            decode_slots: 8,
-            apm_flush_ms: 1000,
-            forward_errors_dsn: None,
-            alert_webhook_url: None,
-        },
-    }) {
-        Command::Config => {
-            let keys = store.credentials()?;
-            let dsn = format_dsn(args.base_url.as_deref(), args.port, &keys.ingest_key, 1)?;
-            let default_url = format!(
-                "http://{}",
-                SocketAddr::new("127.0.0.1".parse()?, args.port)
-            );
-            let base = args.base_url.as_deref().unwrap_or(&default_url);
-            println!(
-                "{}",
-                serde_json::to_string_pretty(
-                    &json!({"dsn":dsn,"api_token":keys.api_token,"project_id":1,"base_url":base,"data_dir":args.data_dir})
-                )?
-            );
-        }
-        Command::Projects => println!(
-            "{}",
-            serde_json::to_string_pretty(&json!({"items": store.projects()?}))?
-        ),
-        Command::ProjectCreate { slug, name } => {
-            let project = store.create_project(&slug, &name)?;
-            let dsn = format_dsn(
-                args.base_url.as_deref(),
-                args.port,
-                &project.ingest_key,
-                project.id,
-            )?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&json!({
-                    "project": project,
-                    "dsn": dsn,
-                }))?
-            );
-        }
-        Command::Endpoints {
-            project,
-            env,
-            limit,
-        } => {
-            let until_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)?
-                .as_millis() as i64;
-            let since_ms = until_ms - 3_600_000;
-            let out = store.apm_endpoints(&oxi_catalog::apm::EndpointListQuery {
-                project_id: project,
-                environment: env,
-                op_class: "all".into(),
-                since_ms,
-                until_ms,
-                sort: "impact".into(),
-                limit,
-            })?;
-            println!("{out}");
-        }
-        Command::Issues { limit, offset } => println!("{}", store.issues(limit, offset)?),
-        Command::Event { id } => println!(
-            "{}",
-            store.event(&id)?.ok_or(CliError {
-                code: "event_not_found",
-                message: "event not found",
-            })?
-        ),
-        Command::Mcp => oxi_mcp::run(store)?,
-        Command::Queue => println!("{}", store.queue_stats()?),
-        Command::Serve {
-            options:
-                ServeOptions {
-                    queue_max_bytes,
-                    index_delay_ms,
-                    index_batch_bytes,
-                    index_catch_up,
-                    http_slots,
-                    decode_slots,
-                    apm_flush_ms,
-                    forward_errors_dsn,
-                    alert_webhook_url,
-                },
-        } => {
-            let lock = std::fs::OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .write(true)
-                .open(args.data_dir.join("server.lock"))?;
-            lock.try_lock_exclusive()
-                .context("another server already owns this data directory")?;
-            let listener =
-                tokio::net::TcpListener::bind(SocketAddr::new(args.host, args.port)).await?;
-            eprintln!(
-                "Oxiscope listening on {} (data: {}). Run `oxiscope --data-dir <directory> config` for credentials.",
-                listener.local_addr()?,
-                args.data_dir.display()
-            );
-            axum::serve(
-                listener,
-                oxi_server::router(oxi_server::App::with_configs(
-                    store,
-                    oxi_server::IngestConfig {
-                        max_pending_bytes: queue_max_bytes,
-                        index_delay: Duration::from_millis(index_delay_ms),
-                        index_batch_bytes: index_batch_bytes as usize,
-                        index_catch_up,
-                    },
-                    oxi_server::ApmConfig {
-                        flush_interval: Duration::from_millis(apm_flush_ms),
-                        http_slots: http_slots as usize,
-                        decode_slots: decode_slots as usize,
-                        forward_errors_dsn,
-                        alert_webhook_url,
-                        ..Default::default()
-                    },
-                )?),
-            )
-            .with_graceful_shutdown(shutdown())
-            .await?;
-            drop(lock);
-        }
-        Command::Healthcheck => unreachable!(),
-    }
+    axum::serve(
+        listener,
+        oxi_server::router(oxi_server::App::with_configs(
+            store,
+            oxi_server::IngestConfig {
+                max_pending_bytes: options.queue_max_bytes,
+                index_delay: Duration::from_millis(options.index_delay_ms),
+                index_batch_bytes: options.index_batch_bytes as usize,
+                index_catch_up: options.index_catch_up,
+            },
+            oxi_server::ApmConfig {
+                flush_interval: Duration::from_millis(options.apm_flush_ms),
+                http_slots: options.http_slots as usize,
+                decode_slots: options.decode_slots as usize,
+                forward_errors_dsn: options.forward_errors_dsn,
+                alert_webhook_url: options.alert_webhook_url,
+                ..Default::default()
+            },
+        )?),
+    )
+    .with_graceful_shutdown(shutdown())
+    .await?;
+    drop(lock);
     Ok(())
 }
 
-fn format_dsn(
-    base_url: Option<&str>,
-    port: u16,
-    ingest_key: &str,
-    project_id: i64,
-) -> Result<String> {
-    let default_url = format!("http://{}", SocketAddr::new("127.0.0.1".parse()?, port));
-    let base = base_url.unwrap_or(&default_url);
-    let mut dsn = url::Url::parse(base).context("invalid base URL")?;
-    anyhow::ensure!(
-        matches!(dsn.scheme(), "http" | "https")
-            && dsn.host_str().is_some()
-            && dsn.path() == "/"
-            && dsn.query().is_none()
-            && dsn.fragment().is_none()
-            && dsn.username().is_empty()
-            && dsn.password().is_none(),
-        "base URL must be an http(s) origin without path, credentials, query or fragment"
-    );
-    dsn.set_username(ingest_key)
-        .map_err(|_| anyhow::anyhow!("invalid base URL"))?;
-    dsn.set_path(&format!("/{project_id}"));
-    Ok(dsn.to_string())
-}
 async fn shutdown() {
     #[cfg(unix)]
     {

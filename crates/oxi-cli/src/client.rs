@@ -1,0 +1,700 @@
+//! Dual-mode execution backend (`Backend::Local` SQLite vs `Backend::Remote` HTTP API).
+
+use crate::profile::{load_profiles, normalize_server_url};
+use anyhow::{Context, Result};
+use oxi_catalog::{
+    IssueListQuery, Store,
+    apm::{EndpointDetailQuery, EndpointListQuery},
+    logs::{DiagnoseQuery, LogListQuery, LogPatternQuery, LogStatsQuery},
+};
+use oxi_ingest::logs::ExtractedLog;
+use reqwest::StatusCode;
+use serde_json::{Value, json};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+#[derive(Debug)]
+pub struct CliError {
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl CliError {
+    pub fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for CliError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for CliError {}
+
+#[derive(Clone, Debug)]
+pub enum Backend {
+    Local {
+        data_dir: PathBuf,
+    },
+    Remote {
+        url: String,
+        token: String,
+        profile_name: Option<String>,
+        client: reqwest::Client,
+    },
+}
+
+pub fn resolve_backend(
+    data_dir: Option<&Path>,
+    url: Option<&str>,
+    token: Option<&str>,
+    profile: Option<&str>,
+) -> Result<Backend> {
+    if let Some(raw_url) = url.filter(|s| !s.trim().is_empty()) {
+        let base = normalize_server_url(raw_url)?;
+        let tok = if let Some(t) = token.filter(|s| !s.trim().is_empty()) {
+            t.trim().to_owned()
+        } else {
+            let store = load_profiles()?;
+            store
+                .profiles
+                .values()
+                .find(|p| p.url == base)
+                .map(|p| p.token.clone())
+                .ok_or_else(|| {
+                    CliError::new(
+                        "missing_credentials",
+                        "remote --url requires --token (or OXISCOPE_API_TOKEN) or a logged-in profile for that URL",
+                    )
+                })?
+        };
+        return Ok(Backend::Remote {
+            url: base,
+            token: tok,
+            profile_name: None,
+            client: build_http_client()?,
+        });
+    }
+
+    if let Some(prof_name) = profile.filter(|s| !s.trim().is_empty()) {
+        let store = load_profiles()?;
+        let prof = store.profiles.get(prof_name).ok_or_else(|| {
+            CliError::new(
+                "profile_not_found",
+                format!("profile '{prof_name}' not found; run `oxi auth login` first"),
+            )
+        })?;
+        return Ok(Backend::Remote {
+            url: prof.url.clone(),
+            token: token
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&prof.token)
+                .to_owned(),
+            profile_name: Some(prof_name.to_owned()),
+            client: build_http_client()?,
+        });
+    }
+
+    if let Some(explicit_dir) = data_dir {
+        return Ok(Backend::Local {
+            data_dir: explicit_dir.to_path_buf(),
+        });
+    }
+
+    let default_dir = PathBuf::from("oxiscope-data");
+    if default_dir.join("oxiscope.sqlite").is_file() {
+        return Ok(Backend::Local {
+            data_dir: default_dir,
+        });
+    }
+
+    if let Ok(store) = load_profiles()
+        && let Some(prof) = store.profiles.get(&store.active)
+    {
+        return Ok(Backend::Remote {
+            url: prof.url.clone(),
+            token: token
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&prof.token)
+                .to_owned(),
+            profile_name: Some(store.active),
+            client: build_http_client()?,
+        });
+    }
+
+    Ok(Backend::Local {
+        data_dir: default_dir,
+    })
+}
+
+fn build_http_client() -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .context("init http client")
+}
+
+impl Backend {
+    pub fn mode_label(&self) -> &'static str {
+        match self {
+            Backend::Local { .. } => "local",
+            Backend::Remote { .. } => "remote",
+        }
+    }
+
+    pub fn open_local_store(&self, require_initialized: bool) -> Result<Store> {
+        let Backend::Local { data_dir } = self else {
+            return Err(CliError::new(
+                "local_only_command",
+                "this command requires local --data-dir access",
+            )
+            .into());
+        };
+        if require_initialized && !data_dir.join("oxiscope.sqlite").is_file() {
+            return Err(CliError::new(
+                "storage_not_initialized",
+                "storage does not exist; run config or serve with this data directory first",
+            )
+            .into());
+        }
+        Store::open(data_dir)
+    }
+
+    async fn http_get(&self, path: &str, params: &[(&str, String)]) -> Result<Value> {
+        let Backend::Remote {
+            url, token, client, ..
+        } = self
+        else {
+            unreachable!();
+        };
+        let mut req_url = reqwest::Url::parse(&format!("{url}{path}"))?;
+        {
+            let mut pairs = req_url.query_pairs_mut();
+            for (k, v) in params {
+                pairs.append_pair(k, v);
+            }
+        }
+        let resp = client.get(req_url).bearer_auth(token).send().await?;
+        decode_http_response(resp, None).await
+    }
+
+    async fn http_post_json(&self, path: &str, body: &Value) -> Result<Value> {
+        let Backend::Remote {
+            url, token, client, ..
+        } = self
+        else {
+            unreachable!();
+        };
+        let resp = client
+            .post(format!("{url}{path}"))
+            .bearer_auth(token)
+            .header("content-type", "application/json")
+            .body(serde_json::to_vec(body)?)
+            .send()
+            .await?;
+        decode_http_response(resp, None).await
+    }
+
+    pub async fn status(&self) -> Result<Value> {
+        match self {
+            Backend::Local { data_dir } => {
+                let store = self.open_local_store(true)?;
+                let queue = store.queue_stats()?;
+                let projects = store.projects()?;
+                Ok(json!({
+                    "mode": "local",
+                    "data_dir": data_dir,
+                    "schema_version": 5,
+                    "queue": queue,
+                    "projects": projects,
+                }))
+            }
+            Backend::Remote {
+                url, profile_name, ..
+            } => {
+                let caps = self.http_get("/api/v1/capabilities", &[]).await?;
+                let queue = self.http_get("/api/v1/queue", &[]).await?;
+                let projects = self.http_get("/api/v1/projects", &[]).await?;
+                Ok(json!({
+                    "mode": "remote",
+                    "url": url,
+                    "profile": profile_name,
+                    "capabilities": caps,
+                    "queue": queue,
+                    "projects": projects["items"],
+                }))
+            }
+        }
+    }
+
+    pub async fn projects(&self) -> Result<Value> {
+        match self {
+            Backend::Local { .. } => {
+                let store = self.open_local_store(true)?;
+                Ok(json!({"items": store.projects()?}))
+            }
+            Backend::Remote { .. } => self.http_get("/api/v1/projects", &[]).await,
+        }
+    }
+
+    pub async fn create_project(
+        &self,
+        slug: &str,
+        name: &str,
+        base_url: Option<&str>,
+        port: u16,
+    ) -> Result<Value> {
+        match self {
+            Backend::Local { .. } => {
+                let mut store = self.open_local_store(false)?;
+                let project = store.create_project(slug, name)?;
+                let dsn = format_dsn(base_url, port, &project.ingest_key, project.id)?;
+                Ok(json!({ "project": project, "dsn": dsn }))
+            }
+            Backend::Remote { url, .. } => {
+                self.http_post_json(
+                    "/api/v1/projects",
+                    &json!({ "slug": slug, "name": name, "base_url": base_url.unwrap_or(url) }),
+                )
+                .await
+            }
+        }
+    }
+
+    pub async fn queue(&self) -> Result<Value> {
+        match self {
+            Backend::Local { .. } => self.open_local_store(true)?.queue_stats(),
+            Backend::Remote { .. } => self.http_get("/api/v1/queue", &[]).await,
+        }
+    }
+
+    pub async fn issues(&self, q: &IssueListQuery) -> Result<Value> {
+        match self {
+            Backend::Local { .. } => self.open_local_store(true)?.issues_filtered(q),
+            Backend::Remote { .. } => {
+                let mut params = vec![
+                    ("limit", q.limit.to_string()),
+                    ("offset", q.offset.to_string()),
+                ];
+                if let Some(pid) = q.project_id {
+                    params.push(("project_id", pid.to_string()));
+                }
+                if let Some(st) = &q.status {
+                    params.push(("status", st.clone()));
+                }
+                if let Some(cat) = &q.category {
+                    params.push(("category", cat.clone()));
+                }
+                self.http_get("/api/v1/issues", &params).await
+            }
+        }
+    }
+
+    pub async fn issue_context(&self, id: &str) -> Result<Value> {
+        match self {
+            Backend::Local { .. } => self
+                .open_local_store(true)?
+                .issue_context(id)?
+                .ok_or_else(|| CliError::new("issue_not_found", "issue not found").into()),
+            Backend::Remote {
+                url, token, client, ..
+            } => {
+                let resp = client
+                    .get(format!("{url}/api/v1/issues/{id}/context"))
+                    .bearer_auth(token)
+                    .send()
+                    .await?;
+                decode_http_response(resp, Some(("issue_not_found", "issue not found"))).await
+            }
+        }
+    }
+
+    pub async fn issue_get(&self, id: &str) -> Result<Value> {
+        match self {
+            Backend::Local { .. } => self
+                .open_local_store(true)?
+                .issue(id)?
+                .ok_or_else(|| CliError::new("issue_not_found", "issue not found").into()),
+            Backend::Remote {
+                url, token, client, ..
+            } => {
+                let resp = client
+                    .get(format!("{url}/api/v1/issues/{id}"))
+                    .bearer_auth(token)
+                    .send()
+                    .await?;
+                decode_http_response(resp, Some(("issue_not_found", "issue not found"))).await
+            }
+        }
+    }
+
+    pub async fn issue_set_status(&self, id: &str, status: &str) -> Result<Value> {
+        match self {
+            Backend::Local { .. } => self
+                .open_local_store(true)?
+                .update_issue_status(id, status)?
+                .ok_or_else(|| CliError::new("issue_not_found", "issue not found").into()),
+            Backend::Remote {
+                url, token, client, ..
+            } => {
+                let resp = client
+                    .post(format!("{url}/api/v1/issues/{id}/status"))
+                    .bearer_auth(token)
+                    .header("content-type", "application/json")
+                    .body(serde_json::to_vec(&json!({ "status": status }))?)
+                    .send()
+                    .await?;
+                decode_http_response(resp, Some(("issue_not_found", "issue not found"))).await
+            }
+        }
+    }
+
+    pub async fn event(&self, id: &str) -> Result<Value> {
+        match self {
+            Backend::Local { .. } => self
+                .open_local_store(true)?
+                .event(id)?
+                .ok_or_else(|| CliError::new("event_not_found", "event not found").into()),
+            Backend::Remote {
+                url, token, client, ..
+            } => {
+                let resp = client
+                    .get(format!("{url}/api/v1/events/{id}"))
+                    .bearer_auth(token)
+                    .send()
+                    .await?;
+                decode_http_response(resp, Some(("event_not_found", "event not found"))).await
+            }
+        }
+    }
+
+    pub async fn diagnose(&self, q: &DiagnoseQuery) -> Result<Value> {
+        match self {
+            Backend::Local { .. } => self.open_local_store(true)?.diagnose(q),
+            Backend::Remote { .. } => {
+                let mut params = vec![
+                    ("project_id", q.project_id.to_string()),
+                    ("since_ms", q.since_ms.to_string()),
+                    ("until_ms", q.until_ms.to_string()),
+                ];
+                if let Some(env) = &q.environment {
+                    params.push(("environment", env.clone()));
+                }
+                self.http_get("/api/v1/diagnose", &params).await
+            }
+        }
+    }
+
+    pub async fn endpoints(&self, q: &EndpointListQuery) -> Result<Value> {
+        match self {
+            Backend::Local { .. } => self.open_local_store(true)?.apm_endpoints(q),
+            Backend::Remote { .. } => {
+                let mut params = vec![
+                    ("project_id", q.project_id.to_string()),
+                    ("op_class", q.op_class.clone()),
+                    ("since_ms", q.since_ms.to_string()),
+                    ("until_ms", q.until_ms.to_string()),
+                    ("sort", q.sort.clone()),
+                    ("limit", q.limit.to_string()),
+                ];
+                if let Some(env) = &q.environment {
+                    params.push(("environment", env.clone()));
+                }
+                self.http_get("/api/v1/apm/endpoints", &params).await
+            }
+        }
+    }
+
+    pub async fn endpoint_detail(&self, q: &EndpointDetailQuery) -> Result<Value> {
+        match self {
+            Backend::Local { .. } => self
+                .open_local_store(true)?
+                .apm_endpoint_detail(q)?
+                .ok_or_else(|| CliError::new("endpoint_not_found", "endpoint not found").into()),
+            Backend::Remote { .. } => {
+                let mut params = vec![
+                    ("project_id", q.project_id.to_string()),
+                    ("transaction", q.transaction_name.clone()),
+                    ("since_ms", q.since_ms.to_string()),
+                    ("until_ms", q.until_ms.to_string()),
+                ];
+                if let Some(env) = &q.environment {
+                    params.push(("environment", env.clone()));
+                }
+                self.http_get("/api/v1/apm/endpoints/detail", &params).await
+            }
+        }
+    }
+
+    pub async fn n_plus_one(
+        &self,
+        project_id: i64,
+        environment: Option<&str>,
+        since_ms: i64,
+        until_ms: i64,
+        limit: usize,
+    ) -> Result<Value> {
+        match self {
+            Backend::Local { .. } => self.open_local_store(true)?.apm_n_plus_one(
+                project_id,
+                environment,
+                since_ms,
+                until_ms,
+                limit,
+            ),
+            Backend::Remote { .. } => {
+                let mut params = vec![
+                    ("project_id", project_id.to_string()),
+                    ("since_ms", since_ms.to_string()),
+                    ("until_ms", until_ms.to_string()),
+                    ("limit", limit.to_string()),
+                ];
+                if let Some(env) = environment {
+                    params.push(("environment", env.to_owned()));
+                }
+                self.http_get("/api/v1/apm/n-plus-one", &params).await
+            }
+        }
+    }
+
+    pub async fn trace(&self, id: &str) -> Result<Value> {
+        match self {
+            Backend::Local { .. } => self
+                .open_local_store(true)?
+                .apm_trace(id)?
+                .ok_or_else(|| CliError::new("trace_not_found", "trace not found").into()),
+            Backend::Remote {
+                url, token, client, ..
+            } => {
+                let resp = client
+                    .get(format!("{url}/api/v1/apm/traces/{id}"))
+                    .bearer_auth(token)
+                    .send()
+                    .await?;
+                decode_http_response(resp, Some(("trace_not_found", "trace not found"))).await
+            }
+        }
+    }
+
+    pub async fn releases(
+        &self,
+        project_id: i64,
+        environment: Option<&str>,
+        since_ms: i64,
+        until_ms: i64,
+        limit: usize,
+    ) -> Result<Value> {
+        match self {
+            Backend::Local { .. } => self.open_local_store(true)?.release_health(
+                project_id,
+                environment,
+                since_ms,
+                until_ms,
+                limit,
+            ),
+            Backend::Remote { .. } => {
+                let mut params = vec![
+                    ("project_id", project_id.to_string()),
+                    ("since_ms", since_ms.to_string()),
+                    ("until_ms", until_ms.to_string()),
+                    ("limit", limit.to_string()),
+                ];
+                if let Some(env) = environment {
+                    params.push(("environment", env.to_owned()));
+                }
+                self.http_get("/api/v1/releases", &params).await
+            }
+        }
+    }
+
+    pub async fn monitors(
+        &self,
+        project_id: i64,
+        environment: Option<&str>,
+        limit: usize,
+    ) -> Result<Value> {
+        match self {
+            Backend::Local { .. } => {
+                self.open_local_store(true)?
+                    .cron_monitors(project_id, environment, limit)
+            }
+            Backend::Remote { .. } => {
+                let mut params = vec![
+                    ("project_id", project_id.to_string()),
+                    ("limit", limit.to_string()),
+                ];
+                if let Some(env) = environment {
+                    params.push(("environment", env.to_owned()));
+                }
+                self.http_get("/api/v1/monitors", &params).await
+            }
+        }
+    }
+
+    pub async fn flush(&self) -> Result<Value> {
+        match self {
+            Backend::Local { .. } => Ok(json!({"status": "local_noop"})),
+            Backend::Remote { .. } => self.http_post_json("/api/v1/apm/flush", &json!({})).await,
+        }
+    }
+
+    pub async fn logs_query(&self, q: &LogListQuery) -> Result<Value> {
+        match self {
+            Backend::Local { .. } => self.open_local_store(true)?.query_logs(q),
+            Backend::Remote { .. } => {
+                let mut params = vec![
+                    ("project_id", q.project_id.to_string()),
+                    ("since_ms", q.since_ms.to_string()),
+                    ("until_ms", q.until_ms.to_string()),
+                    ("limit", q.limit.to_string()),
+                    ("offset", q.offset.to_string()),
+                ];
+                if let Some(v) = &q.environment {
+                    params.push(("environment", v.clone()));
+                }
+                if let Some(v) = &q.service_name {
+                    params.push(("service", v.clone()));
+                }
+                if let Some(v) = &q.level {
+                    params.push(("level", v.clone()));
+                }
+                if let Some(v) = &q.trace_id {
+                    params.push(("trace_id", v.clone()));
+                }
+                if let Some(v) = &q.span_id {
+                    params.push(("span_id", v.clone()));
+                }
+                if let Some(v) = &q.pattern_fingerprint {
+                    params.push(("pattern", v.clone()));
+                }
+                if let Some(v) = &q.search {
+                    params.push(("search", v.clone()));
+                }
+                self.http_get("/api/v1/logs", &params).await
+            }
+        }
+    }
+
+    pub async fn logs_patterns(&self, q: &LogPatternQuery) -> Result<Value> {
+        match self {
+            Backend::Local { .. } => self.open_local_store(true)?.log_patterns(q),
+            Backend::Remote { .. } => {
+                let mut params = vec![
+                    ("project_id", q.project_id.to_string()),
+                    ("since_ms", q.since_ms.to_string()),
+                    ("until_ms", q.until_ms.to_string()),
+                    ("limit", q.limit.to_string()),
+                ];
+                if let Some(v) = &q.environment {
+                    params.push(("environment", v.clone()));
+                }
+                if let Some(v) = &q.service_name {
+                    params.push(("service", v.clone()));
+                }
+                if let Some(v) = &q.level {
+                    params.push(("level", v.clone()));
+                }
+                self.http_get("/api/v1/logs/patterns", &params).await
+            }
+        }
+    }
+
+    pub async fn logs_stats(&self, q: &LogStatsQuery) -> Result<Value> {
+        match self {
+            Backend::Local { .. } => self.open_local_store(true)?.log_stats(q),
+            Backend::Remote { .. } => {
+                let mut params = vec![
+                    ("project_id", q.project_id.to_string()),
+                    ("since_ms", q.since_ms.to_string()),
+                    ("until_ms", q.until_ms.to_string()),
+                ];
+                if let Some(v) = &q.environment {
+                    params.push(("environment", v.clone()));
+                }
+                if let Some(v) = &q.service_name {
+                    params.push(("service", v.clone()));
+                }
+                self.http_get("/api/v1/logs/stats", &params).await
+            }
+        }
+    }
+
+    pub async fn logs_ingest(&self, project_id: i64, logs: &[ExtractedLog]) -> Result<Value> {
+        match self {
+            Backend::Local { .. } => self.open_local_store(false)?.ingest_logs(project_id, logs),
+            Backend::Remote { .. } => {
+                self.http_post_json(
+                    "/api/v1/logs/ingest",
+                    &json!({
+                        "project_id": project_id,
+                        "logs": logs,
+                    }),
+                )
+                .await
+            }
+        }
+    }
+}
+
+async fn decode_http_response(
+    resp: reqwest::Response,
+    not_found_err: Option<(&'static str, &'static str)>,
+) -> Result<Value> {
+    let status = resp.status();
+    let bytes = resp.bytes().await?;
+    if status.is_success() {
+        return Ok(serde_json::from_slice(&bytes)?);
+    }
+    if status == StatusCode::UNAUTHORIZED {
+        return Err(CliError::new(
+            "unauthorized",
+            "authentication failed; check token or `oxi auth login`",
+        )
+        .into());
+    }
+    if status == StatusCode::NOT_FOUND
+        && let Some((code, msg)) = not_found_err
+    {
+        return Err(CliError::new(code, msg).into());
+    }
+    let msg = serde_json::from_slice::<Value>(&bytes)
+        .ok()
+        .and_then(|v| v["error"].as_str().map(str::to_owned))
+        .unwrap_or_else(|| format!("server returned HTTP {}", status.as_u16()));
+    Err(CliError::new("operation_failed", msg).into())
+}
+
+pub fn format_dsn(
+    base_url: Option<&str>,
+    port: u16,
+    ingest_key: &str,
+    project_id: i64,
+) -> Result<String> {
+    let default_url = format!(
+        "http://{}",
+        std::net::SocketAddr::new("127.0.0.1".parse()?, port)
+    );
+    let base = base_url.unwrap_or(&default_url);
+    let mut dsn = url::Url::parse(base).context("invalid base URL")?;
+    anyhow::ensure!(
+        matches!(dsn.scheme(), "http" | "https")
+            && dsn.host_str().is_some()
+            && dsn.path() == "/"
+            && dsn.query().is_none()
+            && dsn.fragment().is_none()
+            && dsn.username().is_empty()
+            && dsn.password().is_none(),
+        "base URL must be an http(s) origin without path, credentials, query or fragment"
+    );
+    dsn.set_username(ingest_key)
+        .map_err(|_| anyhow::anyhow!("invalid base URL"))?;
+    dsn.set_path(&format!("/{project_id}"));
+    Ok(dsn.to_string())
+}

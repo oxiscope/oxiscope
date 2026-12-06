@@ -322,6 +322,42 @@ fn serve_readiness_exclusive_lock_and_shutdown() {
             .success(),
         "second server must reject shared data directory"
     );
+
+    // Remote mode on `oxiscope` binary against the live HTTP server
+    let cfg: Value = serde_json::from_slice(
+        &command(dir.path(), port)
+            .arg("config")
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let api_token = cfg["api_token"].as_str().unwrap();
+    let remote_url = format!("http://127.0.0.1:{port}");
+    let send_res = Command::new(env!("CARGO_BIN_EXE_oxiscope"))
+        .env("OXISCOPE_CONFIG_DIR", dir.path())
+        .args([
+            "--url",
+            &remote_url,
+            "--token",
+            api_token,
+            "logs",
+            "send",
+            "ERROR live server remote log probe",
+            "--service",
+            "cli-remote",
+        ])
+        .output()
+        .unwrap();
+    assert!(send_res.status.success());
+    let diag_res = Command::new(env!("CARGO_BIN_EXE_oxiscope"))
+        .env("OXISCOPE_CONFIG_DIR", dir.path())
+        .args(["--url", &remote_url, "--token", api_token, "diagnose"])
+        .output()
+        .unwrap();
+    assert!(diag_res.status.success());
+    let diag_v: Value = serde_json::from_slice(&diag_res.stdout).unwrap();
+    assert_eq!(diag_v["metrics"]["logs"]["error_logs"], 1);
     #[cfg(unix)]
     {
         assert!(

@@ -6,6 +6,7 @@ pub fn run(root: &Path) -> Result<()> {
     let packages = [
         "xtask",
         "oxi-server",
+        "oxi-cli",
         "oxi-ingest",
         "oxi-catalog",
         "oxi-mcp",

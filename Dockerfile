@@ -10,6 +10,7 @@ FROM debian:bookworm-slim
 RUN groupadd --gid 10001 oxiscope && useradd --uid 10001 --gid 10001 --no-create-home oxiscope \
     && mkdir /data && chown 10001:10001 /data
 COPY --from=build /src/target/release/oxiscope /usr/local/bin/oxiscope
+RUN ln -s /usr/local/bin/oxiscope /usr/local/bin/oxi
 USER 10001:10001
 ENV OXISCOPE_DATA_DIR=/data OXISCOPE_HOST=0.0.0.0 PORT=8080
 EXPOSE 8080
