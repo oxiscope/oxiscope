@@ -71,9 +71,17 @@ impl Options {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TargetRoute {
+    Envelope,
+    Tunnel,
+    OtlpProto,
+}
+
 #[derive(Clone)]
 struct Template {
     body: axum_bytes::Bytes,
+    route: TargetRoute,
     gzip: bool,
     uncompressed_bytes: usize,
 }
@@ -160,56 +168,188 @@ struct Stats {
     decoded_bytes: u64,
 }
 
-fn build_rails_template_pool(now_s: f64) -> Result<Vec<Template>> {
+fn build_fullstack_template_pool(now_s: f64, dsn: &str) -> Result<Vec<Template>> {
     let mut pool = Vec::with_capacity(100);
-    // 60% fast endpoints (8 spans, ~5.5 KiB)
-    for i in 0..60 {
-        let ep = format!("ProductsController#action_{}", i % 18);
+    // 35% Rails Web (legacy transaction + periodic session aggregate)
+    for i in 0..35 {
+        let ep = format!("ProductsController#action_{}", i % 15);
         pool.push(make_tx_template(
             &ep,
             "http.server",
-            8,
+            10,
             false,
             now_s,
             false,
-        )?);
-    }
-    // 25% medium endpoints (25 spans, ~15 KiB)
-    for i in 0..25 {
-        let ep = format!("OrdersController#medium_{}", i % 8);
-        pool.push(make_tx_template(
-            &ep,
-            "http.server",
-            25,
-            false,
-            now_s,
+            i % 10 == 0,
             false,
         )?);
     }
-    // 10% heavy N+1 gzipped endpoints (90 spans, ~44 KiB raw -> gzipped)
+    // 10% Rails Heavy Gzipped N+1 (90 spans, gzipped)
     for i in 0..10 {
         let ep = format!("ReportsController#heavy_n1_{}", i % 2);
-        pool.push(make_tx_template(&ep, "http.server", 90, true, now_s, true)?);
+        pool.push(make_tx_template(
+            &ep,
+            "http.server",
+            90,
+            true,
+            now_s,
+            true,
+            false,
+            false,
+        )?);
     }
-    // 5% ActiveJob / Sidekiq background jobs (6 spans)
-    for i in 0..5 {
+    // 15% Sidekiq Jobs (queue.sidekiq + periodic check_in)
+    for i in 0..15 {
         let ep = if i % 2 == 0 {
-            "OrderSyncJob"
+            "Sidekiq/OrderFulfillmentWorker"
         } else {
-            "InvoiceMailerJob"
+            "Sidekiq/InvoiceMailerWorker"
         };
         pool.push(make_tx_template(
             ep,
-            "queue.process",
+            "queue.sidekiq",
             6,
             false,
             now_s,
             false,
+            false,
+            i % 5 == 0,
         )?);
+    }
+    // 20% Next.js Server Sentry v11 SpanStreaming v2 (node)
+    for i in 0..20 {
+        let ep = format!("GET /api/orders/{}", i % 8);
+        pool.push(make_span_v2_template(&ep, now_s, None)?);
+    }
+    // 10% Next.js Browser via /api/tunnel (SpanStreaming v2 pageload + session)
+    for i in 0..10 {
+        let ep = format!("/products/{}", i % 5);
+        pool.push(make_span_v2_template(&ep, now_s, Some(dsn))?);
+    }
+    // 10% Native OTLP Binary Protobuf (/v1/traces)
+    let now_ns = (now_s.max(0.0) as u64) * 1_000_000_000;
+    for i in 0..10 {
+        let ep = format!("/api/otlp-sync/{}", i % 4);
+        let bytes = oxi_ingest::otlp::encode_sample_otlp_trace_proto(&ep, "nextjs-web", now_ns, 6);
+        let len = bytes.len();
+        pool.push(Template {
+            body: axum_bytes::Bytes::from_vec(bytes),
+            route: TargetRoute::OtlpProto,
+            gzip: false,
+            uncompressed_bytes: len,
+        });
     }
     Ok(pool)
 }
 
+fn make_span_v2_template(tx_name: &str, now_s: f64, tunnel_dsn: Option<&str>) -> Result<Template> {
+    let is_browser = tunnel_dsn.is_some();
+    let op = if is_browser {
+        "pageload"
+    } else {
+        "http.server"
+    };
+    let sdk = if is_browser {
+        "sentry.javascript.browser"
+    } else {
+        "sentry.javascript.node"
+    };
+    let release = if is_browser {
+        "nextjs-web@bench"
+    } else {
+        "nextjs-api@bench"
+    };
+    let dur_s = 0.032;
+    let start_s = now_s - dur_s;
+    let seg_id = "9ae145610f5a6948";
+    let trace_id = "fc9818a3c02c48529a6637071b6268d2";
+    let mut items = vec![json!({
+        "name": tx_name,
+        "span_id": seg_id,
+        "trace_id": trace_id,
+        "start_timestamp": start_s,
+        "end_timestamp": now_s,
+        "is_segment": true,
+        "status": "ok",
+        "attributes": {
+            "sentry.op": {"value": op, "type": "string"},
+            "sentry.segment.name": {"value": tx_name, "type": "string"},
+            "sentry.segment.id": {"value": seg_id, "type": "string"},
+            "sentry.sdk.name": {"value": sdk, "type": "string"},
+            "sentry.release": {"value": release, "type": "string"},
+            "sentry.environment": {"value": "production", "type": "string"}
+        }
+    })];
+    for s in 0..8 {
+        let t0 = start_s + (s as f64) * 0.003;
+        let t1 = t0 + 0.002;
+        let (child_op, name) = if is_browser {
+            ("ui.react.render", format!("ComponentRender_{s}"))
+        } else if s == 0 {
+            (
+                "http.client",
+                "POST https://inventory.example.test/check".to_owned(),
+            )
+        } else {
+            (
+                "db.prisma",
+                format!(
+                    "SELECT \"products\".* FROM \"products\" WHERE \"id\" = {} LIMIT 1",
+                    (s % 4) + 1
+                ),
+            )
+        };
+        items.push(json!({
+            "name": name,
+            "span_id": format!("{:016x}", s + 10),
+            "trace_id": trace_id,
+            "parent_span_id": seg_id,
+            "start_timestamp": t0,
+            "end_timestamp": t1,
+            "is_segment": false,
+            "status": "ok",
+            "attributes": {
+                "sentry.op": {"value": child_op, "type": "string"},
+                "sentry.segment.id": {"value": seg_id, "type": "string"}
+            }
+        }));
+    }
+    let span_json = json!({ "version": 2, "items": items }).to_string();
+    let header = match tunnel_dsn {
+        Some(dsn) => json!({ "dsn": dsn, "sdk": { "name": sdk, "version": "11.8.0" } }),
+        None => json!({ "sdk": { "name": sdk, "version": "11.8.0" } }),
+    };
+    let mut envelope = format!(
+        "{header}\n{{\"type\":\"span\",\"length\":{}}}\n{span_json}\n",
+        span_json.len()
+    );
+    if is_browser {
+        let sess = json!({
+            "init": true,
+            "status": "ok",
+            "started": now_s,
+            "attrs": { "release": release, "environment": "production" }
+        })
+        .to_string();
+        envelope.push_str(&format!(
+            "{{\"type\":\"session\",\"length\":{}}}\n{sess}\n",
+            sess.len()
+        ));
+    }
+    let len = envelope.len();
+    Ok(Template {
+        body: axum_bytes::Bytes::from_vec(envelope.into_bytes()),
+        route: if is_browser {
+            TargetRoute::Tunnel
+        } else {
+            TargetRoute::Envelope
+        },
+        gzip: false,
+        uncompressed_bytes: len,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn make_tx_template(
     tx_name: &str,
     op: &str,
@@ -217,6 +357,8 @@ fn make_tx_template(
     n_plus_one: bool,
     now_s: f64,
     gzip: bool,
+    with_session: bool,
+    with_check_in: bool,
 ) -> Result<Template> {
     let mut spans = Vec::with_capacity(span_count);
     let dur_s = if n_plus_one { 0.145 } else { 0.024 };
@@ -259,6 +401,7 @@ fn make_tx_template(
     }
     let tx_json = json!({
         "type": "transaction",
+        "platform": "ruby",
         "transaction": tx_name,
         "environment": "production",
         "release": "rails-shop@bench",
@@ -275,11 +418,37 @@ fn make_tx_template(
         "spans": spans
     })
     .to_string();
-    let envelope = format!(
-        "{{\"sdk\":{{\"name\":\"sentry.ruby.rails\",\"version\":\"5.22.0\"}}}}\n{{\"type\":\"transaction\",\"length\":{}}}\n{}\n",
+    let mut envelope = format!(
+        "{{\"sdk\":{{\"name\":\"sentry.ruby.rails\",\"version\":\"5.28.1\"}}}}\n{{\"type\":\"transaction\",\"length\":{}}}\n{}\n",
         tx_json.len(),
         tx_json
     );
+    if with_session {
+        let sessions = json!({
+            "attrs": { "release": "rails-shop@bench", "environment": "production" },
+            "aggregates": [{ "started": now_s, "exited": 10, "errored": 0, "crashed": 0 }]
+        })
+        .to_string();
+        envelope.push_str(&format!(
+            "{{\"type\":\"sessions\",\"length\":{}}}\n{}\n",
+            sessions.len(),
+            sessions
+        ));
+    }
+    if with_check_in {
+        let check_in = json!({
+            "monitor_slug": "sidekiq-fulfillment-heartbeat",
+            "status": "ok",
+            "duration": 0.025,
+            "environment": "production"
+        })
+        .to_string();
+        envelope.push_str(&format!(
+            "{{\"type\":\"check_in\",\"length\":{}}}\n{}\n",
+            check_in.len(),
+            check_in
+        ));
+    }
     let uncompressed_bytes = envelope.len();
     let wire = if gzip {
         let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
@@ -290,6 +459,7 @@ fn make_tx_template(
     };
     Ok(Template {
         body: axum_bytes::Bytes::from_vec(wire),
+        route: TargetRoute::Envelope,
         gzip,
         uncompressed_bytes,
     })
@@ -321,6 +491,14 @@ pub async fn run(root: &Path, options: Options) -> Result<()> {
     let (ingest_key, project_id, api_token) = load_credentials(&options)?;
     let base = options.base_url.trim_end_matches('/').to_owned();
     let ingest_url = format!("{base}/api/{project_id}/envelope/?sentry_key={ingest_key}");
+    let tunnel_url = format!("{base}/api/tunnel");
+    let otlp_url = format!("{base}/v1/traces");
+    let full_dsn = format!(
+        "{}://{}@{}/{project_id}",
+        reqwest::Url::parse(&base)?.scheme(),
+        ingest_key,
+        reqwest::Url::parse(&base)?.authority()
+    );
 
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(options.timeout_secs))
@@ -340,7 +518,7 @@ pub async fn run(root: &Path, options: Options) -> Result<()> {
 
     let now_s = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs_f64();
     let run_since_ms = ((now_s - 60.0) * 1000.0) as i64;
-    let pool = Arc::new(build_rails_template_pool(now_s)?);
+    let pool = Arc::new(build_fullstack_template_pool(now_s, &full_dsn)?);
 
     let total_requests = options.rate * options.seconds;
     let stats = Arc::new(Mutex::new(Stats::default()));
@@ -349,7 +527,7 @@ pub async fn run(root: &Path, options: Options) -> Result<()> {
     let stop_readers = Arc::new(AtomicBool::new(false));
     let reader_errors = Arc::new(AtomicUsize::new(0));
 
-    // Background dashboard reader simulating live Skylight UI queries during load
+    // Background dashboard reader simulating live OTel+Sentry UI queries during load
     let r_client = client.clone();
     let r_base = base.clone();
     let r_token = api_token.clone();
@@ -358,12 +536,18 @@ pub async fn run(root: &Path, options: Options) -> Result<()> {
     let r_stop = stop_readers.clone();
     let r_errs = reader_errors.clone();
     let reader_task = tokio::spawn(async move {
+        let mut step = 0usize;
         while !r_stop.load(Ordering::Relaxed) {
+            let path = match step % 4 {
+                0 => format!("/api/v1/apm/endpoints?project_id={r_proj}&limit=30"),
+                1 => format!("/api/v1/apm/n-plus-one?project_id={r_proj}&limit=20"),
+                2 => format!("/api/v1/issues?project_id={r_proj}&category=performance&limit=20"),
+                _ => format!("/api/v1/releases?project_id={r_proj}&limit=20"),
+            };
+            step = step.wrapping_add(1);
             let t0 = Instant::now();
             let res = r_client
-                .get(format!(
-                    "{r_base}/api/v1/apm/endpoints?project_id={r_proj}&limit=30"
-                ))
+                .get(format!("{r_base}{path}"))
                 .bearer_auth(&r_token)
                 .send()
                 .await;
@@ -390,7 +574,10 @@ pub async fn run(root: &Path, options: Options) -> Result<()> {
     for pacer_id in 0..pacers {
         let pool = pool.clone();
         let client = client.clone();
-        let url = ingest_url.clone();
+        let env_url = ingest_url.clone();
+        let tun_url = tunnel_url.clone();
+        let o_url = otlp_url.clone();
+        let auth_bearer = format!("Bearer {ingest_key}");
         let sem = sem.clone();
         let stats = stats.clone();
         let seq_counter = seq_counter.clone();
@@ -422,14 +609,21 @@ pub async fn run(root: &Path, options: Options) -> Result<()> {
                 let seq = seq_counter.fetch_add(1, Ordering::Relaxed);
                 let is_error = error_every > 0 && seq.is_multiple_of(error_every);
                 let tpl = &pool[idx % pool.len()];
-                let body_opt = if is_error {
+                let (route, body, gzip, wire_len, dec_len) = if is_error {
                     let eid = format!("{:032x}", 0xE000_0000_u128 + seq as u128 + 1);
                     let ev = format!(
                         "{{\"event_id\":\"{eid}\"}}\n{{\"type\":\"event\"}}\n{{\"event_id\":\"{eid}\",\"message\":\"bench error {seq}\",\"contexts\":{{\"trace\":{{\"trace_id\":\"1234567890abcdef1234567890abcdef\"}}}}}}\n"
                     );
-                    (reqwest::Body::from(ev.clone()), false, ev.len(), ev.len())
+                    (
+                        TargetRoute::Envelope,
+                        reqwest::Body::from(ev.clone()),
+                        false,
+                        ev.len(),
+                        ev.len(),
+                    )
                 } else {
                     (
+                        tpl.route,
                         tpl.body.to_body(),
                         tpl.gzip,
                         tpl.body.len(),
@@ -438,14 +632,25 @@ pub async fn run(root: &Path, options: Options) -> Result<()> {
                 };
 
                 let client = client.clone();
-                let url = url.clone();
+                let target_url = match route {
+                    TargetRoute::Envelope => env_url.clone(),
+                    TargetRoute::Tunnel => tun_url.clone(),
+                    TargetRoute::OtlpProto => o_url.clone(),
+                };
+                let auth_header = (route == TargetRoute::OtlpProto).then(|| auth_bearer.clone());
                 let stats = stats.clone();
                 req_tasks.spawn(async move {
                     let _permit = permit;
-                    let (body, gzip, wire_len, dec_len) = body_opt;
-                    let mut req = client
-                        .post(&url)
-                        .header("content-type", "application/x-sentry-envelope");
+                    let mut req = client.post(&target_url).header(
+                        "content-type",
+                        match route {
+                            TargetRoute::OtlpProto => "application/x-protobuf",
+                            _ => "application/x-sentry-envelope",
+                        },
+                    );
+                    if let Some(auth) = auth_header {
+                        req = req.header("authorization", auth);
+                    }
                     if gzip {
                         req = req.header("content-encoding", "gzip");
                     }
@@ -527,6 +732,26 @@ pub async fn run(root: &Path, options: Options) -> Result<()> {
         .error_for_status()?
         .json()
         .await?;
+    let releases_resp: Value = client
+        .get(format!(
+            "{base}/api/v1/releases?project_id={project_id}&since_ms={run_since_ms}&until_ms={run_until_ms}&limit=50"
+        ))
+        .bearer_auth(&api_token)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let monitors_resp: Value = client
+        .get(format!(
+            "{base}/api/v1/monitors?project_id={project_id}&limit=50"
+        ))
+        .bearer_auth(&api_token)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
 
     let st = stats.lock().unwrap();
     let ack_total = st.ack_tx + st.ack_err;
@@ -573,6 +798,8 @@ pub async fn run(root: &Path, options: Options) -> Result<()> {
             "indexed_error_delta": indexed_err_delta,
             "error_match": indexed_err_delta == st.ack_err,
             "endpoint_rows": endpoints_resp["items"].as_array().map_or(0, |a| a.len()),
+            "release_rows": releases_resp["items"].as_array().map_or(0, |a| a.len()),
+            "monitor_rows": monitors_resp["items"].as_array().map_or(0, |a| a.len()),
         }
     });
 
@@ -607,21 +834,46 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rails_template_pool_decodes_cleanly_in_oxi_ingest() {
-        let pool = build_rails_template_pool(1_764_974_880.0).unwrap();
+    fn fullstack_template_pool_decodes_cleanly_in_oxi_ingest() {
+        let pool = build_fullstack_template_pool(
+            1_764_974_880.0,
+            "http://11111111111111111111111111111111@localhost:8080/1",
+        )
+        .unwrap();
         assert_eq!(pool.len(), 100);
         let mut gzipped = 0usize;
+        let mut tunnels = 0usize;
+        let mut otlp = 0usize;
         for tpl in &pool {
-            let enc = if tpl.gzip {
-                gzipped += 1;
-                "gzip"
-            } else {
-                ""
-            };
-            let decoded = oxi_ingest::decode(&tpl.body.0, enc).unwrap();
-            assert_eq!(decoded.transactions.len(), 1);
+            match tpl.route {
+                TargetRoute::OtlpProto => {
+                    otlp += 1;
+                    let dec = oxi_ingest::otlp::decode_otlp_traces(
+                        &tpl.body.0,
+                        "",
+                        "application/x-protobuf",
+                    )
+                    .unwrap();
+                    assert_eq!(dec.transactions.len(), 1);
+                }
+                TargetRoute::Envelope | TargetRoute::Tunnel => {
+                    if tpl.route == TargetRoute::Tunnel {
+                        tunnels += 1;
+                    }
+                    let enc = if tpl.gzip {
+                        gzipped += 1;
+                        "gzip"
+                    } else {
+                        ""
+                    };
+                    let decoded = oxi_ingest::decode(&tpl.body.0, enc).unwrap();
+                    assert_eq!(decoded.transactions.len(), 1);
+                }
+            }
         }
         assert_eq!(gzipped, 10);
+        assert_eq!(tunnels, 10);
+        assert_eq!(otlp, 10);
     }
 
     #[test]

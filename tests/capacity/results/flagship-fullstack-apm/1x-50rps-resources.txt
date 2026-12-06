@@ -1,0 +1,1 @@
+RESOURCE_SUMMARY tier=1x-50rps cpu_cores=0.037 vmhwm_mib=13.22 disk_mib=3.19

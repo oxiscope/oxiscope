@@ -1,0 +1,1 @@
+RESOURCE_SUMMARY tier=10x-500rps cpu_cores=0.057 vmhwm_mib=13.40 disk_mib=4.80

@@ -1,0 +1,5 @@
+Linux 7.2.15-1-omarchy x86_64
+model name	: AMD RYZEN AI MAX+ 395 w/ Radeon 8060S
+32
+15eb038edf94af1ffc785a14923d88038b9402aa0265c678cb1b38c72e9bd3e3  /home/linyiru/oxiscope-apm-bench/target/release/oxiscope
+e7285bc59e3874b9eb3439ccd11ffc6dfeea5109729326d2ea5a63740f0a4529  /home/linyiru/oxiscope-apm-bench/target/release/xtask

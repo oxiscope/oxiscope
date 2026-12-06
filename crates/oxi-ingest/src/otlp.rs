@@ -36,6 +36,76 @@ pub fn encode_otlp_response_proto(rejected_spans: i64) -> Vec<u8> {
     resp.encode_to_vec()
 }
 
+pub fn encode_sample_otlp_trace_proto(
+    tx_name: &str,
+    service_name: &str,
+    base_ns: u64,
+    child_sql_spans: usize,
+) -> Vec<u8> {
+    let kv = |k: &str, v: &str| wire::KeyValue {
+        key: k.to_owned(),
+        value: Some(wire::AnyValue {
+            value: Some(wire::any_value::Value::StringValue(v.to_owned())),
+        }),
+    };
+    let trace_id = vec![0xab; 16];
+    let root_id = vec![0x01; 8];
+    let mut spans = Vec::with_capacity(1 + child_sql_spans);
+    spans.push(wire::Span {
+        trace_id: trace_id.clone(),
+        span_id: root_id.clone(),
+        trace_state: String::new(),
+        parent_span_id: vec![],
+        name: tx_name.to_owned(),
+        kind: 2,
+        start_time_unix_nano: base_ns,
+        end_time_unix_nano: base_ns + 28_000_000,
+        attributes: vec![kv("http.request.method", "GET"), kv("http.route", tx_name)],
+        events: vec![],
+        status: None,
+    });
+    for i in 0..child_sql_spans {
+        let s0 = base_ns + ((i as u64) + 1) * 2_000_000;
+        spans.push(wire::Span {
+            trace_id: trace_id.clone(),
+            span_id: vec![0x10 + (i as u8); 8],
+            trace_state: String::new(),
+            parent_span_id: root_id.clone(),
+            name: "SELECT items".to_owned(),
+            kind: 3,
+            start_time_unix_nano: s0,
+            end_time_unix_nano: s0 + 1_200_000,
+            attributes: vec![
+                kv("db.system", "postgresql"),
+                kv(
+                    "db.query.text",
+                    &format!("SELECT \"items\".* FROM \"items\" WHERE \"id\" = {}", i + 1),
+                ),
+            ],
+            events: vec![],
+            status: None,
+        });
+    }
+    wire::ExportTraceServiceRequest {
+        resource_spans: vec![wire::ResourceSpans {
+            resource: Some(wire::Resource {
+                attributes: vec![
+                    kv("service.name", service_name),
+                    kv("telemetry.sdk.language", "nodejs"),
+                    kv("deployment.environment.name", "production"),
+                ],
+            }),
+            scope_spans: vec![wire::ScopeSpans {
+                scope: None,
+                spans,
+                schema_url: String::new(),
+            }],
+            schema_url: String::new(),
+        }],
+    }
+    .encode_to_vec()
+}
+
 pub fn decode_otlp_traces(
     body: &[u8],
     encoding: &str,
