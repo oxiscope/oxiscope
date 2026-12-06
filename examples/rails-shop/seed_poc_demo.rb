@@ -86,9 +86,39 @@ Dir.mktmpdir("oxiscope-poc-seed-") do |tmpdir|
 
   3.times { mock.get("/api/products") }
   5.times { mock.get("/orders/1") }
-  2.times { mock.post("/checkouts") }
+  2.times { mock.post("/checkouts", "HTTP_ACCEPT" => "application/json") }
   mock.post("/checkouts?fail=1")
   2.times { mock.get("/reports/heavy") }
+  4.times do
+    mock.post(
+      "/graphql",
+      "CONTENT_TYPE" => "application/json",
+      "HTTP_ACCEPT" => "application/json",
+      input: JSON.generate(
+        operationName: "GetCatalogDashboard",
+        query: "query GetCatalogDashboard { products { id } }",
+        variables: { slow: false }
+      )
+    )
+  end
+  2.times do
+    mock.post(
+      "/graphql",
+      "CONTENT_TYPE" => "application/json",
+      "HTTP_ACCEPT" => "application/json",
+      input: JSON.generate(
+        operationName: "GetCatalogDashboard",
+        query: "query GetCatalogDashboard { products { id } }",
+        variables: { slow: true }
+      )
+    )
+  end
+  mock.post(
+    "/graphql",
+    "CONTENT_TYPE" => "application/json",
+    "HTTP_ACCEPT" => "application/json",
+    input: JSON.generate(query: "{ products { id } }")
+  )
   OrderSyncJob.perform_now(1)
   OrderFulfillmentWorker.new.perform(1)
   NightlySettlementCronWorker.new.perform

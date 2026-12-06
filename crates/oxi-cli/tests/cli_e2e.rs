@@ -222,7 +222,7 @@ async fn spawn_store_http_adapter(
                 } else {
                     let mut guard = st.lock().unwrap();
                     match (method, path) {
-                        ("GET", "/api/v1/capabilities") => ("200 OK", json!({"schema_version":6})),
+                        ("GET", "/api/v1/capabilities") => ("200 OK", json!({"schema_version":7})),
                         ("GET", "/api/v1/queue") => ("200 OK", guard.queue_stats().unwrap()),
                         ("GET", "/api/v1/projects") => {
                             ("200 OK", json!({"items": guard.projects().unwrap()}))
@@ -403,13 +403,52 @@ async fn spawn_store_http_adapter(
                                 .unwrap(),
                         ),
                         ("GET", "/api/v1/apm/endpoints/detail") => match guard
-                            .apm_endpoint_detail(&oxi_catalog::apm::EndpointDetailQuery {
+                            .apm_endpoint_detail_with_options(
+                                &oxi_catalog::apm::EndpointDetailQuery {
+                                    project_id: pid,
+                                    environment: None,
+                                    transaction_name: params
+                                        .get("transaction")
+                                        .cloned()
+                                        .unwrap_or_default(),
+                                    since_ms,
+                                    until_ms,
+                                },
+                                params.get("segment").map(String::as_str),
+                                &oxi_catalog::apm::AggregateTraceOptions {
+                                    latency_range: params
+                                        .get("latency_range")
+                                        .cloned()
+                                        .unwrap_or_else(|| "full".into()),
+                                    node_id: params.get("node_id").and_then(|s| s.parse().ok()),
+                                    depth: params
+                                        .get("depth")
+                                        .and_then(|s| s.parse().ok())
+                                        .unwrap_or(2),
+                                },
+                            )
+                            .unwrap()
+                        {
+                            Some(v) => ("200 OK", v),
+                            None => ("404 Not Found", json!({"error":"not found"})),
+                        },
+                        ("GET", "/api/v1/apm/endpoints/trace-node") => match guard
+                            .apm_endpoint_trace_node(&oxi_catalog::apm::TraceNodeDetailQuery {
                                 project_id: pid,
                                 environment: None,
                                 transaction_name: params
                                     .get("transaction")
                                     .cloned()
                                     .unwrap_or_default(),
+                                segment: params.get("segment").cloned(),
+                                latency_range: params
+                                    .get("latency_range")
+                                    .cloned()
+                                    .unwrap_or_else(|| "full".into()),
+                                node_id: params
+                                    .get("node_id")
+                                    .and_then(|s| s.parse().ok())
+                                    .unwrap_or(0),
                                 since_ms,
                                 until_ms,
                             })
@@ -655,6 +694,21 @@ async fn oxi_cli_local_and_remote_agent_workflows_and_logs() {
         vec!["--format", "md", "logs", "query"],
         vec!["--format", "md", "issue", "context", &err_issue_id],
         vec!["--format", "md", "endpoints"],
+        vec![
+            "--format",
+            "md",
+            "endpoint",
+            "OrdersController#create",
+            "--latency-range",
+            "slowest",
+        ],
+        vec![
+            "--format",
+            "md",
+            "trace-node",
+            "OrdersController#create",
+            "0",
+        ],
         vec!["--format", "md", "issues"],
         vec!["--format", "md", "trace", &trace_id],
         vec!["n-plus-one"],
@@ -693,7 +747,11 @@ async fn oxi_cli_local_and_remote_agent_workflows_and_logs() {
         ("list_endpoints", json!({"project_id": 1})),
         (
             "get_endpoint_detail",
-            json!({"transaction": "OrdersController#create"}),
+            json!({"transaction": "OrdersController#create", "latency_range": "slowest"}),
+        ),
+        (
+            "get_trace_node_detail",
+            json!({"transaction": "OrdersController#create", "node_id": 0}),
         ),
         ("list_n_plus_one", json!({"project_id": 1})),
         ("get_trace", json!({"trace_id": trace_id})),

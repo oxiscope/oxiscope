@@ -4,7 +4,7 @@ use crate::profile::{load_profiles, normalize_server_url};
 use anyhow::{Context, Result};
 use oxi_catalog::{
     IssueListQuery, Store,
-    apm::{EndpointDetailQuery, EndpointListQuery},
+    apm::{AggregateTraceOptions, EndpointDetailQuery, EndpointListQuery, TraceNodeDetailQuery},
     logs::{DiagnoseQuery, LogListQuery, LogPatternQuery, LogStatsQuery},
 };
 use oxi_ingest::logs::ExtractedLog;
@@ -252,7 +252,7 @@ impl Backend {
                 Ok(json!({
                     "mode": "local",
                     "data_dir": data_dir,
-                    "schema_version": 6,
+                    "schema_version": 7,
                     "queue": queue,
                     "projects": projects,
                 }))
@@ -454,10 +454,20 @@ impl Backend {
     }
 
     pub async fn endpoint_detail(&self, q: &EndpointDetailQuery) -> Result<Value> {
+        self.endpoint_detail_with_options(q, None, &AggregateTraceOptions::default())
+            .await
+    }
+
+    pub async fn endpoint_detail_with_options(
+        &self,
+        q: &EndpointDetailQuery,
+        segment: Option<&str>,
+        opts: &AggregateTraceOptions,
+    ) -> Result<Value> {
         match self {
             Backend::Local { .. } => self
                 .open_local_store(true)?
-                .apm_endpoint_detail(q)?
+                .apm_endpoint_detail_with_options(q, segment, opts)?
                 .ok_or_else(|| CliError::new("endpoint_not_found", "endpoint not found").into()),
             Backend::Remote { .. } => {
                 let mut params = vec![
@@ -465,11 +475,46 @@ impl Backend {
                     ("transaction", q.transaction_name.clone()),
                     ("since_ms", q.since_ms.to_string()),
                     ("until_ms", q.until_ms.to_string()),
+                    ("latency_range", opts.latency_range.clone()),
+                    ("depth", opts.depth.to_string()),
                 ];
                 if let Some(env) = &q.environment {
                     params.push(("environment", env.clone()));
                 }
+                if let Some(seg) = segment.filter(|s| !s.is_empty()) {
+                    params.push(("segment", seg.to_owned()));
+                }
+                if let Some(nid) = opts.node_id {
+                    params.push(("node_id", nid.to_string()));
+                }
                 self.http_get("/api/v1/apm/endpoints/detail", &params).await
+            }
+        }
+    }
+
+    pub async fn endpoint_trace_node(&self, q: &TraceNodeDetailQuery) -> Result<Value> {
+        match self {
+            Backend::Local { .. } => self
+                .open_local_store(true)?
+                .apm_endpoint_trace_node(q)?
+                .ok_or_else(|| CliError::new("node_not_found", "trace node not found").into()),
+            Backend::Remote { .. } => {
+                let mut params = vec![
+                    ("project_id", q.project_id.to_string()),
+                    ("transaction", q.transaction_name.clone()),
+                    ("node_id", q.node_id.to_string()),
+                    ("latency_range", q.latency_range.clone()),
+                    ("since_ms", q.since_ms.to_string()),
+                    ("until_ms", q.until_ms.to_string()),
+                ];
+                if let Some(env) = &q.environment {
+                    params.push(("environment", env.clone()));
+                }
+                if let Some(seg) = &q.segment {
+                    params.push(("segment", seg.clone()));
+                }
+                self.http_get("/api/v1/apm/endpoints/trace-node", &params)
+                    .await
             }
         }
     }
@@ -717,8 +762,18 @@ impl oxi_mcp::McpBackend for Backend {
         self.endpoints(&q).await
     }
 
-    async fn endpoint_detail(&self, q: EndpointDetailQuery) -> Result<Value> {
-        Self::endpoint_detail(self, &q).await
+    async fn endpoint_detail(
+        &self,
+        q: EndpointDetailQuery,
+        segment: Option<String>,
+        opts: AggregateTraceOptions,
+    ) -> Result<Value> {
+        self.endpoint_detail_with_options(&q, segment.as_deref(), &opts)
+            .await
+    }
+
+    async fn trace_node_detail(&self, q: TraceNodeDetailQuery) -> Result<Value> {
+        self.endpoint_trace_node(&q).await
     }
 
     async fn list_n_plus_one(

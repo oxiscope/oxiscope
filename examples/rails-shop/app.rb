@@ -136,6 +136,7 @@ module RailsShop
       get "/orders/:id", to: "orders#show"
       post "/checkouts", to: "checkouts#create"
       get "/reports/heavy", to: "reports#heavy"
+      post "/graphql", to: "graphql#execute"
     end
   end
 end
@@ -238,5 +239,47 @@ class ReportsController < ActionController::Base
     TaxSignatureCalculator.new.compute_digest(order_id: 0, total_cents: rows.size, iterations: 85_000)
     Sentry.set_tags(report_batch: "heavy", payload_pad: "p" * 2048)
     render json: { count: rows.size }
+  end
+end
+
+class GraphqlController < ActionController::Base
+  skip_forgery_protection
+
+  def execute
+    payload = request.raw_post.to_s.empty? ? {} : JSON.parse(request.raw_post)
+    query_str = payload["query"].to_s
+    op_name = payload["operationName"].to_s
+    slow = payload.dig("variables", "slow") == true
+
+    Sentry.with_child_span(op: "http.middleware", description: "Rack::Runtime") do
+      Sentry.with_child_span(op: "http.middleware", description: "Rack::ETag") do
+        Sentry.with_child_span(op: "http.middleware", description: "Rack::Attack") do
+          Sentry.with_child_span(op: "graphql.execute", description: "graphql.execute") do
+            Sentry.with_child_span(op: "graphql.parse", description: "graphql.parse") do |sp|
+              sp&.set_data("graphql.document", query_str)
+            end
+            if !op_name.empty?
+              Sentry.with_child_span(
+                op: "graphql.execute_query",
+                description: "graphql.execute_query: #{op_name}"
+              ) do
+                if slow
+                  ActiveRecord::Base.uncached do
+                    Order.find(1).line_items.each { |li| CatalogPricingService.new.line_item_payload(li) }
+                  end
+                  sleep 0.035
+                else
+                  Product.limit(3).pluck(:id)
+                end
+              end
+            else
+              Product.limit(2).pluck(:id)
+            end
+          end
+        end
+      end
+    end
+
+    render json: { data: { ok: true, slow: slow } }
   end
 end

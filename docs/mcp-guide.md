@@ -65,7 +65,7 @@ claude mcp add --transport http oxiscope http://127.0.0.1:8080/mcp \
 
 ## 3. Exposed MCP Capabilities
 
-### Tools (15 Read-Only + 1 Opt-In Write)
+### Tools (16 Read-Only + 1 Opt-In Write)
 
 | Tool | Read-Only | Purpose |
 | :--- | :--- | :--- |
@@ -75,8 +75,9 @@ claude mcp add --transport http oxiscope http://127.0.0.1:8080/mcp \
 | `list_issues` | Yes | Filter unified error & performance issues (`project_id`, `status`, `category`, `limit`, `offset`) |
 | `get_issue_context` | Yes | Issue details, correlated logs, and latest representative event (bounded to 24 KiB) |
 | `get_event` | Yes | Full error event payload by `event_id` (bounded to 24 KiB) |
-| `list_endpoints` | Yes | Endpoints ranked by Impact / User Misery score (`op_class`, `window_minutes`, `p50`/`p95`/`p99`, breakdown) |
-| `get_endpoint_detail` | Yes | Histogram buckets, SQL queries with multi-frame `call_stack` & N+1 flags, `top_functions`, and exemplar traces |
+| `list_endpoints` | Yes | Endpoints ranked by Impact / User Misery score (`op_class`, `window_minutes`, `p50`/`p95`/`p99`, `segments`, breakdown) |
+| `get_endpoint_detail` | Yes | Histogram buckets, per-segment latency (`segment`), Skylight-style `aggregate_trace` (`latency_range`: `full`/`fastest`/`slowest`, `node_id` expansion, `until_ms`), SQL queries with multi-frame `call_stack` & N+1 markers, method hotspots, and exemplar traces |
+| `get_trace_node_detail` | Yes | Inspect a single `[#node_id]` from `aggregate_trace`: full normalized SQL/span description, occurrence %, average/max reps, and multi-frame in-app `call_stack` |
 | `list_n_plus_one` | Yes | Top repeated N+1 SQL offenders with call stacks |
 | `get_trace` | Yes | Sampled trace with Skylight collapsed `event_sequence`, linked errors, correlated logs, and profile summary |
 | `get_trace_profile` | Yes | Focused StackProf / CPU hotspots (`top_functions`, `in_app_only`, `limit`) |

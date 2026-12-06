@@ -199,10 +199,45 @@ Dir.mktmpdir("oxiscope-rails-e2e-") do |tmpdir|
       abort("products failed: #{r.status} #{r.body}") unless r.status == 200
     end
     3.times { abort("orders/1 failed") unless mock.get("/orders/1").status == 200 }
-    abort("checkout ok failed") unless mock.post("/checkouts").status == 200
+    abort("checkout ok failed") unless mock.post("/checkouts", "HTTP_ACCEPT" => "application/json").status == 200
     fail_res = mock.post("/checkouts?fail=1")
     abort("expected 500 on checkout?fail=1, got #{fail_res.status}") unless fail_res.status == 500
     abort("reports/heavy failed") unless mock.get("/reports/heavy").status == 200
+
+    # Exercise GraphQL endpoint (fast baseline, slow N+1 tail, and anonymous query)
+    4.times do
+      res = mock.post(
+        "/graphql",
+        "CONTENT_TYPE" => "application/json",
+        "HTTP_ACCEPT" => "application/json",
+        input: JSON.generate(
+          operationName: "GetCatalogDashboard",
+          query: "query GetCatalogDashboard { products { id } }",
+          variables: { slow: false }
+        )
+      )
+      abort("graphql fast failed: #{res.status}") unless res.status == 200
+    end
+    2.times do
+      res = mock.post(
+        "/graphql",
+        "CONTENT_TYPE" => "application/json",
+        "HTTP_ACCEPT" => "application/json",
+        input: JSON.generate(
+          operationName: "GetCatalogDashboard",
+          query: "query GetCatalogDashboard { products { id } }",
+          variables: { slow: true }
+        )
+      )
+      abort("graphql slow failed: #{res.status}") unless res.status == 200
+    end
+    anon_gql = mock.post(
+      "/graphql",
+      "CONTENT_TYPE" => "application/json",
+      "HTTP_ACCEPT" => "application/json",
+      input: JSON.generate(query: "{ products { id } }")
+    )
+    abort("graphql anonymous failed: #{anon_gql.status}") unless anon_gql.status == 200
 
     OrderSyncJob.perform_now(1)
 
@@ -253,9 +288,39 @@ Dir.mktmpdir("oxiscope-rails-e2e-") do |tmpdir|
     endpoints = http_json(:get, "#{base_url}/api/v1/apm/endpoints?project_id=#{project_id}&limit=50", token: api_token)
     names = endpoints.fetch("items").map { |i| i["transaction"] }
     puts "Endpoints captured: #{names.join(', ')}"
-    %w[ProductsController#index OrdersController#show CheckoutsController#create ReportsController#heavy OrderSyncJob].each do |expected|
+    %w[
+      ProductsController#index
+      OrdersController#show
+      CheckoutsController#create
+      ReportsController#heavy
+      OrderSyncJob
+      graphql:GetCatalogDashboard
+      graphql:[anonymous]
+    ].each do |expected|
       raise "Missing expected transaction #{expected}; got #{names}" unless names.include?(expected)
     end
+    gql_ep = endpoints["items"].find { |i| i["transaction"] == "graphql:GetCatalogDashboard" }
+    raise "Expected graphql:GetCatalogDashboard json segment; got #{gql_ep}" unless gql_ep&.fetch("segments", [])&.any? { |s| s["segment"] == "json" }
+
+    gql_fast = http_json(
+      :get,
+      "#{base_url}/api/v1/apm/endpoints/detail?project_id=#{project_id}&transaction=#{URI.encode_www_form_component('graphql:GetCatalogDashboard')}&latency_range=fastest&depth=5",
+      token: api_token
+    )
+    gql_slow = http_json(
+      :get,
+      "#{base_url}/api/v1/apm/endpoints/detail?project_id=#{project_id}&transaction=#{URI.encode_www_form_component('graphql:GetCatalogDashboard')}&latency_range=slowest&depth=5",
+      token: api_token
+    )
+    fast_ms = gql_fast.dig("aggregate_trace", "nodes", 0, "avg_duration_ms").to_f
+    slow_ms = gql_slow.dig("aggregate_trace", "nodes", 0, "avg_duration_ms").to_f
+    raise "Expected slowest aggregate trace (#{slow_ms}ms) >> fastest (#{fast_ms}ms)" unless slow_ms > fast_ms * 2.5
+    slow_tree = gql_slow.dig("aggregate_trace", "tree_text").to_s
+    raise "Expected collapsed middleware chain in aggregate trace; got:\n#{slow_tree}" unless slow_tree.include?("3 middleware layers")
+    raise "Expected SELECT FROM products in slowest GraphQL tree; got:\n#{slow_tree}" unless slow_tree.include?("SELECT FROM products")
+    gql_n1_node = gql_slow.dig("aggregate_trace", "issues", 0, "node_id")
+    raise "Expected N+1 issue node_id in GraphQL aggregate trace; got #{gql_slow['aggregate_trace']}" unless gql_n1_node
+    puts "GraphQL + Aggregate Trace verified: fast=#{fast_ms}ms vs slow=#{slow_ms}ms, node_id=#{gql_n1_node}"
     orders_ep = endpoints["items"].find { |i| i["transaction"] == "OrdersController#show" }
     raise "Expected platform == ruby on OrdersController#show" unless orders_ep["platform"] == "ruby"
     raise "Expected impact_score & user_misery & apdex on OrdersController#show" unless orders_ep.key?("impact_score") && orders_ep.key?("user_misery") && orders_ep.key?("apdex")
@@ -362,7 +427,32 @@ Dir.mktmpdir("oxiscope-rails-e2e-") do |tmpdir|
     prof_rpc = parse_mcp_body.call(mcp_prof.body)
     prof_text = prof_rpc.dig("result", "content", 0, "text").to_s
     raise "Expected TaxSignatureCalculator in MCP get_trace_profile response; got #{prof_rpc}" unless prof_text.include?("TaxSignatureCalculator")
-    puts "Official rmcp Streamable HTTP `/mcp` verified!"
+
+    mcp_node = Net::HTTP.post(
+      mcp_uri,
+      JSON.generate(
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: {
+          name: "get_trace_node_detail",
+          arguments: {
+            project_id: project_id,
+            transaction: "graphql:GetCatalogDashboard",
+            latency_range: "slowest",
+            node_id: gql_n1_node
+          }
+        }
+      ),
+      mcp_headers
+    )
+    raise "MCP get_trace_node_detail failed: #{mcp_node.code} #{mcp_node.body}" unless mcp_node.is_a?(Net::HTTPSuccess)
+    node_rpc = parse_mcp_body.call(mcp_node.body)
+    node_json = JSON.parse(node_rpc.dig("result", "content", 0, "text").to_s)
+    unless node_json["is_n_plus_one"] == true && node_json.fetch("call_stack").any? { |f| f.include?("catalog_pricing_service.rb") }
+      raise "Expected multi-frame N+1 call_stack in MCP get_trace_node_detail; got #{node_json}"
+    end
+    puts "Official rmcp Streamable HTTP `/mcp` + `get_trace_node_detail` verified!"
 
     n1 = http_json(:get, "#{base_url}/api/v1/apm/n-plus-one?project_id=#{project_id}", token: api_token)
     n1_top = n1.fetch("items").find { |i| i["transaction"] == "OrdersController#show" }
@@ -408,6 +498,15 @@ Dir.mktmpdir("oxiscope-rails-e2e-") do |tmpdir|
       "#{base_url}/api/v1/apm/endpoints/detail?project_id=#{project_id}&transaction=#{URI.encode_www_form_component('CheckoutsController#create')}",
       token: api_token
     )
+    checkout_segs = checkouts_detail.fetch("segments", []).map { |s| s["segment"] }
+    raise "Expected both json and error segments on CheckoutsController#create; got #{checkout_segs}" unless checkout_segs.include?("error") && checkout_segs.include?("json")
+    checkouts_err_detail = http_json(
+      :get,
+      "#{base_url}/api/v1/apm/endpoints/detail?project_id=#{project_id}&transaction=#{URI.encode_www_form_component('CheckoutsController#create')}&segment=error",
+      token: api_token
+    )
+    raise "Expected active_segment == error" unless checkouts_err_detail["active_segment"] == "error"
+    raise "Expected error traces when filtering segment=error" if checkouts_err_detail.fetch("traces").empty?
     err_trace_entry = checkouts_detail.fetch("traces").find { |t| t["sample_reason"] == "error" }
     raise "Expected sampled error trace on CheckoutsController#create" unless err_trace_entry
     err_trace = http_json(:get, "#{base_url}/api/v1/apm/traces/#{err_trace_entry['event_id']}", token: api_token)

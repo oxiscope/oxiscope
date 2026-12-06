@@ -14,7 +14,10 @@ use dashmap::DashMap;
 pub use inbox::IngestConfig;
 use oxi_catalog::{
     Credentials, IssueListQuery, Store,
-    apm::{EndpointDetailQuery, EndpointListQuery},
+    apm::{
+        AggregateTraceOptions, EndpointDetailQuery, EndpointListQuery, TraceNodeDetailQuery,
+        validate_latency_range_param,
+    },
     logs::{DiagnoseQuery, LogListQuery, LogPatternQuery, LogStatsQuery},
 };
 use serde::Deserialize;
@@ -196,6 +199,10 @@ pub fn router(app: App) -> Router {
         .route("/api/v1/logs/ingest", post(cli_logs_ingest))
         .route("/api/v1/apm/endpoints", get(apm_endpoints))
         .route("/api/v1/apm/endpoints/detail", get(apm_endpoint_detail))
+        .route(
+            "/api/v1/apm/endpoints/trace-node",
+            get(apm_endpoint_trace_node),
+        )
         .route("/api/v1/apm/n-plus-one", get(apm_n_plus_one))
         .route("/api/v1/apm/traces/{id}", get(apm_trace))
         .route("/api/v1/apm/flush", post(apm_flush))
@@ -243,7 +250,7 @@ pub fn router(app: App) -> Router {
         .route("/ui/{*path}", get(serve_ui_asset))
         .route("/health/live", get(|| async { Json(json!({"status":"ok"})) }))
         .route("/health/ready", get(ready))
-        .route("/api/v1/capabilities", get(|| async { Json(json!({"schema_version":6,"signals":["errors","transactions","profiles","sessions","check_ins","client_reports","logs","otlp_traces","otlp_logs"],"projects":"multi","tunnel":"/api/tunnel","otlp":"/v1/traces","otlp_logs":"/v1/logs","diagnose":"/api/v1/diagnose","mcp":"stdio+streamable-http","mcp_endpoint":"/mcp","ui":"/ui","max_event_bytes":oxi_ingest::MAX_EVENT,"max_transaction_bytes":oxi_ingest::MAX_TRANSACTION,"unsupported":["source_maps","replay","attachments"],"durability":"SQLite inbox WAL synchronous=FULL for errors; sharded 1m rollups + Zstd exemplars for APM & logs","ingest_receipt":"durable_queue","queue_status":"/api/v1/queue"})) }))
+        .route("/api/v1/capabilities", get(|| async { Json(json!({"schema_version":7,"signals":["errors","transactions","profiles","sessions","check_ins","client_reports","logs","otlp_traces","otlp_logs"],"projects":"multi","tunnel":"/api/tunnel","otlp":"/v1/traces","otlp_logs":"/v1/logs","diagnose":"/api/v1/diagnose","mcp":"stdio+streamable-http","mcp_endpoint":"/mcp","ui":"/ui","max_event_bytes":oxi_ingest::MAX_EVENT,"max_transaction_bytes":oxi_ingest::MAX_TRANSACTION,"unsupported":["source_maps","replay","attachments"],"durability":"SQLite inbox WAL synchronous=FULL for errors; sharded 1m rollups + Zstd exemplars for APM & logs","ingest_receipt":"durable_queue","queue_status":"/api/v1/queue"})) }))
         .layer(DefaultBodyLimit::max(oxi_ingest::MAX_BODY))
         .layer(TimeoutLayer::with_status_code(StatusCode::REQUEST_TIMEOUT, Duration::from_secs(15)))
         .layer(middleware::from_fn_with_state(app.clone(), capacity))
@@ -1191,6 +1198,10 @@ struct EndpointDetailParams {
     project_id: i64,
     environment: Option<String>,
     transaction: String,
+    segment: Option<String>,
+    latency_range: Option<String>,
+    node_id: Option<usize>,
+    depth: Option<usize>,
     since_ms: Option<i64>,
     until_ms: Option<i64>,
 }
@@ -1201,6 +1212,8 @@ async fn apm_endpoint_detail(
     Query(q): Query<EndpointDetailParams>,
 ) -> Result<Json<Value>, ApiError> {
     read_auth(&headers, &app.keys.api_token)?;
+    let range = validate_latency_range_param(q.latency_range.as_deref().unwrap_or("full"))
+        .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "invalid latency_range"))?;
     let now = now_ms_u64();
     let until_ms = q.until_ms.unwrap_or(now);
     let since_ms = q.since_ms.unwrap_or(until_ms - 3_600_000);
@@ -1211,10 +1224,64 @@ async fn apm_endpoint_detail(
         since_ms,
         until_ms,
     };
-    app.db(move |s| s.apm_endpoint_detail(&query))
-        .await?
+    let segment = q.segment.filter(|s| !s.is_empty());
+    let has_node_id = q.node_id.is_some();
+    let opts = AggregateTraceOptions {
+        latency_range: range.to_owned(),
+        node_id: q.node_id,
+        depth: q.depth.unwrap_or(2).clamp(1, 6),
+    };
+    app.db(move |s| s.apm_endpoint_detail_with_options(&query, segment.as_deref(), &opts))
+        .await
+        .map_err(|err| {
+            if matches!(err, ApiError(StatusCode::INTERNAL_SERVER_ERROR, _)) && has_node_id {
+                ApiError(StatusCode::NOT_FOUND, "trace node not found")
+            } else {
+                err
+            }
+        })?
         .map(Json)
         .ok_or(ApiError(StatusCode::NOT_FOUND, "endpoint not found"))
+}
+
+#[derive(Deserialize)]
+struct TraceNodeParams {
+    #[serde(default = "default_project_id")]
+    project_id: i64,
+    environment: Option<String>,
+    transaction: String,
+    segment: Option<String>,
+    latency_range: Option<String>,
+    node_id: usize,
+    since_ms: Option<i64>,
+    until_ms: Option<i64>,
+}
+
+async fn apm_endpoint_trace_node(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Query(q): Query<TraceNodeParams>,
+) -> Result<Json<Value>, ApiError> {
+    read_auth(&headers, &app.keys.api_token)?;
+    let range = validate_latency_range_param(q.latency_range.as_deref().unwrap_or("full"))
+        .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "invalid latency_range"))?;
+    let now = now_ms_u64();
+    let until_ms = q.until_ms.unwrap_or(now);
+    let since_ms = q.since_ms.unwrap_or(until_ms - 3_600_000);
+    let query = TraceNodeDetailQuery {
+        project_id: q.project_id,
+        environment: q.environment.filter(|s| !s.is_empty()),
+        transaction_name: q.transaction,
+        segment: q.segment.filter(|s| !s.is_empty()),
+        latency_range: range.to_owned(),
+        node_id: q.node_id,
+        since_ms,
+        until_ms,
+    };
+    app.db(move |s| s.apm_endpoint_trace_node(&query))
+        .await?
+        .map(Json)
+        .ok_or(ApiError(StatusCode::NOT_FOUND, "trace node not found"))
 }
 
 #[derive(Deserialize)]

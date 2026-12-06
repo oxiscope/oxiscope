@@ -1,7 +1,7 @@
 //! Official Model Context Protocol (MCP) server for Oxiscope, built on
 //! `modelcontextprotocol/rust-sdk` (`rmcp`).
 //!
-//! Exposes 15 read-only telemetry tools (+1 opt-in triage write tool
+//! Exposes 16 read-only telemetry tools (+1 opt-in triage write tool
 //! `update_issue_status`), 5 `oxiscope://` resources/templates, and 3 diagnostic
 //! prompts over both **stdio** (`oxi mcp` for local SQLite or remote HTTP) and
 //! **Streamable HTTP** (`oxiscope serve` `/mcp`).
@@ -9,7 +9,10 @@
 use anyhow::{Context, Result};
 use oxi_catalog::{
     IssueListQuery, Store,
-    apm::{EndpointDetailQuery, EndpointListQuery},
+    apm::{
+        AggregateTraceOptions, EndpointDetailQuery, EndpointListQuery, TraceNodeDetailQuery,
+        validate_latency_range_param,
+    },
     logs::{DiagnoseQuery, LogListQuery, LogPatternQuery},
 };
 use rmcp::{
@@ -63,8 +66,16 @@ pub trait McpBackend: Clone + Send + Sync + 'static {
     ) -> impl Future<Output = Result<Value>> + Send;
     fn get_event(&self, event_id: &str) -> impl Future<Output = Result<Value>> + Send;
     fn list_endpoints(&self, q: EndpointListQuery) -> impl Future<Output = Result<Value>> + Send;
-    fn endpoint_detail(&self, q: EndpointDetailQuery)
-    -> impl Future<Output = Result<Value>> + Send;
+    fn endpoint_detail(
+        &self,
+        q: EndpointDetailQuery,
+        segment: Option<String>,
+        opts: AggregateTraceOptions,
+    ) -> impl Future<Output = Result<Value>> + Send;
+    fn trace_node_detail(
+        &self,
+        q: TraceNodeDetailQuery,
+    ) -> impl Future<Output = Result<Value>> + Send;
     fn list_n_plus_one(
         &self,
         project_id: i64,
@@ -200,10 +211,23 @@ impl McpBackend for StoreMcpBackend {
         self.db(move |s| s.apm_endpoints(&q)).await
     }
 
-    async fn endpoint_detail(&self, q: EndpointDetailQuery) -> Result<Value> {
+    async fn endpoint_detail(
+        &self,
+        q: EndpointDetailQuery,
+        segment: Option<String>,
+        opts: AggregateTraceOptions,
+    ) -> Result<Value> {
         self.db(move |s| {
-            s.apm_endpoint_detail(&q)?
+            s.apm_endpoint_detail_with_options(&q, segment.as_deref(), &opts)?
                 .ok_or_else(|| anyhow::anyhow!("Endpoint not found"))
+        })
+        .await
+    }
+
+    async fn trace_node_detail(&self, q: TraceNodeDetailQuery) -> Result<Value> {
+        self.db(move |s| {
+            s.apm_endpoint_trace_node(&q)?
+                .ok_or_else(|| anyhow::anyhow!("Trace node not found"))
         })
         .await
     }
@@ -339,14 +363,45 @@ pub struct ListEndpointsArgs {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct EndpointDetailArgs {
-    /// Transaction name (e.g. `OrdersController#show` or `GET /checkout/[cartId]`).
+    /// Transaction name (e.g. `OrdersController#show`, `graphql:CreateCheckout`, or `graphql:LogIn<sk-segment>error</sk-segment>`).
     pub transaction: String,
     /// Project ID (default `1`).
     pub project_id: Option<i64>,
     /// Optional environment filter.
     pub environment: Option<String>,
+    /// Optional response/outcome segment filter (`json`, `html`, `error`, `job`, etc.).
+    pub segment: Option<String>,
+    /// Aggregate trace latency slice: `full` (default, caps <= p95), `fastest` (p0-p30), or `slowest` (tail p70-p95).
+    pub latency_range: Option<String>,
+    /// Optional `[#node_id]` from `aggregate_trace` to expand a collapsed subtree (e.g. middleware layers).
+    pub node_id: Option<usize>,
+    /// Expansion depth when `node_id` is set (`1..=6`, default `2`).
+    pub depth: Option<usize>,
     /// Lookback window in minutes (`1..=43200`, default `60`).
     pub window_minutes: Option<i64>,
+    /// Optional window end epoch ms (pass `aggregate_trace.pinned_until_ms` across drill-down calls to keep node IDs stable).
+    pub until_ms: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TraceNodeDetailArgs {
+    /// Transaction name (e.g. `OrdersController#show` or `graphql:GetCatalog`).
+    pub transaction: String,
+    /// Numeric `#node_id` from `aggregate_trace` (e.g. `6` for `[#6 db]`).
+    pub node_id: usize,
+    /// Project ID (default `1`).
+    pub project_id: Option<i64>,
+    /// Optional environment filter.
+    pub environment: Option<String>,
+    /// Optional segment filter (`json`, `html`, `error`, etc.).
+    pub segment: Option<String>,
+    /// Aggregate trace latency slice matching the parent `get_endpoint_detail` call (`full`, `fastest`, `slowest`).
+    pub latency_range: Option<String>,
+    /// Lookback window in minutes (`1..=43200`, default `60`).
+    pub window_minutes: Option<i64>,
+    /// Optional pinned window end epoch ms (`aggregate_trace.pinned_until_ms`).
+    pub until_ms: Option<i64>,
 }
 
 #[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
@@ -754,7 +809,7 @@ impl<B: McpBackend> OxiscopeMcp<B> {
 
     #[tool(
         name = "get_endpoint_detail",
-        description = "Get APM endpoint histogram, SQL queries with multi-frame call stacks & N+1 markers, aggregated method hotspots, and exemplar trace IDs.",
+        description = "Get APM endpoint histogram, per-segment latency breakdown, Skylight-style aggregate_trace tree (supporting `latency_range`: `full`/`fastest`/`slowest` and `#node_id` subtree expansion), SQL queries with multi-frame call stacks & N+1 markers, method hotspots, and exemplar traces.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -772,13 +827,68 @@ impl<B: McpBackend> OxiscopeMcp<B> {
             Ok(id) => id,
             Err(res) => return Ok(res),
         };
-        let (since_ms, until_ms) = time_window(args.window_minutes, 60);
+        let range =
+            match validate_latency_range_param(args.latency_range.as_deref().unwrap_or("full")) {
+                Ok(r) => r.to_owned(),
+                Err(err) => return Ok(tool_err(format!("{err}"))),
+            };
+        let (since_ms, until_ms) = time_window_until(args.window_minutes, 60, args.until_ms);
         tool_result(
             self.backend
-                .endpoint_detail(EndpointDetailQuery {
+                .endpoint_detail(
+                    EndpointDetailQuery {
+                        project_id,
+                        environment: args.environment,
+                        transaction_name: args.transaction,
+                        since_ms,
+                        until_ms,
+                    },
+                    args.segment.filter(|s| !s.is_empty()),
+                    AggregateTraceOptions {
+                        latency_range: range,
+                        node_id: args.node_id,
+                        depth: args.depth.unwrap_or(2).clamp(1, 6),
+                    },
+                )
+                .await,
+        )
+    }
+
+    #[tool(
+        name = "get_trace_node_detail",
+        description = "Inspect a single `#node_id` from an endpoint's `aggregate_trace`: full normalized SQL/span description, occurrence %, average/max repetitions, N+1 metadata, and full multi-frame in-app `call_stack`.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn get_trace_node_detail(
+        &self,
+        Parameters(args): Parameters<TraceNodeDetailArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        if args.transaction.trim().is_empty() {
+            return Ok(tool_err("transaction is required"));
+        }
+        let project_id = match valid_project_id(args.project_id) {
+            Ok(id) => id,
+            Err(res) => return Ok(res),
+        };
+        let range =
+            match validate_latency_range_param(args.latency_range.as_deref().unwrap_or("full")) {
+                Ok(r) => r.to_owned(),
+                Err(err) => return Ok(tool_err(format!("{err}"))),
+            };
+        let (since_ms, until_ms) = time_window_until(args.window_minutes, 60, args.until_ms);
+        tool_result(
+            self.backend
+                .trace_node_detail(TraceNodeDetailQuery {
                     project_id,
                     environment: args.environment,
                     transaction_name: args.transaction,
+                    segment: args.segment.filter(|s| !s.is_empty()),
+                    latency_range: range,
+                    node_id: args.node_id,
                     since_ms,
                     until_ms,
                 })
@@ -1255,8 +1365,16 @@ fn valid_project_id(project_id: Option<i64>) -> std::result::Result<i64, CallToo
 }
 
 fn time_window(window_minutes: Option<i64>, default_minutes: i64) -> (i64, i64) {
+    time_window_until(window_minutes, default_minutes, None)
+}
+
+fn time_window_until(
+    window_minutes: Option<i64>,
+    default_minutes: i64,
+    pinned_until_ms: Option<i64>,
+) -> (i64, i64) {
     let mins = window_minutes.unwrap_or(default_minutes).clamp(1, 43_200);
-    let until_ms = now_ms();
+    let until_ms = pinned_until_ms.unwrap_or_else(now_ms);
     (until_ms - mins * 60_000, until_ms)
 }
 
@@ -1564,7 +1682,7 @@ mod tests {
         let (client, server_task) = spawn_duplex_client(store, false).await;
 
         let tools = client.list_all_tools().await.unwrap();
-        assert_eq!(tools.len(), 15);
+        assert_eq!(tools.len(), 16);
         assert!(tools.iter().all(|t| t.name != "update_issue_status"));
 
         let prof_res = client
@@ -1617,7 +1735,7 @@ mod tests {
         assert!(info.capabilities.prompts.is_some());
 
         let tools = client.list_all_tools().await.unwrap();
-        assert_eq!(tools.len(), 16);
+        assert_eq!(tools.len(), 17);
 
         let proj_res = client
             .call_tool(CallToolRequestParams::new("list_projects"))
@@ -1637,7 +1755,11 @@ mod tests {
             ("list_endpoints", json!({"project_id": 1})),
             (
                 "get_endpoint_detail",
-                json!({"transaction": "OrdersController#show"}),
+                json!({"transaction": "OrdersController#show", "latency_range": "slowest", "depth": 3}),
+            ),
+            (
+                "get_trace_node_detail",
+                json!({"transaction": "OrdersController#show", "node_id": 0, "latency_range": "slowest"}),
             ),
             ("list_n_plus_one", json!({"project_id": 1})),
             ("query_logs", json!({"level": "error+"})),
@@ -1694,6 +1816,14 @@ mod tests {
         for (name, args) in [
             ("list_issues", json!({"limit": 0})),
             ("list_endpoints", json!({"op_class": "bogus"})),
+            (
+                "get_endpoint_detail",
+                json!({"transaction": "OrdersController#show", "latency_range": "bad"}),
+            ),
+            (
+                "get_trace_node_detail",
+                json!({"transaction": "OrdersController#show", "node_id": 9999}),
+            ),
             ("get_trace", json!({"trace_id": "missing"})),
             ("get_trace_profile", json!({"trace_id": "missing"})),
             (

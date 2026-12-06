@@ -24,6 +24,7 @@ pub enum RenderView {
     IssueContext,
     Endpoints,
     EndpointDetail,
+    TraceNode,
     NPlusOne,
     Trace,
     Releases,
@@ -321,6 +322,40 @@ fn render_markdown(value: &Value, view: RenderView) -> String {
                         e["impact_score"].as_f64().unwrap_or(0.0),
                     );
                 }
+            }
+        }
+        RenderView::EndpointDetail => {
+            let _ = writeln!(
+                out,
+                "## Endpoint `{}` (count={} p50={}ms p95={}ms)",
+                value["transaction"].as_str().unwrap_or(""),
+                value["count"].as_u64().unwrap_or(0),
+                value["p50_ms"].as_f64().unwrap_or(0.0),
+                value["p95_ms"].as_f64().unwrap_or(0.0),
+            );
+            if let Some(segs) = value["segments"].as_array()
+                && !segs.is_empty()
+            {
+                let summary: Vec<String> = segs
+                    .iter()
+                    .map(|s| {
+                        format!(
+                            "{} ({}, p95={}ms)",
+                            s["segment"].as_str().unwrap_or("ok"),
+                            s["count"].as_u64().unwrap_or(0),
+                            s["p95_ms"].as_f64().unwrap_or(0.0)
+                        )
+                    })
+                    .collect();
+                let _ = writeln!(out, "segments: {}", summary.join(", "));
+            }
+            if let Some(tree) = value["aggregate_trace"]["tree_text"].as_str() {
+                let _ = writeln!(out, "\n### Aggregate Trace\n```\n{tree}\n```");
+            }
+        }
+        RenderView::TraceNode => {
+            if let Some(txt) = value["summary_text"].as_str() {
+                let _ = writeln!(out, "```\n{txt}\n```");
             }
         }
         RenderView::Issues => {

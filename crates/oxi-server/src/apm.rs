@@ -5,8 +5,8 @@ use dashmap::DashMap;
 use oxi_catalog::{
     IssueAlert, Store,
     apm::{
-        ApmFlushBatch, ApmFlushStats, ApmProfileRecord, ApmRollupDelta, ApmSqlRollupDelta,
-        ApmTraceRecord, CheckInRecord, ClientReportDelta, SessionRollupDelta,
+        ApmFlushBatch, ApmFlushStats, ApmProfileRecord, ApmRollupDelta, ApmSegmentRollupDelta,
+        ApmSqlRollupDelta, ApmTraceRecord, CheckInRecord, ClientReportDelta, SessionRollupDelta,
     },
     logs::{LogEntry, LogRollupDelta},
 };
@@ -120,6 +120,22 @@ struct RollupKey {
     bucket_minute: i64,
 }
 
+#[derive(Clone, Hash, PartialEq, Eq)]
+struct SegmentRollupKey {
+    project_id: i64,
+    environment: String,
+    transaction_name: String,
+    segment: String,
+    bucket_minute: i64,
+}
+
+#[derive(Default)]
+struct SegmentRollupAcc {
+    count: u64,
+    sum_duration_us: u64,
+    histogram: LatencyHistogram,
+}
+
 #[derive(Default)]
 struct RollupAcc {
     platform: String,
@@ -205,6 +221,7 @@ struct SharedState {
     config: ApmConfig,
     notifier: Option<AlertNotifier>,
     rollups: DashMap<RollupKey, RollupAcc>,
+    segment_rollups: DashMap<SegmentRollupKey, SegmentRollupAcc>,
     sql_rollups: DashMap<SqlRollupKey, SqlRollupAcc>,
     client_reports: DashMap<ClientReportKey, u64>,
     sessions: DashMap<SessionKey, SessionAcc>,
@@ -262,6 +279,7 @@ impl ApmAggregator {
             config: config.clone(),
             notifier,
             rollups: DashMap::with_shard_amount(64),
+            segment_rollups: DashMap::with_shard_amount(32),
             sql_rollups: DashMap::with_shard_amount(64),
             client_reports: DashMap::new(),
             sessions: DashMap::new(),
@@ -460,7 +478,7 @@ impl ApmAggregator {
                 key.transaction_name = tx_name.clone();
             }
 
-            {
+            let endpoint_minute_count = {
                 let mut entry = shared.rollups.entry(key).or_default();
                 if entry.platform.is_empty()
                     || (entry.platform == "unknown" && tx.platform != "unknown")
@@ -482,6 +500,21 @@ impl ApmAggregator {
                 entry.sum_app_us = entry.sum_app_us.saturating_add(tx.app_us);
                 entry.sum_allocations = entry.sum_allocations.saturating_add(tx.allocations);
                 entry.histogram.record_us(tx.duration_us);
+                entry.count
+            };
+
+            if tx_name != "<other>" && shared.segment_rollups.len() < hard_cap * 4 {
+                let seg_key = SegmentRollupKey {
+                    project_id,
+                    environment: tx.environment.clone(),
+                    transaction_name: tx_name.clone(),
+                    segment: tx.segment.clone(),
+                    bucket_minute,
+                };
+                let mut seg_acc = shared.segment_rollups.entry(seg_key).or_default();
+                seg_acc.count = seg_acc.count.saturating_add(1);
+                seg_acc.sum_duration_us = seg_acc.sum_duration_us.saturating_add(tx.duration_us);
+                seg_acc.histogram.record_us(tx.duration_us);
             }
 
             if tx_name != "<other>" && shared.sql_rollups.len() < hard_cap * 4 {
@@ -535,7 +568,8 @@ impl ApmAggregator {
                     .as_deref()
                     .is_some_and(|id| profiled_trace_ids.contains(id));
 
-            if let Some(reason) = choose_sample_reason(shared, &tx, is_profiled)
+            if let Some(reason) =
+                choose_sample_reason(shared, &tx, is_profiled, endpoint_minute_count)
                 && let Ok(payload_zstd) = zstd::bulk::compress(&tx.raw_payload, 1)
                 && let Ok(mut guard) = shared.traces.lock()
                 && guard.len() < 512
@@ -663,6 +697,7 @@ fn choose_sample_reason(
     shared: &SharedState,
     tx: &ExtractedTransaction,
     is_profiled: bool,
+    endpoint_minute_count: u64,
 ) -> Option<&'static str> {
     let reason = if tx.is_error {
         "error"
@@ -672,7 +707,9 @@ fn choose_sample_reason(
         "profiled"
     } else if tx.duration_us >= 250_000 {
         "slow"
-    } else if (shared.sample_seq.fetch_add(1, Ordering::Relaxed) & 63) == 0 {
+    } else if endpoint_minute_count <= 16
+        || (shared.sample_seq.fetch_add(1, Ordering::Relaxed) & 15) == 0
+    {
         "baseline"
     } else {
         return None;
@@ -715,6 +752,26 @@ fn flush_once(store: &mut Store, shared: &SharedState) -> anyhow::Result<ApmFlus
                 sum_http_us: acc.sum_http_us,
                 sum_app_us: acc.sum_app_us,
                 sum_allocations: acc.sum_allocations,
+                histogram: acc.histogram,
+            });
+        }
+    }
+
+    let seg_keys: Vec<SegmentRollupKey> = shared
+        .segment_rollups
+        .iter()
+        .map(|r| r.key().clone())
+        .collect();
+    for k in seg_keys {
+        if let Some((key, acc)) = shared.segment_rollups.remove(&k) {
+            batch.segment_rollups.push(ApmSegmentRollupDelta {
+                project_id: key.project_id,
+                environment: key.environment,
+                transaction_name: key.transaction_name,
+                segment: key.segment,
+                bucket_minute: key.bucket_minute,
+                count: acc.count,
+                sum_duration_us: acc.sum_duration_us,
                 histogram: acc.histogram,
             });
         }

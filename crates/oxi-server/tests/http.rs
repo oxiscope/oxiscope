@@ -1860,7 +1860,27 @@ async fn mcp_streamable_http_enforces_bearer_auth_and_serves_tools_resources_pro
     let client = TestMcpClient.serve(transport).await.unwrap();
 
     let tools = client.list_all_tools().await.unwrap();
-    assert_eq!(tools.len(), 16);
+    assert_eq!(tools.len(), 17);
+
+    let node_res = client
+        .call_tool(
+            rmcp::model::CallToolRequestParams::new("get_trace_node_detail").with_arguments(
+                json!({"transaction": "OrdersController#show", "node_id": 0})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_ne!(node_res.is_error, Some(true));
+    assert!(
+        node_res.content[0]
+            .as_text()
+            .unwrap()
+            .text
+            .contains("OrdersController#show")
+    );
 
     let prof = client
         .call_tool(

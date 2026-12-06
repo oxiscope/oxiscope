@@ -451,7 +451,13 @@ fn build_single_trace_tree(row: &StoredTraceRow, base_tx: &str) -> Result<RawTre
     }
 
     let mut visited = HashSet::with_capacity(parsed.len());
-    let children = build_raw_children(None, &parsed, &children_map, &mut visited, 0);
+    let children = collapse_middleware_chains(build_raw_children(
+        None,
+        &parsed,
+        &children_map,
+        &mut visited,
+        0,
+    ));
     let child_sum: u64 = children.iter().map(|c| c.dur_us).sum();
 
     Ok(RawTreeNode {
@@ -559,15 +565,16 @@ fn build_raw_children(
         i += 1;
     }
 
-    collapse_middleware_chains(raw_nodes)
+    raw_nodes
 }
 
 fn collapse_middleware_chains(nodes: Vec<RawTreeNode>) -> Vec<RawTreeNode> {
     nodes
         .into_iter()
         .map(|mut node| {
-            node.children = collapse_middleware_chains(node.children);
-            if node.category == "mw" && node.children.len() == 1 {
+            // Collapse top-down BEFORE recursing into children so all consecutive
+            // pass-through middleware layers merge into a single `{k} middleware layers` node.
+            if node.category == "mw" && node.op != "middleware.chain" && node.children.len() == 1 {
                 let mut chain_labels = vec![node.label.clone()];
                 let mut chain_self = node.self_us;
                 let top_dur = node.dur_us;
@@ -587,7 +594,10 @@ fn collapse_middleware_chains(nodes: Vec<RawTreeNode>) -> Vec<RawTreeNode> {
                 }];
 
                 let mut cur = node.children.pop().unwrap();
-                while cur.category == "mw" && cur.children.len() == 1 {
+                while cur.category == "mw"
+                    && cur.op != "middleware.chain"
+                    && cur.children.len() == 1
+                {
                     chain_labels.push(cur.label.clone());
                     chain_self = chain_self.saturating_add(cur.self_us);
                     mw_layers.push(RawTreeNode {
@@ -607,10 +617,11 @@ fn collapse_middleware_chains(nodes: Vec<RawTreeNode>) -> Vec<RawTreeNode> {
                     cur = cur.children.pop().unwrap();
                 }
 
+                let mut collapsed_tail = collapse_middleware_chains(vec![cur]);
+                let tail = collapsed_tail.pop().unwrap();
                 if mw_layers.len() >= 2 {
                     let count = mw_layers.len();
-                    let mut combined_children = mw_layers;
-                    combined_children.push(cur);
+                    mw_layers.push(tail);
                     return RawTreeNode {
                         category: "mw".to_owned(),
                         op: "middleware.chain".to_owned(),
@@ -623,12 +634,13 @@ fn collapse_middleware_chains(nodes: Vec<RawTreeNode>) -> Vec<RawTreeNode> {
                         hidden_by_default: false,
                         source_location: None,
                         call_stack: Vec::new(),
-                        children: combined_children,
+                        children: mw_layers,
                     };
-                } else {
-                    node.children.push(cur);
                 }
+                node.children.push(tail);
+                return node;
             }
+            node.children = collapse_middleware_chains(node.children);
             node
         })
         .collect()

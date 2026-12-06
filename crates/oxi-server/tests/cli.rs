@@ -116,7 +116,7 @@ fn cli_config_queries_and_stdio_protocol() {
     assert_eq!(lines[0]["id"], 1);
     assert!(lines[0]["result"]["capabilities"]["tools"].is_object());
     assert_eq!(lines[1]["id"], 2);
-    assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 15);
+    assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 16);
 }
 
 fn assert_json_error(output: std::process::Output, exit: i32, code: &str) {

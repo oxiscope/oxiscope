@@ -663,9 +663,14 @@ pub fn extract_transaction(
         .and_then(extract_content_type_from_headers)
         .or_else(|| {
             raw.spans.iter().find_map(|s| {
-                s.data
-                    .as_ref()
-                    .and_then(|d| d.http_response_content_type.as_deref())
+                s.data.as_ref().and_then(|d| {
+                    d.http_response_content_type.as_deref().or_else(|| {
+                        d.format
+                            .as_ref()
+                            .and_then(Value::as_str)
+                            .filter(|f| *f != "*/*")
+                    })
+                })
             })
         });
     let segment = infer_segment(
@@ -1100,9 +1105,11 @@ pub fn extract_span_v2_transactions(
         let content_type = span_v2_attr_str(&root.attributes, "http.response.content_type")
             .or_else(|| span_v2_attr_str(&root.attributes, "http.response.header.content-type"))
             .or_else(|| {
-                spans
-                    .iter()
-                    .find_map(|s| span_v2_attr_str(&s.attributes, "http.response.content_type"))
+                spans.iter().find_map(|s| {
+                    span_v2_attr_str(&s.attributes, "http.response.content_type").or_else(|| {
+                        span_v2_attr_str(&s.attributes, "format").filter(|f| *f != "*/*")
+                    })
+                })
             });
         let segment = infer_segment(
             explicit_seg,
@@ -1961,6 +1968,9 @@ pub fn infer_segment(
     if is_error {
         return "error".to_owned();
     }
+    if tx_name.starts_with("graphql:") {
+        return "json".to_owned();
+    }
     if let Some(ct) = content_type {
         let low = ct.to_ascii_lowercase();
         if low.contains("json") {
@@ -1975,9 +1985,6 @@ pub fn infer_segment(
         if low.contains("text/plain") {
             return "text".to_owned();
         }
-    }
-    if tx_name.starts_with("graphql:") {
-        return "json".to_owned();
     }
     if view_us > 0 && (op.starts_with("http") || op == "default") {
         return "html".to_owned();
@@ -2195,6 +2202,7 @@ struct RawSpanData {
     graphql_document: Option<String>,
     #[serde(rename = "http.response.content_type")]
     http_response_content_type: Option<String>,
+    format: Option<Value>,
 }
 
 #[cfg(test)]

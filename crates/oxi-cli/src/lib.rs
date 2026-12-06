@@ -16,7 +16,10 @@ use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
 use oxi_catalog::{
     IssueListQuery,
-    apm::{EndpointDetailQuery, EndpointListQuery},
+    apm::{
+        AggregateTraceOptions, EndpointDetailQuery, EndpointListQuery, TraceNodeDetailQuery,
+        validate_latency_range_param,
+    },
     logs::{DiagnoseQuery, LogListQuery, LogPatternQuery, LogStatsQuery},
 };
 use oxi_ingest::logs::{CliLogDefaults, ExtractedLog, parse_cli_log_line};
@@ -133,13 +136,36 @@ pub enum SharedCommand {
         #[arg(long, default_value = "20", value_parser = parse_limit)]
         limit: usize,
     },
-    /// Inspect a single APM endpoint's latency histogram, SQL breakdown, and exemplar traces.
+    /// Inspect a single APM endpoint's latency histogram, segments, aggregate trace tree, SQL breakdown, and exemplar traces.
     Endpoint {
         transaction: String,
         #[arg(long, default_value_t = 1)]
         project: i64,
         #[arg(long)]
         env: Option<String>,
+        #[arg(long)]
+        segment: Option<String>,
+        #[arg(long, default_value = "full")]
+        latency_range: String,
+        #[arg(long)]
+        node_id: Option<usize>,
+        #[arg(long, default_value_t = 2)]
+        depth: usize,
+        #[arg(long, default_value = "1h")]
+        window: String,
+    },
+    /// Inspect one [#node_id] inside an endpoint's aggregate trace tree (full SQL, occurrence %, and multi-frame call stack).
+    TraceNode {
+        transaction: String,
+        node_id: usize,
+        #[arg(long, default_value_t = 1)]
+        project: i64,
+        #[arg(long)]
+        env: Option<String>,
+        #[arg(long)]
+        segment: Option<String>,
+        #[arg(long, default_value = "full")]
+        latency_range: String,
         #[arg(long, default_value = "1h")]
         window: String,
     },
@@ -609,20 +635,61 @@ pub async fn run_shared(global: GlobalArgs, command: SharedCommand) -> Result<()
             transaction,
             project,
             env,
+            segment,
+            latency_range,
+            node_id,
+            depth,
             window,
         } => {
+            let range = validate_latency_range_param(&latency_range)
+                .map_err(|e| CliError::new("invalid_arguments", format!("{e}")))?;
             let (since_ms, until_ms) = parse_window(&window, now_ms())?;
             let val = global
                 .backend()?
-                .endpoint_detail(&EndpointDetailQuery {
+                .endpoint_detail_with_options(
+                    &EndpointDetailQuery {
+                        project_id: project,
+                        environment: env,
+                        transaction_name: transaction,
+                        since_ms,
+                        until_ms,
+                    },
+                    segment.as_deref(),
+                    &AggregateTraceOptions {
+                        latency_range: range.to_owned(),
+                        node_id,
+                        depth: depth.clamp(1, 6),
+                    },
+                )
+                .await?;
+            print_rendered(&val, RenderView::EndpointDetail, &global)
+        }
+        SharedCommand::TraceNode {
+            transaction,
+            node_id,
+            project,
+            env,
+            segment,
+            latency_range,
+            window,
+        } => {
+            let range = validate_latency_range_param(&latency_range)
+                .map_err(|e| CliError::new("invalid_arguments", format!("{e}")))?;
+            let (since_ms, until_ms) = parse_window(&window, now_ms())?;
+            let val = global
+                .backend()?
+                .endpoint_trace_node(&TraceNodeDetailQuery {
                     project_id: project,
                     environment: env,
                     transaction_name: transaction,
+                    segment,
+                    latency_range: range.to_owned(),
+                    node_id,
                     since_ms,
                     until_ms,
                 })
                 .await?;
-            print_rendered(&val, RenderView::EndpointDetail, &global)
+            print_rendered(&val, RenderView::TraceNode, &global)
         }
         SharedCommand::NPlusOne {
             project,
@@ -1173,7 +1240,8 @@ pub fn schema_document() -> Value {
             {"name": "issue context <id>", "purpose": "Rich issue triage bundle with in_app_frames, linked_trace, correlated_logs, next_commands"},
             {"name": "issue resolve|ignore|reopen <id>", "purpose": "Update issue lifecycle status"},
             {"name": "endpoints", "purpose": "Rank APM endpoints by impact, misery, or throughput"},
-            {"name": "endpoint <tx>", "purpose": "Histogram, SQL queries, N+1 markers, exemplar traces"},
+            {"name": "endpoint <tx>", "purpose": "Histogram, segments, aggregate_trace tree (fastest/slowest/node_id), SQL queries, N+1 markers, exemplar traces"},
+            {"name": "trace-node <tx> <node_id>", "purpose": "Inspect a single #node_id from aggregate_trace (full SQL, occurrence %, multi-frame call_stack)"},
             {"name": "n-plus-one", "purpose": "Top N+1 SQL offenders with source file:line"},
             {"name": "trace <id>", "purpose": "Full trace waterfall, linked errors, and correlated logs"},
             {"name": "releases", "purpose": "Release Health session crash-free rates"},
