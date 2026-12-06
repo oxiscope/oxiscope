@@ -5,6 +5,10 @@
 pub use crate::agg_trace::{
     AggregateTraceOptions, TraceNodeDetailQuery, validate_latency_range_param,
 };
+pub use crate::trends::LatencyTrendsQuery;
+
+pub const HIGH_ALLOCATIONS_WARN: u64 = 10_000;
+pub const HIGH_ALLOCATIONS_CRITICAL: u64 = 50_000;
 use crate::{IssueAlert, Store, UpsertIssueParams, upsert_issue_row};
 use anyhow::{Context, Result, ensure};
 use oxi_ingest::apm::LatencyHistogram;
@@ -83,6 +87,7 @@ pub struct ApmTraceRecord {
     pub http_us: u64,
     pub app_us: u64,
     pub span_count: u32,
+    pub allocations: u64,
     pub has_n_plus_one: bool,
     pub sample_reason: String,
     pub payload_zstd: Vec<u8>,
@@ -152,6 +157,36 @@ pub struct ApmSegmentRollupDelta {
     pub histogram: LatencyHistogram,
 }
 
+#[derive(Clone, Debug)]
+pub struct DeployActivityDelta {
+    pub project_id: i64,
+    pub environment: String,
+    pub release_name: String,
+    pub first_seen_ms: i64,
+    pub last_seen_ms: i64,
+    pub tx_count: u64,
+    pub error_count: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct RecordDeployInput {
+    pub project_id: i64,
+    pub environment: String,
+    pub release_name: String,
+    pub deployed_at_ms: Option<i64>,
+    pub git_sha: Option<String>,
+    pub description: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct DeployListQuery {
+    pub project_id: i64,
+    pub environment: Option<String>,
+    pub since_ms: i64,
+    pub until_ms: i64,
+    pub limit: usize,
+}
+
 #[derive(Default, Debug)]
 pub struct ApmFlushBatch {
     pub rollups: Vec<ApmRollupDelta>,
@@ -159,6 +194,7 @@ pub struct ApmFlushBatch {
     pub sql_rollups: Vec<ApmSqlRollupDelta>,
     pub traces: Vec<ApmTraceRecord>,
     pub profiles: Vec<ApmProfileRecord>,
+    pub deploys: Vec<DeployActivityDelta>,
     pub client_reports: Vec<ClientReportDelta>,
     pub sessions: Vec<SessionRollupDelta>,
     pub check_ins: Vec<CheckInRecord>,
@@ -255,6 +291,7 @@ impl Store {
             && batch.sql_rollups.is_empty()
             && batch.traces.is_empty()
             && batch.profiles.is_empty()
+            && batch.deploys.is_empty()
             && batch.client_reports.is_empty()
             && batch.sessions.is_empty()
             && batch.check_ins.is_empty()
@@ -335,6 +372,50 @@ impl Store {
                     r.sum_allocations as i64,
                     hist_bytes.as_slice(),
                 ])?;
+                if r.count > 0 && r.transaction_name != "<other>" {
+                    let avg_allocs = r.sum_allocations / r.count;
+                    if avg_allocs >= HIGH_ALLOCATIONS_WARN {
+                        let perf_id = blake3::hash(
+                            format!("perf-alloc-v1:{}:{}", r.project_id, r.transaction_name)
+                                .as_bytes(),
+                        )
+                        .to_hex()
+                        .to_string();
+                        let perf_title = format!("High Memory Allocations: {}", r.transaction_name);
+                        let level = if avg_allocs >= HIGH_ALLOCATIONS_CRITICAL {
+                            "error"
+                        } else {
+                            "warning"
+                        };
+                        let latest_ev = batch
+                            .traces
+                            .iter()
+                            .filter(|t| {
+                                t.project_id == r.project_id
+                                    && t.transaction_name == r.transaction_name
+                            })
+                            .max_by_key(|t| t.allocations)
+                            .map(|t| t.event_id.as_str())
+                            .unwrap_or("");
+                        if let Some(alert) = upsert_issue_row(
+                            &tx,
+                            UpsertIssueParams {
+                                id: &perf_id,
+                                project_id: r.project_id,
+                                category: "performance",
+                                title: &perf_title,
+                                level,
+                                platform: &r.platform,
+                                culprit: Some(r.transaction_name.as_str()),
+                                delta_count: r.count as i64,
+                                seen_at: now_ms,
+                                latest_event_id: latest_ev,
+                            },
+                        )? {
+                            alerts.push(alert);
+                        }
+                    }
+                }
             }
 
             let mut select_seg_hist = tx.prepare_cached(
@@ -471,8 +552,8 @@ impl Store {
                 "INSERT OR IGNORE INTO apm_traces (
                     event_id, project_id, trace_id, transaction_name, segment, environment, release_name,
                     platform, op, status, timestamp_ms, duration_us, db_us, view_us, cache_us, http_us,
-                    app_us, span_count, has_n_plus_one, sample_reason, payload_zstd
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
+                    app_us, span_count, allocations, has_n_plus_one, sample_reason, payload_zstd
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
             )?;
             for t in &batch.traces {
                 let seg = if t.segment.trim().is_empty() {
@@ -499,9 +580,45 @@ impl Store {
                     t.http_us as i64,
                     t.app_us as i64,
                     i64::from(t.span_count),
+                    t.allocations as i64,
                     i64::from(t.has_n_plus_one),
                     t.sample_reason,
                     t.payload_zstd.as_slice(),
+                ])?;
+            }
+
+            let mut upsert_deploy = tx.prepare_cached(
+                "INSERT INTO apm_deploys (
+                    project_id, environment, release_name, first_seen_ms, last_seen_ms,
+                    deployed_at_ms, git_sha, source, tx_count, error_count
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'auto', ?8, ?9)
+                ON CONFLICT(project_id, environment, release_name) DO UPDATE SET
+                    first_seen_ms = MIN(apm_deploys.first_seen_ms, excluded.first_seen_ms),
+                    last_seen_ms = MAX(apm_deploys.last_seen_ms, excluded.last_seen_ms),
+                    deployed_at_ms = CASE
+                        WHEN apm_deploys.source = 'api' THEN apm_deploys.deployed_at_ms
+                        ELSE MIN(apm_deploys.deployed_at_ms, excluded.first_seen_ms)
+                    END,
+                    git_sha = COALESCE(apm_deploys.git_sha, excluded.git_sha),
+                    tx_count = apm_deploys.tx_count + excluded.tx_count,
+                    error_count = apm_deploys.error_count + excluded.error_count",
+            )?;
+            for d in &batch.deploys {
+                let rel = d.release_name.trim();
+                if rel.is_empty() {
+                    continue;
+                }
+                let sha = infer_git_sha_from_release(rel);
+                upsert_deploy.execute(params![
+                    d.project_id,
+                    d.environment,
+                    rel,
+                    d.first_seen_ms,
+                    d.last_seen_ms,
+                    d.first_seen_ms,
+                    sha,
+                    d.tx_count as i64,
+                    d.error_count as i64,
                 ])?;
             }
 
@@ -678,6 +795,11 @@ impl Store {
             "DELETE FROM log_rollups_1m WHERE rowid IN (SELECT rowid FROM log_rollups_1m WHERE bucket_minute < ?1 LIMIT ?2)",
             params![rollup_before_minute, limit],
         )?;
+        let rollup_before_ms = rollup_before_minute.saturating_mul(60_000);
+        let deleted_deploys = tx.execute(
+            "DELETE FROM apm_deploys WHERE rowid IN (SELECT rowid FROM apm_deploys WHERE last_seen_ms < ?1 AND deployed_at_ms < ?1 LIMIT ?2)",
+            params![rollup_before_ms, limit],
+        )?;
         tx.commit()?;
         Ok(json!({
             "deleted_traces": deleted_traces,
@@ -689,6 +811,7 @@ impl Store {
             "deleted_checkins": deleted_checkins,
             "deleted_logs": deleted_logs,
             "deleted_log_rollups": deleted_log_rollups,
+            "deleted_deploys": deleted_deploys,
         }))
     }
 
@@ -792,6 +915,8 @@ impl Store {
                 };
                 let error_rate = round4(agg.error_count as f64 / cnt);
                 let n_plus_one_rate = round4(agg.n_plus_one_count as f64 / cnt);
+                let avg_allocations = (agg.sum_allocations as f64 / cnt).round() as u64;
+                let high_allocations = avg_allocations >= HIGH_ALLOCATIONS_WARN;
                 let segments = seg_map.remove(&tx_name).unwrap_or_default();
                 let sort_key = match q.sort.as_str() {
                     "rpm" | "count" => agg.count as f64,
@@ -799,6 +924,7 @@ impl Store {
                     "p99" => p99_ms,
                     "errors" => agg.error_count as f64,
                     "misery" | "user_misery" => user_misery,
+                    "allocations" | "allocs" => avg_allocations as f64,
                     _ => impact_score,
                 };
                 let obj = json!({
@@ -819,7 +945,8 @@ impl Store {
                     "user_misery": user_misery,
                     "apdex": apdex,
                     "total_time_pct": total_time_pct,
-                    "avg_allocations": (agg.sum_allocations as f64 / cnt).round() as u64,
+                    "avg_allocations": avg_allocations,
+                    "high_allocations": high_allocations,
                     "segments": segments,
                     "breakdown_ms": {
                         "db": round2((agg.sum_db_us as f64 / cnt) / 1000.0),
@@ -1092,7 +1219,7 @@ impl Store {
 
         let mut trace_stmt = self.conn.prepare(
             "SELECT event_id, trace_id, status, segment, timestamp_ms, duration_us, db_us, view_us,
-                    cache_us, http_us, app_us, span_count, has_n_plus_one, sample_reason, release_name, platform,
+                    cache_us, http_us, app_us, span_count, allocations, has_n_plus_one, sample_reason, release_name, platform,
                     EXISTS(
                         SELECT 1 FROM apm_profiles p
                         WHERE p.transaction_id = apm_traces.event_id
@@ -1130,11 +1257,12 @@ impl Store {
                         "http_ms": round2(r.get::<_, i64>(9)? as f64 / 1000.0),
                         "app_ms": round2(r.get::<_, i64>(10)? as f64 / 1000.0),
                         "span_count": r.get::<_, i64>(11)?,
-                        "has_n_plus_one": r.get::<_, i64>(12)? != 0,
-                        "sample_reason": r.get::<_, String>(13)?,
-                        "release": r.get::<_, Option<String>>(14)?,
-                        "platform": r.get::<_, String>(15)?,
-                        "has_profile": r.get::<_, i64>(16)? != 0,
+                        "allocations": r.get::<_, i64>(12)?.max(0) as u64,
+                        "has_n_plus_one": r.get::<_, i64>(13)? != 0,
+                        "sample_reason": r.get::<_, String>(14)?,
+                        "release": r.get::<_, Option<String>>(15)?,
+                        "platform": r.get::<_, String>(16)?,
+                        "has_profile": r.get::<_, i64>(17)? != 0,
                     }))
                 },
             )?
@@ -1161,6 +1289,7 @@ impl Store {
         let p99_ms = total_hist.quantile_ms(0.99);
         let user_misery = round4(total_hist.user_misery(1_200_000));
         let apdex = round4(total_hist.apdex(300_000));
+        let avg_allocations = (sum_allocations as f64 / cnt).round() as u64;
 
         Ok(Some(json!({
             "project_id": q.project_id,
@@ -1178,7 +1307,8 @@ impl Store {
             "mean_ms": round2((sum_duration_us as f64 / cnt) / 1000.0),
             "user_misery": user_misery,
             "apdex": apdex,
-            "avg_allocations": (sum_allocations as f64 / cnt).round() as u64,
+            "avg_allocations": avg_allocations,
+            "high_allocations": avg_allocations >= HIGH_ALLOCATIONS_WARN,
             "segments": segments,
             "breakdown_ms": {
                 "db": round2((sum_db_us as f64 / cnt) / 1000.0),
@@ -1261,7 +1391,7 @@ impl Store {
             .query_row(
                 "SELECT event_id, project_id, trace_id, transaction_name, segment, environment, release_name,
                         platform, op, status, timestamp_ms, duration_us, db_us, view_us, cache_us, http_us,
-                        app_us, span_count, has_n_plus_one, sample_reason, payload_zstd
+                        app_us, span_count, allocations, has_n_plus_one, sample_reason, payload_zstd
                  FROM apm_traces
                  WHERE event_id = ?1 OR trace_id = ?1
                  ORDER BY timestamp_ms DESC
@@ -1287,9 +1417,10 @@ impl Store {
                         http_us: r.get::<_, i64>(15)?.max(0) as u64,
                         app_us: r.get::<_, i64>(16)?.max(0) as u64,
                         span_count: r.get::<_, i64>(17)?.max(0) as u32,
-                        has_n_plus_one: r.get::<_, i64>(18)? != 0,
-                        sample_reason: r.get(19)?,
-                        payload_zstd: r.get(20)?,
+                        allocations: r.get::<_, i64>(18)?.max(0) as u64,
+                        has_n_plus_one: r.get::<_, i64>(19)? != 0,
+                        sample_reason: r.get(20)?,
+                        payload_zstd: r.get(21)?,
                     })
                 },
             )
@@ -1365,6 +1496,7 @@ impl Store {
                 "app": round2(trace.app_us as f64 / 1000.0),
             },
             "span_count": trace.span_count,
+            "allocations": trace.allocations,
             "has_n_plus_one": trace.has_n_plus_one,
             "sample_reason": trace.sample_reason,
             "linked_errors": linked_errors,
@@ -1601,6 +1733,196 @@ impl Store {
             "project_id": project_id,
             "items": items,
         }))
+    }
+
+    pub fn record_deploy(&mut self, input: &RecordDeployInput) -> Result<Value> {
+        let rel = input.release_name.trim();
+        ensure!(
+            !rel.is_empty() && rel.len() <= 128,
+            "release must be 1..=128 chars"
+        );
+        let env = if input.environment.trim().is_empty() {
+            "production"
+        } else {
+            input.environment.trim()
+        };
+        ensure!(env.len() <= 64, "environment must be <= 64 chars");
+
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_millis() as i64;
+        let deployed_at_ms = input.deployed_at_ms.unwrap_or(now_ms);
+        let git_sha = input
+            .git_sha
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(64).collect::<String>())
+            .or_else(|| infer_git_sha_from_release(rel));
+        let desc = input
+            .description
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(240).collect::<String>());
+
+        self.conn.execute(
+            "INSERT INTO apm_deploys (
+                project_id, environment, release_name, first_seen_ms, last_seen_ms,
+                deployed_at_ms, git_sha, description, source, tx_count, error_count
+             ) VALUES (?1, ?2, ?3, ?4, ?4, ?4, ?5, ?6, 'api', 0, 0)
+             ON CONFLICT(project_id, environment, release_name) DO UPDATE SET
+                deployed_at_ms = excluded.deployed_at_ms,
+                git_sha = COALESCE(excluded.git_sha, apm_deploys.git_sha),
+                description = COALESCE(excluded.description, apm_deploys.description),
+                source = 'api',
+                first_seen_ms = MIN(apm_deploys.first_seen_ms, excluded.deployed_at_ms),
+                last_seen_ms = MAX(apm_deploys.last_seen_ms, excluded.deployed_at_ms)",
+            params![input.project_id, env, rel, deployed_at_ms, git_sha, desc],
+        )?;
+
+        let row = self.conn.query_row(
+            "SELECT release_name, environment, deployed_at_ms, first_seen_ms, last_seen_ms,
+                    git_sha, description, source, tx_count, error_count
+             FROM apm_deploys
+             WHERE project_id = ?1 AND environment = ?2 AND release_name = ?3",
+            params![input.project_id, env, rel],
+            |r| {
+                Ok(json!({
+                    "project_id": input.project_id,
+                    "release": r.get::<_, String>(0)?,
+                    "environment": r.get::<_, String>(1)?,
+                    "deployed_at_ms": r.get::<_, i64>(2)?,
+                    "first_seen_ms": r.get::<_, i64>(3)?,
+                    "last_seen_ms": r.get::<_, i64>(4)?,
+                    "git_sha": r.get::<_, Option<String>>(5)?,
+                    "description": r.get::<_, Option<String>>(6)?,
+                    "source": r.get::<_, String>(7)?,
+                    "tx_count": r.get::<_, i64>(8)?.max(0) as u64,
+                    "error_count": r.get::<_, i64>(9)?.max(0) as u64,
+                }))
+            },
+        )?;
+        Ok(row)
+    }
+
+    pub fn list_deploys(&self, q: &DeployListQuery) -> Result<Value> {
+        let limit = q.limit.clamp(1, 100) as i64;
+        let env_param = q.environment.as_deref();
+        let mut stmt = self.conn.prepare(
+            "SELECT release_name, environment, deployed_at_ms, first_seen_ms, last_seen_ms,
+                    git_sha, description, source, tx_count, error_count
+             FROM apm_deploys
+             WHERE project_id = ?1
+               AND last_seen_ms >= ?2 AND first_seen_ms <= ?3
+               AND (?4 IS NULL OR environment = ?4)
+             ORDER BY deployed_at_ms DESC
+             LIMIT ?5",
+        )?;
+        let raw_items = stmt
+            .query_map(
+                params![q.project_id, q.since_ms, q.until_ms, env_param, limit],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, i64>(4)?,
+                        r.get::<_, Option<String>>(5)?,
+                        r.get::<_, Option<String>>(6)?,
+                        r.get::<_, String>(7)?,
+                        r.get::<_, i64>(8)?.max(0) as u64,
+                        r.get::<_, i64>(9)?.max(0) as u64,
+                    ))
+                },
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        let mut sess_stmt = self.conn.prepare(
+            "SELECT SUM(total_sessions), SUM(crashed_sessions)
+             FROM release_health_1m
+             WHERE project_id = ?1 AND environment = ?2 AND release_name = ?3",
+        )?;
+        let mut items = Vec::with_capacity(raw_items.len());
+        for (
+            release,
+            environment,
+            deployed_at_ms,
+            first_seen_ms,
+            last_seen_ms,
+            git_sha,
+            description,
+            source,
+            tx_count,
+            error_count,
+        ) in raw_items
+        {
+            let (total_sessions, crashed_sessions): (u64, u64) = sess_stmt
+                .query_row(params![q.project_id, &environment, &release], |r| {
+                    Ok((
+                        r.get::<_, Option<i64>>(0)?.unwrap_or(0).max(0) as u64,
+                        r.get::<_, Option<i64>>(1)?.unwrap_or(0).max(0) as u64,
+                    ))
+                })
+                .unwrap_or((0, 0));
+            let crash_free_rate = if total_sessions > 0 {
+                Some(round4(
+                    (total_sessions.saturating_sub(crashed_sessions) as f64)
+                        / (total_sessions as f64),
+                ))
+            } else {
+                None
+            };
+            let err_rate = if tx_count > 0 {
+                round4(error_count as f64 / tx_count as f64)
+            } else {
+                0.0
+            };
+            items.push(json!({
+                "release": release,
+                "environment": environment,
+                "deployed_at_ms": deployed_at_ms,
+                "first_seen_ms": first_seen_ms,
+                "last_seen_ms": last_seen_ms,
+                "git_sha": git_sha,
+                "description": description,
+                "source": source,
+                "tx_count": tx_count,
+                "error_count": error_count,
+                "error_rate": err_rate,
+                "total_sessions": total_sessions,
+                "crash_free_rate": crash_free_rate,
+            }));
+        }
+
+        Ok(json!({
+            "project_id": q.project_id,
+            "since_ms": q.since_ms,
+            "until_ms": q.until_ms,
+            "items": items,
+        }))
+    }
+}
+
+pub fn infer_git_sha_from_release(release_name: &str) -> Option<String> {
+    let trimmed = release_name.trim();
+    let candidate = trimmed
+        .rsplit_once('@')
+        .map(|(_, r)| r)
+        .or_else(|| trimmed.rsplit_once("-g").map(|(_, r)| r))
+        .unwrap_or(trimmed);
+    let len = candidate.len();
+    if (7..=40).contains(&len)
+        && candidate.bytes().all(|b| b.is_ascii_hexdigit())
+        && (len == 40
+            || candidate
+                .bytes()
+                .any(|b| matches!(b, b'a'..=b'f' | b'A'..=b'F')))
+    {
+        Some(candidate.to_ascii_lowercase())
+    } else {
+        None
     }
 }
 

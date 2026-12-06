@@ -47,6 +47,7 @@ struct StoredTraceRow {
     event_id: String,
     op: String,
     duration_us: u64,
+    allocations: u64,
     payload_zstd: Vec<u8>,
 }
 
@@ -58,6 +59,7 @@ struct RawTreeNode {
     description: String,
     dur_us: u64,
     self_us: u64,
+    allocations: u64,
     reps: u64,
     is_n_plus_one: bool,
     hidden_by_default: bool,
@@ -77,6 +79,7 @@ struct AggNode {
     occurrence_count: usize,
     sum_dur_us: u64,
     sum_self_us: u64,
+    sum_allocations: u64,
     sum_reps: u64,
     max_reps: u64,
     n_plus_one_occurrences: usize,
@@ -159,6 +162,7 @@ impl Store {
         let occ_pct = round2((node.occurrence_count as f64 / n_traces) * 100.0);
         let pct_of_trace = round2(((node.sum_dur_us as f64 / n_traces) / root_avg_us) * 100.0);
         let avg_reps = round2(node.sum_reps as f64 / occ);
+        let avg_allocations = (node.sum_allocations as f64 / n_traces).round() as u64;
 
         let mut summary = String::new();
         let _ = writeln!(summary, "Node #{} — {}", node.node_id, node.label);
@@ -221,6 +225,7 @@ impl Store {
             "pct_of_trace": pct_of_trace,
             "avg_reps": avg_reps,
             "max_reps": node.max_reps,
+            "avg_allocations": avg_allocations,
             "is_n_plus_one": node.n_plus_one_occurrences > 0,
             "source_location": node.source_location,
             "call_stack": node.call_stack,
@@ -241,7 +246,7 @@ impl Store {
     ) -> Result<Option<BuiltAggregate>> {
         let range = normalize_latency_range(latency_range);
         let mut stmt = self.conn.prepare(
-            "SELECT event_id, op, duration_us, payload_zstd
+            "SELECT event_id, op, duration_us, allocations, payload_zstd
              FROM apm_traces
              WHERE project_id = ?1 AND transaction_name = ?2
                AND timestamp_ms >= ?3 AND timestamp_ms <= ?4
@@ -266,7 +271,8 @@ impl Store {
                         event_id: r.get(0)?,
                         op: r.get(1)?,
                         duration_us: r.get::<_, i64>(2)?.max(0) as u64,
-                        payload_zstd: r.get(3)?,
+                        allocations: r.get::<_, i64>(3)?.max(0) as u64,
+                        payload_zstd: r.get(4)?,
                     })
                 },
             )?
@@ -362,6 +368,7 @@ struct ParsedSpan {
     is_sql: bool,
     start_us: i64,
     dur_us: u64,
+    allocations: u64,
     source_location: Option<String>,
     call_stack: Vec<String>,
 }
@@ -425,6 +432,10 @@ fn build_single_trace_tree(row: &StoredTraceRow, base_tx: &str) -> Result<RawTre
             .max(s_us);
         let call_stack = oxi_ingest::apm::extract_call_stack_from_value(&s["data"]);
         let source_location = call_stack.first().cloned();
+        let span_allocs = s["data"]
+            .as_object()
+            .and_then(oxi_ingest::dialect::extract_allocations_from_json_map)
+            .unwrap_or(0);
         let pos = parsed.len();
         id_to_idx.insert(sid, pos);
         parsed.push(ParsedSpan {
@@ -436,6 +447,7 @@ fn build_single_trace_tree(row: &StoredTraceRow, base_tx: &str) -> Result<RawTre
             is_sql,
             start_us: s_us,
             dur_us: (e_us - s_us) as u64,
+            allocations: span_allocs,
             source_location,
             call_stack,
         });
@@ -473,6 +485,7 @@ fn build_single_trace_tree(row: &StoredTraceRow, base_tx: &str) -> Result<RawTre
         description: base_tx.to_owned(),
         dur_us: row.duration_us,
         self_us: row.duration_us.saturating_sub(child_sum),
+        allocations: row.allocations,
         reps: 1,
         is_n_plus_one: false,
         hidden_by_default: false,
@@ -510,6 +523,7 @@ fn build_raw_children(
         if !has_kids {
             // Fold consecutive identical sibling leaves (e.g. N+1 SQL).
             let mut sum_dur = sp.dur_us;
+            let mut sum_allocs = sp.allocations;
             let mut reps = 1u64;
             let mut best_stack = sp.call_stack.clone();
             let mut best_src = sp.source_location.clone();
@@ -524,6 +538,7 @@ fn build_raw_children(
                 {
                     reps += 1;
                     sum_dur = sum_dur.saturating_add(parsed[nidx].dur_us);
+                    sum_allocs = sum_allocs.saturating_add(parsed[nidx].allocations);
                     if parsed[nidx].call_stack.len() > best_stack.len() {
                         best_stack = parsed[nidx].call_stack.clone();
                         best_src = parsed[nidx].source_location.clone();
@@ -540,6 +555,7 @@ fn build_raw_children(
                 description: sp.description.clone(),
                 dur_us: sum_dur,
                 self_us: sum_dur,
+                allocations: sum_allocs,
                 reps,
                 is_n_plus_one: sp.is_sql && reps >= 5 && (sum_dur >= 2_000 || reps >= 10),
                 hidden_by_default: false,
@@ -560,6 +576,7 @@ fn build_raw_children(
             description: sp.description.clone(),
             dur_us: sp.dur_us,
             self_us: sp.dur_us.saturating_sub(child_sum),
+            allocations: sp.allocations,
             reps: 1,
             is_n_plus_one: false,
             hidden_by_default: false,
@@ -582,6 +599,7 @@ fn collapse_middleware_chains(nodes: Vec<RawTreeNode>) -> Vec<RawTreeNode> {
             if node.category == "mw" && node.op != "middleware.chain" && node.children.len() == 1 {
                 let mut chain_labels = vec![node.label.clone()];
                 let mut chain_self = node.self_us;
+                let mut chain_allocs = node.allocations;
                 let top_dur = node.dur_us;
                 let mut mw_layers = vec![RawTreeNode {
                     category: "mw".to_owned(),
@@ -590,6 +608,7 @@ fn collapse_middleware_chains(nodes: Vec<RawTreeNode>) -> Vec<RawTreeNode> {
                     description: node.description.clone(),
                     dur_us: node.dur_us,
                     self_us: node.self_us,
+                    allocations: node.allocations,
                     reps: 1,
                     is_n_plus_one: false,
                     hidden_by_default: true,
@@ -605,6 +624,7 @@ fn collapse_middleware_chains(nodes: Vec<RawTreeNode>) -> Vec<RawTreeNode> {
                 {
                     chain_labels.push(cur.label.clone());
                     chain_self = chain_self.saturating_add(cur.self_us);
+                    chain_allocs = chain_allocs.saturating_add(cur.allocations);
                     mw_layers.push(RawTreeNode {
                         category: "mw".to_owned(),
                         op: cur.op.clone(),
@@ -612,6 +632,7 @@ fn collapse_middleware_chains(nodes: Vec<RawTreeNode>) -> Vec<RawTreeNode> {
                         description: cur.description.clone(),
                         dur_us: cur.dur_us,
                         self_us: cur.self_us,
+                        allocations: cur.allocations,
                         reps: 1,
                         is_n_plus_one: false,
                         hidden_by_default: true,
@@ -634,6 +655,7 @@ fn collapse_middleware_chains(nodes: Vec<RawTreeNode>) -> Vec<RawTreeNode> {
                         description: chain_labels.join(" -> "),
                         dur_us: top_dur,
                         self_us: chain_self,
+                        allocations: chain_allocs,
                         reps: 1,
                         is_n_plus_one: false,
                         hidden_by_default: false,
@@ -664,6 +686,7 @@ fn merge_raw_trees(trees: &[RawTreeNode]) -> AggNode {
         occurrence_count: 0,
         sum_dur_us: 0,
         sum_self_us: 0,
+        sum_allocations: 0,
         sum_reps: 0,
         max_reps: 0,
         n_plus_one_occurrences: 0,
@@ -681,6 +704,7 @@ fn merge_into_agg(dst: &mut AggNode, src: &RawTreeNode) {
     dst.occurrence_count += 1;
     dst.sum_dur_us = dst.sum_dur_us.saturating_add(src.dur_us);
     dst.sum_self_us = dst.sum_self_us.saturating_add(src.self_us);
+    dst.sum_allocations = dst.sum_allocations.saturating_add(src.allocations);
     dst.sum_reps = dst.sum_reps.saturating_add(src.reps);
     dst.max_reps = dst.max_reps.max(src.reps);
     if src.is_n_plus_one {
@@ -723,6 +747,7 @@ fn merge_into_agg(dst: &mut AggNode, src: &RawTreeNode) {
                 occurrence_count: 0,
                 sum_dur_us: 0,
                 sum_self_us: 0,
+                sum_allocations: 0,
                 sum_reps: 0,
                 max_reps: 0,
                 n_plus_one_occurrences: 0,
@@ -838,16 +863,27 @@ fn render_aggregate_json(
     if !issues.is_empty() {
         let _ = writeln!(tree_text, "\nIssues:");
         for iss in &issues {
-            let _ = writeln!(
-                tree_text,
-                "  [#{} {}] {} — N+1 ({}x avg, {}ms total) @ {}",
-                iss["node_id"],
-                iss["category"].as_str().unwrap_or("db"),
-                iss["label"].as_str().unwrap_or(""),
-                iss["avg_reps"],
-                iss["avg_duration_ms"],
-                iss["source_location"].as_str().unwrap_or("unknown")
-            );
+            if iss["kind"].as_str() == Some("high_allocations") {
+                let _ = writeln!(
+                    tree_text,
+                    "  [#{} {}] {} — High allocations (~{} allocs/req)",
+                    iss["node_id"],
+                    iss["category"].as_str().unwrap_or("app"),
+                    iss["label"].as_str().unwrap_or(""),
+                    iss["avg_allocations"]
+                );
+            } else {
+                let _ = writeln!(
+                    tree_text,
+                    "  [#{} {}] {} — N+1 ({}x avg, {}ms total) @ {}",
+                    iss["node_id"],
+                    iss["category"].as_str().unwrap_or("db"),
+                    iss["label"].as_str().unwrap_or(""),
+                    iss["avg_reps"],
+                    iss["avg_duration_ms"],
+                    iss["source_location"].as_str().unwrap_or("unknown")
+                );
+            }
         }
     }
 
@@ -911,6 +947,14 @@ fn render_tree_lines(
     } else {
         ""
     };
+    let avg_allocs = (node.sum_allocations as f64 / n_traces).round() as u64;
+    let alloc_tag = if (depth == 0 && avg_allocs >= crate::apm::HIGH_ALLOCATIONS_WARN)
+        || (depth > 0 && avg_allocs >= 2_500)
+    {
+        format!(" [alloc! ~{avg_allocs}]")
+    } else {
+        String::new()
+    };
     let expandable = if !node.children.is_empty() {
         " ▸"
     } else {
@@ -918,7 +962,7 @@ fn render_tree_lines(
     };
     let _ = writeln!(
         out,
-        "{indent}[#{} {}] {}{}{expandable} ··· {}ms ({}% | self: {}ms){n1_tag}",
+        "{indent}[#{} {}] {}{}{expandable} ··· {}ms ({}% | self: {}ms){n1_tag}{alloc_tag}",
         node.node_id, node.category, node.label, reps_tag, avg_ms, pct, avg_self_ms
     );
 
@@ -986,6 +1030,7 @@ fn collect_nodes_json(
     let pct = round2(((node.sum_dur_us as f64 / n_traces) / root_avg_us) * 100.0);
     let occ_pct = round2((node.occurrence_count as f64 / n_traces) * 100.0);
     let avg_reps = round2(node.sum_reps as f64 / occ);
+    let avg_allocations = (node.sum_allocations as f64 / n_traces).round() as u64;
 
     out.push(json!({
         "node_id": node.node_id,
@@ -1001,6 +1046,7 @@ fn collect_nodes_json(
         "occurrence_pct": occ_pct,
         "avg_reps": avg_reps,
         "max_reps": node.max_reps,
+        "avg_allocations": avg_allocations,
         "is_n_plus_one": node.n_plus_one_occurrences > 0,
         "has_children": !node.children.is_empty(),
         "source_location": node.source_location,
@@ -1027,6 +1073,7 @@ fn collect_nodes_json(
 }
 
 fn collect_issues(node: &AggNode, n_traces: f64, out: &mut Vec<Value>) {
+    let avg_allocations = (node.sum_allocations as f64 / n_traces).round() as u64;
     if node.n_plus_one_occurrences > 0 {
         let occ = node.occurrence_count.max(1) as f64;
         out.push(json!({
@@ -1038,8 +1085,23 @@ fn collect_issues(node: &AggNode, n_traces: f64, out: &mut Vec<Value>) {
             "avg_reps": round2(node.sum_reps as f64 / occ),
             "max_reps": node.max_reps,
             "avg_duration_ms": round2((node.sum_dur_us as f64 / n_traces) / 1000.0),
+            "avg_allocations": avg_allocations,
             "source_location": node.source_location,
             "call_stack": node.call_stack,
+        }));
+    }
+    if (node.node_id == 0 && avg_allocations >= crate::apm::HIGH_ALLOCATIONS_WARN)
+        || (node.node_id > 0 && avg_allocations >= 2_500)
+    {
+        out.push(json!({
+            "node_id": node.node_id,
+            "kind": "high_allocations",
+            "category": node.category,
+            "label": node.label,
+            "description": node.description,
+            "avg_allocations": avg_allocations,
+            "avg_duration_ms": round2((node.sum_dur_us as f64 / n_traces) / 1000.0),
+            "source_location": node.source_location,
         }));
     }
     for c in &node.children {
@@ -1210,6 +1272,7 @@ mod tests {
                 http_us: 0,
                 app_us: (dur_ms - db_ms) * 1000,
                 span_count: 10,
+                allocations: if i >= 7 { 14_000 } else { 500 },
                 has_n_plus_one: true,
                 sample_reason: "slow".into(),
                 payload_zstd: make_trace_payload(
@@ -1289,7 +1352,19 @@ mod tests {
                 .contains("Rack::Runtime")
         );
 
-        let sql_node_id = slow["issues"][0]["node_id"].as_u64().unwrap() as usize;
+        let slow_issues = slow["issues"].as_array().unwrap();
+        assert!(slow_text.contains("[alloc! ~14000]"));
+        assert!(
+            slow_issues
+                .iter()
+                .any(|iss| iss["kind"] == "high_allocations" && iss["node_id"] == 0)
+        );
+        let sql_node_id = slow_issues
+            .iter()
+            .find(|iss| iss["kind"] == "n_plus_one")
+            .unwrap()["node_id"]
+            .as_u64()
+            .unwrap() as usize;
         let detail = store
             .apm_endpoint_trace_node(&TraceNodeDetailQuery {
                 project_id: 1,

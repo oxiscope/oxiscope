@@ -699,6 +699,22 @@ impl Store {
             q.until_ms,
             5,
         )?;
+        let deploys = self.list_deploys(&crate::apm::DeployListQuery {
+            project_id: q.project_id,
+            environment: q.environment.clone(),
+            since_ms: q.since_ms,
+            until_ms: q.until_ms,
+            limit: 5,
+        })?;
+        let trends = self.apm_latency_trends(&crate::trends::LatencyTrendsQuery {
+            project_id: q.project_id,
+            environment: q.environment.clone(),
+            transaction_name: None,
+            segment: None,
+            since_ms: q.since_ms,
+            until_ms: q.until_ms,
+            bucket_minutes: None,
+        })?;
         let monitors = self.cron_monitors(q.project_id, q.environment.as_deref(), 10)?;
 
         let mut findings: Vec<Value> = Vec::new();
@@ -786,6 +802,50 @@ impl Store {
                         "command": cmd,
                     }));
                 }
+                if ep["high_allocations"].as_bool().unwrap_or(false) {
+                    let allocs = ep["avg_allocations"].as_u64().unwrap_or(0);
+                    let sev = if allocs >= crate::apm::HIGH_ALLOCATIONS_CRITICAL {
+                        critical_hits += 1;
+                        "critical"
+                    } else {
+                        warning_hits += 1;
+                        "warning"
+                    };
+                    let cmd = format!("oxi endpoint \"{tx}\"");
+                    recommended_commands.insert(cmd.clone());
+                    findings.push(json!({
+                        "severity": sev,
+                        "signal": "allocations",
+                        "title": format!("High memory allocations on {tx} (~{allocs} allocs/req)"),
+                        "detail": "Instrument object allocations in controller/service loops",
+                        "command": cmd,
+                    }));
+                }
+            }
+        }
+
+        if let Some(anoms) = trends["anomalies"].as_array() {
+            for anom in anoms.iter().take(4) {
+                let sev = anom["severity"].as_str().unwrap_or("warning");
+                if sev == "critical" {
+                    critical_hits += 1;
+                } else {
+                    warning_hits += 1;
+                }
+                let cmd = format!("oxi trends --project {}", q.project_id);
+                recommended_commands.insert(cmd.clone());
+                findings.push(json!({
+                    "severity": sev,
+                    "signal": "trends",
+                    "kind": anom["kind"],
+                    "title": format!(
+                        "{}: {}",
+                        anom["scope"].as_str().unwrap_or("project"),
+                        anom["detail"].as_str().unwrap_or("trend anomaly")
+                    ),
+                    "suspected_release": anom["suspected_release"],
+                    "command": cmd,
+                }));
             }
         }
 
@@ -896,6 +956,12 @@ impl Store {
                     "top_patterns": log_patterns["items"],
                 },
                 "releases": releases["items"],
+                "deploys": deploys["items"],
+                "trends": {
+                    "comparison": trends["comparison"],
+                    "deploy_comparison": trends["deploy_comparison"],
+                    "anomalies": trends["anomalies"],
+                },
                 "monitors": monitors["items"],
             }
         }))

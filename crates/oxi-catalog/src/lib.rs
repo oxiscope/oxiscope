@@ -4,6 +4,7 @@
 pub mod agg_trace;
 pub mod apm;
 pub mod logs;
+pub mod trends;
 
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -170,10 +171,10 @@ impl Store {
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA cache_size=-4096;")?;
         let version: u32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if version > 7 {
+        if version > 8 {
             bail!("database schema is newer than this binary");
         }
-        if version < 7 {
+        if version < 8 {
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             tx.execute_batch("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS issues (
@@ -258,11 +259,26 @@ impl Store {
                 http_us INTEGER NOT NULL,
                 app_us INTEGER NOT NULL,
                 span_count INTEGER NOT NULL,
+                allocations INTEGER NOT NULL DEFAULT 0,
                 has_n_plus_one INTEGER NOT NULL,
                 sample_reason TEXT NOT NULL,
                 payload_zstd BLOB NOT NULL);
             CREATE INDEX IF NOT EXISTS apm_traces_lookup ON apm_traces(project_id, transaction_name, timestamp_ms DESC);
             CREATE INDEX IF NOT EXISTS apm_traces_trace_id ON apm_traces(trace_id) WHERE trace_id IS NOT NULL;
+            CREATE TABLE IF NOT EXISTS apm_deploys (
+                project_id INTEGER NOT NULL,
+                environment TEXT NOT NULL,
+                release_name TEXT NOT NULL,
+                first_seen_ms INTEGER NOT NULL,
+                last_seen_ms INTEGER NOT NULL,
+                deployed_at_ms INTEGER NOT NULL,
+                git_sha TEXT,
+                description TEXT,
+                source TEXT NOT NULL DEFAULT 'auto',
+                tx_count INTEGER NOT NULL DEFAULT 0,
+                error_count INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY(project_id, environment, release_name));
+            CREATE INDEX IF NOT EXISTS apm_deploys_time ON apm_deploys(project_id, deployed_at_ms DESC);
             CREATE TABLE IF NOT EXISTS apm_profiles (
                 profile_id TEXT PRIMARY KEY,
                 project_id INTEGER NOT NULL,
@@ -396,12 +412,18 @@ impl Store {
             )?;
             ensure_column(&tx, "apm_sql_rollups_1m", "call_stack_json", "TEXT")?;
             ensure_column(&tx, "apm_traces", "segment", "TEXT NOT NULL DEFAULT 'ok'")?;
+            ensure_column(
+                &tx,
+                "apm_traces",
+                "allocations",
+                "INTEGER NOT NULL DEFAULT 0",
+            )?;
             rename_column_if_exists(&tx, "apm_rollups_1m", "sum_ruby_us", "sum_app_us")?;
             rename_column_if_exists(&tx, "apm_traces", "ruby_us", "app_us")?;
             tx.execute_batch(
             "CREATE INDEX IF NOT EXISTS events_trace ON events(trace_id) WHERE trace_id IS NOT NULL;
              CREATE INDEX IF NOT EXISTS issues_filter ON issues(project_id, status, category, last_seen DESC);
-             PRAGMA user_version=7;",
+             PRAGMA user_version=8;",
         )?;
             for key in ["ingest_key", "api_token"] {
                 let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
@@ -1591,7 +1613,7 @@ mod inbox_tests {
                 .conn
                 .query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
                 .unwrap(),
-            7
+            8
         );
     }
 
@@ -1846,6 +1868,7 @@ mod apm_tests {
                 http_us: 10_000,
                 app_us: 28_000,
                 span_count: 16,
+                allocations: 0,
                 has_n_plus_one: true,
                 sample_reason: "error".into(),
                 payload_zstd,
