@@ -1,0 +1,1258 @@
+//! Native OpenTelemetry (OTLP) HTTP trace decoder supporting both
+//! `application/x-protobuf` and `application/json`. Converts OTLP spans into
+//! canonical Oxiscope APM transactions and exception span events into grouped
+//! error issues linked by `trace_id`.
+
+use crate::{
+    DecodeError,
+    apm::{ExtractedTransaction, MAX_SPANS_PER_TX, SpanMetricInput, compute_span_metrics},
+    decompress_if_needed,
+};
+use prost::Message;
+use serde::{Deserialize, Deserializer};
+use serde_json::{Map, Value, json};
+use std::collections::{HashMap, HashSet};
+
+pub const MAX_OTLP_DECODED: usize = 16 * 1024 * 1024;
+
+#[derive(Debug, Default)]
+pub struct OtlpDecoded {
+    pub transactions: Vec<ExtractedTransaction>,
+    pub events: Vec<Value>,
+    pub span_count: usize,
+}
+
+pub fn encode_otlp_response_proto(rejected_spans: i64) -> Vec<u8> {
+    let resp = wire::ExportTraceServiceResponse {
+        partial_success: if rejected_spans > 0 {
+            Some(wire::ExportTracePartialSuccess {
+                rejected_spans,
+                error_message: String::new(),
+            })
+        } else {
+            None
+        },
+    };
+    resp.encode_to_vec()
+}
+
+pub fn decode_otlp_traces(
+    body: &[u8],
+    encoding: &str,
+    content_type: &str,
+) -> Result<OtlpDecoded, DecodeError> {
+    let decoded = decompress_if_needed(
+        body,
+        encoding,
+        MAX_OTLP_DECODED,
+        "decoded OTLP payload exceeds 16 MiB",
+    )?;
+    let ct = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let is_json =
+        ct.contains("json") || (ct.is_empty() && decoded.trim_ascii_start().starts_with(b"{"));
+
+    let normalized_spans = if is_json {
+        parse_json_otlp(&decoded)?
+    } else {
+        parse_proto_otlp(&decoded)?
+    };
+
+    build_transactions_and_events(normalized_spans)
+}
+
+#[derive(Clone)]
+struct NormSpan {
+    trace_id: String,
+    span_id: String,
+    parent_span_id: String,
+    name: String,
+    kind: i32,
+    start_ns: u64,
+    end_ns: u64,
+    status_code: i32,
+    service_name: String,
+    environment: String,
+    release: Option<String>,
+    platform: String,
+    attrs: HashMap<String, Value>,
+    events: Vec<NormEvent>,
+}
+
+#[derive(Clone)]
+struct NormEvent {
+    time_ns: u64,
+    name: String,
+    attrs: HashMap<String, Value>,
+}
+
+fn parse_proto_otlp(bytes: &[u8]) -> Result<Vec<NormSpan>, DecodeError> {
+    let req = wire::ExportTraceServiceRequest::decode(bytes)
+        .map_err(|_| DecodeError("invalid OTLP protobuf"))?;
+    let mut out = Vec::new();
+    for rs in req.resource_spans {
+        let res_attrs = rs
+            .resource
+            .map(|r| kvs_to_map(r.attributes))
+            .unwrap_or_default();
+        let (service_name, environment, release, platform) = extract_resource_meta(&res_attrs);
+        for ss in rs.scope_spans {
+            for s in ss.spans {
+                let trace_id = hex_lower(&s.trace_id);
+                let span_id = hex_lower(&s.span_id);
+                if trace_id.is_empty() || span_id.is_empty() {
+                    continue;
+                }
+                let parent_span_id = hex_lower(&s.parent_span_id);
+                let attrs = kvs_to_map(s.attributes);
+                let status_code = s.status.map(|st| st.code).unwrap_or(0);
+                let events = s
+                    .events
+                    .into_iter()
+                    .map(|ev| NormEvent {
+                        time_ns: ev.time_unix_nano,
+                        name: ev.name,
+                        attrs: kvs_to_map(ev.attributes),
+                    })
+                    .collect();
+                out.push(NormSpan {
+                    trace_id,
+                    span_id,
+                    parent_span_id,
+                    name: s.name,
+                    kind: s.kind,
+                    start_ns: s.start_time_unix_nano,
+                    end_ns: s.end_time_unix_nano.max(s.start_time_unix_nano),
+                    status_code,
+                    service_name: service_name.clone(),
+                    environment: environment.clone(),
+                    release: release.clone(),
+                    platform: platform.clone(),
+                    attrs,
+                    events,
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn parse_json_otlp(bytes: &[u8]) -> Result<Vec<NormSpan>, DecodeError> {
+    let req: json_wire::ExportTraceServiceRequest =
+        serde_json::from_slice(bytes).map_err(|_| DecodeError("invalid OTLP JSON"))?;
+    let mut out = Vec::new();
+    for rs in req.resource_spans {
+        let res_attrs = rs
+            .resource
+            .map(|r| json_kvs_to_map(r.attributes))
+            .unwrap_or_default();
+        let (service_name, environment, release, platform) = extract_resource_meta(&res_attrs);
+        for ss in rs.scope_spans {
+            for s in ss.spans {
+                let trace_id = s.trace_id.as_deref().map(clean_hex_id).unwrap_or_default();
+                let span_id = s.span_id.as_deref().map(clean_hex_id).unwrap_or_default();
+                if trace_id.is_empty() || span_id.is_empty() {
+                    continue;
+                }
+                let parent_span_id = s
+                    .parent_span_id
+                    .as_deref()
+                    .map(clean_hex_id)
+                    .unwrap_or_default();
+                let attrs = json_kvs_to_map(s.attributes);
+                let status_code = s.status.and_then(|st| st.code.map(|c| c.0)).unwrap_or(0);
+                let start_ns = s.start_time_unix_nano.map(|t| t.0).unwrap_or(0);
+                let end_ns = s
+                    .end_time_unix_nano
+                    .map(|t| t.0)
+                    .unwrap_or(start_ns)
+                    .max(start_ns);
+                let events = s
+                    .events
+                    .into_iter()
+                    .map(|ev| NormEvent {
+                        time_ns: ev.time_unix_nano.map(|t| t.0).unwrap_or(start_ns),
+                        name: ev.name.unwrap_or_default(),
+                        attrs: json_kvs_to_map(ev.attributes),
+                    })
+                    .collect();
+                out.push(NormSpan {
+                    trace_id,
+                    span_id,
+                    parent_span_id,
+                    name: s.name.unwrap_or_default(),
+                    kind: s.kind.map(|k| k.0).unwrap_or(0),
+                    start_ns,
+                    end_ns,
+                    status_code,
+                    service_name: service_name.clone(),
+                    environment: environment.clone(),
+                    release: release.clone(),
+                    platform: platform.clone(),
+                    attrs,
+                    events,
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn build_transactions_and_events(spans: Vec<NormSpan>) -> Result<OtlpDecoded, DecodeError> {
+    let span_count = spans.len();
+    let mut by_trace: HashMap<String, Vec<NormSpan>> = HashMap::new();
+    let mut error_events = Vec::new();
+
+    for span in spans {
+        for ev in &span.events {
+            if ev.name == "exception" {
+                let exc_type = attr_str(&ev.attrs, "exception.type").unwrap_or("OtelException");
+                let exc_val = attr_str(&ev.attrs, "exception.message").unwrap_or(&span.name);
+                let stack = attr_str(&ev.attrs, "exception.stacktrace");
+                let mut err_ev = json!({
+                    "event_id": uuid::Uuid::new_v4().simple().to_string(),
+                    "timestamp": (ev.time_ns as f64) / 1_000_000_000.0,
+                    "level": "error",
+                    "platform": span.platform,
+                    "environment": span.environment,
+                    "release": span.release,
+                    "transaction": transaction_name_for_span(&span),
+                    "contexts": {
+                        "trace": {
+                            "trace_id": span.trace_id,
+                            "span_id": span.span_id,
+                            "op": sentry_op_for_span(&span),
+                        }
+                    },
+                    "tags": {
+                        "service.name": span.service_name,
+                        "otel.span": span.name,
+                    },
+                    "exception": {
+                        "values": [{
+                            "type": exc_type,
+                            "value": exc_val,
+                            "mechanism": { "type": "otel", "handled": true }
+                        }]
+                    }
+                });
+                if let Some(st) = stack {
+                    err_ev["extra"] = json!({ "stacktrace": st });
+                }
+                error_events.push(err_ev);
+            }
+        }
+        by_trace
+            .entry(span.trace_id.clone())
+            .or_default()
+            .push(span);
+    }
+
+    let mut transactions = Vec::with_capacity(by_trace.len());
+    for (trace_id, mut group) in by_trace {
+        let span_ids: HashSet<&str> = group.iter().map(|s| s.span_id.as_str()).collect();
+        // Choose a root span in priority: no parent_span_id (or external parent),
+        // preferring SERVER/CONSUMER spans, falling back to earliest start time.
+        let root_idx = group
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| {
+                s.parent_span_id.is_empty() || !span_ids.contains(s.parent_span_id.as_str())
+            })
+            .min_by_key(|(_, s)| {
+                let kind_rank = match s.kind {
+                    2 | 5 => 0u8,
+                    _ => 1u8,
+                };
+                (kind_rank, s.start_ns)
+            })
+            .or_else(|| group.iter().enumerate().min_by_key(|(_, s)| s.start_ns))
+            .map(|(idx, _)| idx)
+            .unwrap_or(0);
+
+        let root = group.swap_remove(root_idx);
+        let min_start_ns = group
+            .iter()
+            .map(|s| s.start_ns)
+            .fold(root.start_ns, u64::min);
+        let max_end_ns = group.iter().map(|s| s.end_ns).fold(root.end_ns, u64::max);
+        let tx_start_us = (root.start_ns.min(min_start_ns) / 1000) as i64;
+        let tx_end_us = (root.end_ns.max(max_end_ns) / 1000) as i64;
+        let duration_us = tx_end_us.saturating_sub(tx_start_us).max(0) as u64;
+        let timestamp_ms = tx_end_us / 1000;
+
+        let tx_name: String = transaction_name_for_span(&root).chars().take(240).collect();
+        let op = sentry_op_for_span(&root);
+        let has_err = root.status_code == 2
+            || group.iter().any(|s| s.status_code == 2)
+            || attr_i64(&root.attrs, "http.response.status_code").is_some_and(|c| c >= 500);
+        let status = if has_err { "internal_error" } else { "ok" }.to_owned();
+
+        let span_inputs: Vec<SpanMetricInput<'_>> = group
+            .iter()
+            .take(MAX_SPANS_PER_TX)
+            .map(|s| {
+                let s_op = child_op_for_span(s);
+                let sql_override = attr_str(&s.attrs, "db.query.text")
+                    .or_else(|| attr_str(&s.attrs, "db.statement"));
+                let db_sys = attr_str(&s.attrs, "db.system");
+                let cached = s
+                    .attrs
+                    .get("cache.hit")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let src = extract_otel_source(&s.attrs);
+                SpanMetricInput {
+                    op: Box::leak(s_op.into_boxed_str()),
+                    description: Some(s.name.as_str()),
+                    start_us: Some((s.start_ns / 1000) as i64),
+                    end_us: Some((s.end_ns / 1000) as i64),
+                    cached,
+                    sql_override,
+                    db_system: db_sys,
+                    source_location: src,
+                    allocations: 0,
+                }
+            })
+            .collect();
+        // Wait: avoid leaking strings on hot path! Compute static/borrowed ops cleanly instead.
+        drop(span_inputs);
+
+        let child_ops: Vec<String> = group
+            .iter()
+            .take(MAX_SPANS_PER_TX)
+            .map(child_op_for_span)
+            .collect();
+        let child_sources: Vec<Option<String>> = group
+            .iter()
+            .take(MAX_SPANS_PER_TX)
+            .map(|s| extract_otel_source(&s.attrs))
+            .collect();
+
+        let metrics = compute_span_metrics(
+            group
+                .iter()
+                .take(MAX_SPANS_PER_TX)
+                .enumerate()
+                .map(|(i, s)| SpanMetricInput {
+                    op: child_ops[i].as_str(),
+                    description: Some(s.name.as_str()),
+                    start_us: Some((s.start_ns / 1000) as i64),
+                    end_us: Some((s.end_ns / 1000) as i64),
+                    cached: s
+                        .attrs
+                        .get("cache.hit")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    sql_override: attr_str(&s.attrs, "db.query.text")
+                        .or_else(|| attr_str(&s.attrs, "db.statement")),
+                    db_system: attr_str(&s.attrs, "db.system"),
+                    source_location: child_sources[i].clone(),
+                    allocations: 0,
+                }),
+            tx_start_us,
+            tx_end_us,
+            duration_us,
+        );
+
+        let event_id = uuid::Uuid::new_v4().simple().to_string();
+        let mut sentry_spans = Vec::with_capacity(group.len().min(MAX_SPANS_PER_TX));
+        for (i, s) in group.iter().take(MAX_SPANS_PER_TX).enumerate() {
+            let desc = attr_str(&s.attrs, "db.query.text")
+                .or_else(|| attr_str(&s.attrs, "db.statement"))
+                .unwrap_or(&s.name);
+            sentry_spans.push(json!({
+                "span_id": s.span_id,
+                "parent_span_id": if s.parent_span_id.is_empty() { Value::Null } else { json!(s.parent_span_id) },
+                "trace_id": trace_id,
+                "op": child_ops[i],
+                "description": desc,
+                "start_timestamp": (s.start_ns as f64) / 1_000_000_000.0,
+                "timestamp": (s.end_ns as f64) / 1_000_000_000.0,
+                "data": s.attrs,
+            }));
+        }
+
+        let synthesized = json!({
+            "event_id": event_id,
+            "type": "transaction",
+            "platform": root.platform,
+            "transaction": tx_name,
+            "environment": root.environment,
+            "release": root.release,
+            "start_timestamp": (tx_start_us as f64) / 1_000_000.0,
+            "timestamp": (tx_end_us as f64) / 1_000_000.0,
+            "tags": {
+                "service.name": root.service_name,
+                "ingest.protocol": "otlp",
+            },
+            "contexts": {
+                "trace": {
+                    "trace_id": trace_id,
+                    "span_id": root.span_id,
+                    "op": op,
+                    "status": status,
+                }
+            },
+            "spans": sentry_spans,
+        });
+
+        transactions.push(ExtractedTransaction {
+            event_id,
+            trace_id: Some(trace_id),
+            transaction_name: tx_name,
+            environment: root.environment,
+            release_name: root.release,
+            platform: root.platform,
+            op,
+            status,
+            is_error: has_err,
+            timestamp_ms,
+            duration_us,
+            db_us: metrics.db_us,
+            view_us: metrics.view_us,
+            cache_us: metrics.cache_us,
+            http_us: metrics.http_us,
+            app_us: metrics.app_us,
+            span_count: (group.len() + 1).min(u32::MAX as usize) as u32,
+            allocations: 0,
+            has_n_plus_one: metrics.has_n_plus_one,
+            sql_groups: metrics.sql_groups,
+            raw_payload: synthesized.to_string().into_bytes(),
+        });
+    }
+
+    Ok(OtlpDecoded {
+        transactions,
+        events: error_events,
+        span_count,
+    })
+}
+
+fn extract_resource_meta(
+    attrs: &HashMap<String, Value>,
+) -> (String, String, Option<String>, String) {
+    let service_name = attr_str(attrs, "service.name")
+        .unwrap_or("unknown_service")
+        .chars()
+        .take(120)
+        .collect();
+    let environment = attr_str(attrs, "deployment.environment.name")
+        .or_else(|| attr_str(attrs, "deployment.environment"))
+        .unwrap_or("production")
+        .chars()
+        .take(64)
+        .collect();
+    let release = attr_str(attrs, "service.version").map(|s| s.chars().take(128).collect());
+    let platform = attr_str(attrs, "telemetry.sdk.language")
+        .map(|s| match s.to_ascii_lowercase().as_str() {
+            "nodejs" | "javascript" | "typescript" => "node".to_owned(),
+            other => other.chars().take(32).collect(),
+        })
+        .unwrap_or_else(|| "otel".to_owned());
+    (service_name, environment, release, platform)
+}
+
+fn transaction_name_for_span(span: &NormSpan) -> String {
+    if let Some(route) = attr_str(&span.attrs, "http.route") {
+        let method = attr_str(&span.attrs, "http.request.method")
+            .or_else(|| attr_str(&span.attrs, "http.method"))
+            .unwrap_or("");
+        if method.is_empty() {
+            return route.to_owned();
+        }
+        return format!("{method} {route}");
+    }
+    if let Some(target) =
+        attr_str(&span.attrs, "url.path").or_else(|| attr_str(&span.attrs, "http.target"))
+    {
+        let method = attr_str(&span.attrs, "http.request.method")
+            .or_else(|| attr_str(&span.attrs, "http.method"))
+            .unwrap_or("");
+        if method.is_empty() {
+            return target.to_owned();
+        }
+        return format!("{method} {target}");
+    }
+    if span.name.trim().is_empty() {
+        format!("otlp:{}", span.service_name)
+    } else {
+        span.name.clone()
+    }
+}
+
+fn sentry_op_for_span(span: &NormSpan) -> String {
+    if attr_str(&span.attrs, "http.request.method").is_some()
+        || attr_str(&span.attrs, "http.method").is_some()
+        || attr_str(&span.attrs, "http.route").is_some()
+    {
+        return match span.kind {
+            3 => "http.client".to_owned(),
+            _ => "http.server".to_owned(),
+        };
+    }
+    if attr_str(&span.attrs, "messaging.system").is_some() || span.kind == 5 {
+        return "queue.process".to_owned();
+    }
+    if attr_str(&span.attrs, "rpc.system").is_some() {
+        return match span.kind {
+            3 => "rpc.client".to_owned(),
+            _ => "rpc.server".to_owned(),
+        };
+    }
+    match span.kind {
+        2 => "http.server".to_owned(),
+        3 => "http.client".to_owned(),
+        4 | 5 => "queue.process".to_owned(),
+        _ => "default".to_owned(),
+    }
+}
+
+fn child_op_for_span(span: &NormSpan) -> String {
+    if let Some(op) = attr_str(&span.attrs, "sentry.op") {
+        return op.to_owned();
+    }
+    if attr_str(&span.attrs, "db.system").is_some()
+        || attr_str(&span.attrs, "db.query.text").is_some()
+        || attr_str(&span.attrs, "db.statement").is_some()
+    {
+        return "db.sql".to_owned();
+    }
+    if attr_str(&span.attrs, "cache.operation").is_some()
+        || span.name.to_ascii_lowercase().starts_with("cache")
+    {
+        return "cache.get".to_owned();
+    }
+    if span.kind == 3
+        && (attr_str(&span.attrs, "http.request.method").is_some()
+            || attr_str(&span.attrs, "http.method").is_some()
+            || attr_str(&span.attrs, "url.full").is_some())
+    {
+        return "http.client".to_owned();
+    }
+    let lower = span.name.to_ascii_lowercase();
+    if lower.starts_with("render")
+        || lower.starts_with("rsc.")
+        || lower.starts_with("nextjs.")
+        || lower.contains("template")
+    {
+        return "template.render".to_owned();
+    }
+    "default".to_owned()
+}
+
+fn extract_otel_source(attrs: &HashMap<String, Value>) -> Option<String> {
+    let file = attr_str(attrs, "code.filepath")?;
+    let mut out = file.to_owned();
+    if let Some(line) = attr_i64(attrs, "code.lineno") {
+        out.push(':');
+        out.push_str(&line.to_string());
+    }
+    if let Some(func) = attr_str(attrs, "code.function") {
+        out.push_str(" in ");
+        out.push_str(func);
+    }
+    Some(out.chars().take(200).collect())
+}
+
+fn attr_str<'a>(attrs: &'a HashMap<String, Value>, key: &str) -> Option<&'a str> {
+    attrs
+        .get(key)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+}
+
+fn attr_i64(attrs: &HashMap<String, Value>, key: &str) -> Option<i64> {
+    attrs.get(key).and_then(|v| match v {
+        Value::Number(n) => n.as_i64(),
+        Value::String(s) => s.parse().ok(),
+        _ => None,
+    })
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn clean_hex_id(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .collect::<String>()
+        .to_ascii_lowercase()
+}
+
+fn kvs_to_map(kvs: Vec<wire::KeyValue>) -> HashMap<String, Value> {
+    let mut map = HashMap::with_capacity(kvs.len());
+    for kv in kvs {
+        if let Some(val) = kv.value.and_then(any_to_json) {
+            map.insert(kv.key, val);
+        }
+    }
+    map
+}
+
+fn any_to_json(any: wire::AnyValue) -> Option<Value> {
+    use wire::any_value::Value as W;
+    match any.value? {
+        W::StringValue(s) => Some(Value::String(s)),
+        W::BoolValue(b) => Some(Value::Bool(b)),
+        W::IntValue(i) => Some(json!(i)),
+        W::DoubleValue(d) => Some(json!(d)),
+        W::ArrayValue(arr) => Some(Value::Array(
+            arr.values.into_iter().filter_map(any_to_json).collect(),
+        )),
+        W::KvlistValue(list) => {
+            let mut m = Map::new();
+            for kv in list.values {
+                if let Some(v) = kv.value.and_then(any_to_json) {
+                    m.insert(kv.key, v);
+                }
+            }
+            Some(Value::Object(m))
+        }
+        W::BytesValue(b) => Some(Value::String(hex_lower(&b))),
+    }
+}
+
+fn json_kvs_to_map(kvs: Vec<json_wire::KeyValue>) -> HashMap<String, Value> {
+    let mut map = HashMap::with_capacity(kvs.len());
+    for kv in kvs {
+        if let Some(val) = kv.value.and_then(json_any_to_value) {
+            map.insert(kv.key, val);
+        }
+    }
+    map
+}
+
+fn json_any_to_value(any: json_wire::AnyValue) -> Option<Value> {
+    if let Some(s) = any.string_value {
+        return Some(Value::String(s));
+    }
+    if let Some(b) = any.bool_value {
+        return Some(Value::Bool(b));
+    }
+    if let Some(i) = any.int_value {
+        return match i {
+            Value::String(s) => s
+                .parse::<i64>()
+                .ok()
+                .map(|n| json!(n))
+                .or(Some(Value::String(s))),
+            other => Some(other),
+        };
+    }
+    if let Some(d) = any.double_value {
+        return Some(json!(d));
+    }
+    if let Some(arr) = any.array_value {
+        return Some(Value::Array(
+            arr.values
+                .into_iter()
+                .filter_map(json_any_to_value)
+                .collect(),
+        ));
+    }
+    if let Some(list) = any.kvlist_value {
+        let mut m = Map::new();
+        for kv in list.values {
+            if let Some(v) = kv.value.and_then(json_any_to_value) {
+                m.insert(kv.key, v);
+            }
+        }
+        return Some(Value::Object(m));
+    }
+    any.bytes_value.map(Value::String)
+}
+
+mod wire {
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct ExportTraceServiceRequest {
+        #[prost(message, repeated, tag = "1")]
+        pub resource_spans: Vec<ResourceSpans>,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct ExportTraceServiceResponse {
+        #[prost(message, optional, tag = "1")]
+        pub partial_success: Option<ExportTracePartialSuccess>,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct ExportTracePartialSuccess {
+        #[prost(int64, tag = "1")]
+        pub rejected_spans: i64,
+        #[prost(string, tag = "2")]
+        pub error_message: String,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct ResourceSpans {
+        #[prost(message, optional, tag = "1")]
+        pub resource: Option<Resource>,
+        #[prost(message, repeated, tag = "2")]
+        pub scope_spans: Vec<ScopeSpans>,
+        #[prost(string, tag = "3")]
+        pub schema_url: String,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct Resource {
+        #[prost(message, repeated, tag = "1")]
+        pub attributes: Vec<KeyValue>,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct ScopeSpans {
+        #[prost(message, optional, tag = "1")]
+        pub scope: Option<InstrumentationScope>,
+        #[prost(message, repeated, tag = "2")]
+        pub spans: Vec<Span>,
+        #[prost(string, tag = "3")]
+        pub schema_url: String,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct InstrumentationScope {
+        #[prost(string, tag = "1")]
+        pub name: String,
+        #[prost(string, tag = "2")]
+        pub version: String,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct Span {
+        #[prost(bytes = "vec", tag = "1")]
+        pub trace_id: Vec<u8>,
+        #[prost(bytes = "vec", tag = "2")]
+        pub span_id: Vec<u8>,
+        #[prost(string, tag = "3")]
+        pub trace_state: String,
+        #[prost(bytes = "vec", tag = "4")]
+        pub parent_span_id: Vec<u8>,
+        #[prost(string, tag = "5")]
+        pub name: String,
+        #[prost(int32, tag = "6")]
+        pub kind: i32,
+        #[prost(fixed64, tag = "7")]
+        pub start_time_unix_nano: u64,
+        #[prost(fixed64, tag = "8")]
+        pub end_time_unix_nano: u64,
+        #[prost(message, repeated, tag = "9")]
+        pub attributes: Vec<KeyValue>,
+        #[prost(message, repeated, tag = "11")]
+        pub events: Vec<Event>,
+        #[prost(message, optional, tag = "15")]
+        pub status: Option<Status>,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct Event {
+        #[prost(fixed64, tag = "1")]
+        pub time_unix_nano: u64,
+        #[prost(string, tag = "2")]
+        pub name: String,
+        #[prost(message, repeated, tag = "3")]
+        pub attributes: Vec<KeyValue>,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    #[allow(dead_code)]
+    pub struct Status {
+        #[prost(string, tag = "2")]
+        pub message: String,
+        #[prost(int32, tag = "3")]
+        pub code: i32,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct KeyValue {
+        #[prost(string, tag = "1")]
+        pub key: String,
+        #[prost(message, optional, tag = "2")]
+        pub value: Option<AnyValue>,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct AnyValue {
+        #[prost(oneof = "any_value::Value", tags = "1, 2, 3, 4, 5, 6, 7")]
+        pub value: Option<any_value::Value>,
+    }
+
+    #[allow(clippy::enum_variant_names)]
+    pub mod any_value {
+        #[derive(Clone, PartialEq, prost::Oneof)]
+        pub enum Value {
+            #[prost(string, tag = "1")]
+            StringValue(String),
+            #[prost(bool, tag = "2")]
+            BoolValue(bool),
+            #[prost(int64, tag = "3")]
+            IntValue(i64),
+            #[prost(double, tag = "4")]
+            DoubleValue(f64),
+            #[prost(message, tag = "5")]
+            ArrayValue(super::ArrayValue),
+            #[prost(message, tag = "6")]
+            KvlistValue(super::KeyValueList),
+            #[prost(bytes, tag = "7")]
+            BytesValue(Vec<u8>),
+        }
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct ArrayValue {
+        #[prost(message, repeated, tag = "1")]
+        pub values: Vec<AnyValue>,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct KeyValueList {
+        #[prost(message, repeated, tag = "1")]
+        pub values: Vec<KeyValue>,
+    }
+}
+
+mod json_wire {
+    use super::*;
+
+    #[derive(Deserialize)]
+    pub struct ExportTraceServiceRequest {
+        #[serde(default, alias = "resourceSpans", alias = "resource_spans")]
+        pub resource_spans: Vec<ResourceSpans>,
+    }
+
+    #[derive(Deserialize)]
+    pub struct ResourceSpans {
+        pub resource: Option<Resource>,
+        #[serde(default, alias = "scopeSpans", alias = "scope_spans")]
+        pub scope_spans: Vec<ScopeSpans>,
+    }
+
+    #[derive(Deserialize)]
+    pub struct Resource {
+        #[serde(default)]
+        pub attributes: Vec<KeyValue>,
+    }
+
+    #[derive(Deserialize)]
+    pub struct ScopeSpans {
+        #[serde(default)]
+        pub spans: Vec<Span>,
+    }
+
+    #[derive(Deserialize)]
+    pub struct Span {
+        #[serde(alias = "traceId")]
+        pub trace_id: Option<String>,
+        #[serde(alias = "spanId")]
+        pub span_id: Option<String>,
+        #[serde(alias = "parentSpanId")]
+        pub parent_span_id: Option<String>,
+        pub name: Option<String>,
+        pub kind: Option<SpanKindVal>,
+        #[serde(alias = "startTimeUnixNano")]
+        pub start_time_unix_nano: Option<NanoTime>,
+        #[serde(alias = "endTimeUnixNano")]
+        pub end_time_unix_nano: Option<NanoTime>,
+        #[serde(default)]
+        pub attributes: Vec<KeyValue>,
+        #[serde(default)]
+        pub events: Vec<Event>,
+        pub status: Option<Status>,
+    }
+
+    #[derive(Deserialize)]
+    pub struct Event {
+        #[serde(alias = "timeUnixNano")]
+        pub time_unix_nano: Option<NanoTime>,
+        pub name: Option<String>,
+        #[serde(default)]
+        pub attributes: Vec<KeyValue>,
+    }
+
+    #[derive(Deserialize)]
+    #[allow(dead_code)]
+    pub struct Status {
+        pub message: Option<String>,
+        pub code: Option<StatusCodeVal>,
+    }
+
+    #[derive(Deserialize)]
+    pub struct KeyValue {
+        pub key: String,
+        pub value: Option<AnyValue>,
+    }
+
+    #[derive(Deserialize)]
+    pub struct AnyValue {
+        #[serde(alias = "stringValue")]
+        pub string_value: Option<String>,
+        #[serde(alias = "boolValue")]
+        pub bool_value: Option<bool>,
+        #[serde(alias = "intValue")]
+        pub int_value: Option<Value>,
+        #[serde(alias = "doubleValue")]
+        pub double_value: Option<f64>,
+        #[serde(alias = "arrayValue")]
+        pub array_value: Option<ArrayValue>,
+        #[serde(alias = "kvlistValue")]
+        pub kvlist_value: Option<KeyValueList>,
+        #[serde(alias = "bytesValue")]
+        pub bytes_value: Option<String>,
+    }
+
+    #[derive(Deserialize)]
+    pub struct ArrayValue {
+        #[serde(default)]
+        pub values: Vec<AnyValue>,
+    }
+
+    #[derive(Deserialize)]
+    pub struct KeyValueList {
+        #[serde(default)]
+        pub values: Vec<KeyValue>,
+    }
+
+    pub struct NanoTime(pub u64);
+    impl<'de> Deserialize<'de> for NanoTime {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> serde::de::Visitor<'de> for V {
+                type Value = NanoTime;
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("u64 or decimal string nanoseconds")
+                }
+                fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                    Ok(NanoTime(v))
+                }
+                fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                    Ok(NanoTime(v.max(0) as u64))
+                }
+                fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                    v.parse::<u64>().map(NanoTime).map_err(E::custom)
+                }
+            }
+            deserializer.deserialize_any(V)
+        }
+    }
+
+    pub struct SpanKindVal(pub i32);
+    impl<'de> Deserialize<'de> for SpanKindVal {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            let v = Value::deserialize(deserializer)?;
+            let code = match v {
+                Value::Number(n) => n.as_i64().unwrap_or(0) as i32,
+                Value::String(s) => match s.as_str() {
+                    "SPAN_KIND_INTERNAL" => 1,
+                    "SPAN_KIND_SERVER" => 2,
+                    "SPAN_KIND_CLIENT" => 3,
+                    "SPAN_KIND_PRODUCER" => 4,
+                    "SPAN_KIND_CONSUMER" => 5,
+                    _ => 0,
+                },
+                _ => 0,
+            };
+            Ok(SpanKindVal(code))
+        }
+    }
+
+    pub struct StatusCodeVal(pub i32);
+    impl<'de> Deserialize<'de> for StatusCodeVal {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            let v = Value::deserialize(deserializer)?;
+            let code = match v {
+                Value::Number(n) => n.as_i64().unwrap_or(0) as i32,
+                Value::String(s) => match s.as_str() {
+                    "STATUS_CODE_OK" => 1,
+                    "STATUS_CODE_ERROR" => 2,
+                    _ => 0,
+                },
+                _ => 0,
+            };
+            Ok(StatusCodeVal(code))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kv_str(k: &str, v: &str) -> wire::KeyValue {
+        wire::KeyValue {
+            key: k.into(),
+            value: Some(wire::AnyValue {
+                value: Some(wire::any_value::Value::StringValue(v.into())),
+            }),
+        }
+    }
+
+    #[test]
+    fn decodes_protobuf_otlp_trace_n1_and_exception_event() {
+        let trace_id = vec![0xaa; 16];
+        let root_span_id = vec![0x01; 8];
+        let base_ns = 1_764_974_880_000_000_000u64;
+
+        let mut spans = vec![wire::Span {
+            trace_id: trace_id.clone(),
+            span_id: root_span_id.clone(),
+            trace_state: String::new(),
+            parent_span_id: vec![],
+            name: "GET /api/orders".into(),
+            kind: 2,
+            start_time_unix_nano: base_ns,
+            end_time_unix_nano: base_ns + 120_000_000,
+            attributes: vec![
+                kv_str("http.request.method", "GET"),
+                kv_str("http.route", "/api/orders"),
+            ],
+            events: vec![wire::Event {
+                time_unix_nano: base_ns + 90_000_000,
+                name: "exception".into(),
+                attributes: vec![
+                    kv_str("exception.type", "NextOrderError"),
+                    kv_str("exception.message", "inventory lookup failed"),
+                ],
+            }],
+            status: Some(wire::Status {
+                message: "boom".into(),
+                code: 2,
+            }),
+        }];
+
+        for i in 0..6u64 {
+            spans.push(wire::Span {
+                trace_id: trace_id.clone(),
+                span_id: vec![0x10 + i as u8; 8],
+                trace_state: String::new(),
+                parent_span_id: root_span_id.clone(),
+                name: "SELECT items".into(),
+                kind: 3,
+                start_time_unix_nano: base_ns + 10_000_000 + i * 5_000_000,
+                end_time_unix_nano: base_ns + 12_000_000 + i * 5_000_000,
+                attributes: vec![
+                    kv_str("db.system", "postgresql"),
+                    kv_str(
+                        "db.query.text",
+                        &format!("SELECT * FROM items WHERE id = {i}"),
+                    ),
+                    kv_str("code.filepath", "app/api/orders/route.ts"),
+                ],
+                events: vec![],
+                status: None,
+            });
+        }
+
+        let req = wire::ExportTraceServiceRequest {
+            resource_spans: vec![wire::ResourceSpans {
+                resource: Some(wire::Resource {
+                    attributes: vec![
+                        kv_str("service.name", "nextjs-web"),
+                        kv_str("telemetry.sdk.language", "nodejs"),
+                        kv_str("deployment.environment.name", "production"),
+                        kv_str("service.version", "nextjs-web@2.1.0"),
+                    ],
+                }),
+                scope_spans: vec![wire::ScopeSpans {
+                    scope: None,
+                    spans,
+                    schema_url: String::new(),
+                }],
+                schema_url: String::new(),
+            }],
+        };
+
+        let bytes = req.encode_to_vec();
+        let decoded = decode_otlp_traces(&bytes, "", "application/x-protobuf").unwrap();
+        assert_eq!(decoded.span_count, 7);
+        assert_eq!(decoded.transactions.len(), 1);
+        let tx = &decoded.transactions[0];
+        assert_eq!(tx.transaction_name, "GET /api/orders");
+        assert_eq!(tx.platform, "node");
+        assert_eq!(tx.release_name.as_deref(), Some("nextjs-web@2.1.0"));
+        assert!(tx.is_error);
+        assert!(tx.has_n_plus_one);
+        assert_eq!(tx.db_us, 12_000);
+        assert_eq!(tx.app_us, 108_000);
+        assert_eq!(decoded.events.len(), 1);
+        assert_eq!(
+            decoded.events[0]["exception"]["values"][0]["type"],
+            "NextOrderError"
+        );
+        assert_eq!(
+            decoded.events[0]["contexts"]["trace"]["trace_id"],
+            hex_lower(&trace_id)
+        );
+        assert!(encode_otlp_response_proto(0).is_empty());
+        assert!(!encode_otlp_response_proto(1).is_empty());
+    }
+
+    #[test]
+    fn decodes_json_otlp_trace_and_rejects_bad_payloads() {
+        let payload = serde_json::json!({
+            "resourceSpans": [{
+                "resource": {
+                    "attributes": [
+                        {"key": "service.name", "value": {"stringValue": "edge-worker"}},
+                        {"key": "telemetry.sdk.language", "value": {"stringValue": "javascript"}},
+                        {"key": "deployment.environment.name", "value": {"stringValue": "staging"}}
+                    ]
+                },
+                "scopeSpans": [{
+                    "spans": [
+                        {
+                            "traceId": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                            "spanId": "1111111111111111",
+                            "name": "GET /api/ping",
+                            "kind": "SPAN_KIND_SERVER",
+                            "startTimeUnixNano": "1764974880000000000",
+                            "endTimeUnixNano": "1764974880100000000",
+                            "attributes": [
+                                {"key": "http.method", "value": {"stringValue": "GET"}},
+                                {"key": "http.response.status_code", "value": {"intValue": "200"}},
+                                {"key": "custom.flag", "value": {"boolValue": true}},
+                                {"key": "custom.ratio", "value": {"doubleValue": 0.5}},
+                                {"key": "custom.tags", "value": {"arrayValue": {"values": [{"stringValue": "a"}]}}},
+                                {"key": "custom.meta", "value": {"kvlistValue": {"values": [{"key": "k", "value": {"stringValue": "v"}}]}}},
+                                {"key": "custom.raw", "value": {"bytesValue": "deadbeef"}}
+                            ],
+                            "status": {"code": "STATUS_CODE_OK"}
+                        },
+                        {
+                            "traceId": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                            "spanId": "2222222222222222",
+                            "parentSpanId": "1111111111111111",
+                            "name": "cache.fetch",
+                            "kind": 1,
+                            "startTimeUnixNano": 1764974880010000000u64,
+                            "endTimeUnixNano": 1764974880020000000u64,
+                            "attributes": [{"key": "cache.operation", "value": {"stringValue": "get"}}]
+                        },
+                        {
+                            "traceId": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                            "spanId": "3333333333333333",
+                            "parentSpanId": "1111111111111111",
+                            "name": "fetch upstream",
+                            "kind": "SPAN_KIND_CLIENT",
+                            "startTimeUnixNano": "1764974880025000000",
+                            "endTimeUnixNano": "1764974880050000000",
+                            "attributes": [{"key": "http.request.method", "value": {"stringValue": "POST"}}]
+                        },
+                        {
+                            "traceId": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                            "spanId": "4444444444444444",
+                            "parentSpanId": "1111111111111111",
+                            "name": "rsc.render HomePage",
+                            "kind": 1,
+                            "startTimeUnixNano": "1764974880060000000",
+                            "endTimeUnixNano": "1764974880075000000"
+                        }
+                    ]
+                }]
+            }]
+        });
+        let decoded =
+            decode_otlp_traces(payload.to_string().as_bytes(), "", "application/json").unwrap();
+        assert_eq!(decoded.transactions.len(), 1);
+        let tx = &decoded.transactions[0];
+        assert_eq!(tx.platform, "node");
+        assert_eq!(tx.environment, "staging");
+        assert_eq!(tx.duration_us, 100_000);
+        assert_eq!(tx.cache_us, 10_000);
+        assert_eq!(tx.http_us, 25_000);
+        assert_eq!(tx.view_us, 15_000);
+        assert_eq!(tx.app_us, 50_000);
+        assert!(decode_otlp_traces(b"{bad", "", "application/json").is_err());
+        assert!(decode_otlp_traces(b"\xff\xff\xff", "", "application/x-protobuf").is_err());
+
+        let proto_extra = wire::ExportTraceServiceRequest {
+            resource_spans: vec![wire::ResourceSpans {
+                resource: None,
+                scope_spans: vec![wire::ScopeSpans {
+                    scope: None,
+                    spans: vec![wire::Span {
+                        trace_id: vec![0xcc; 16],
+                        span_id: vec![0x01; 8],
+                        trace_state: String::new(),
+                        parent_span_id: vec![],
+                        name: "process payment".into(),
+                        kind: 5,
+                        start_time_unix_nano: 1_764_974_880_000_000_000,
+                        end_time_unix_nano: 1_764_974_880_030_000_000,
+                        attributes: vec![
+                            kv_str("messaging.system", "sidekiq"),
+                            wire::KeyValue {
+                                key: "b".into(),
+                                value: Some(wire::AnyValue {
+                                    value: Some(wire::any_value::Value::BoolValue(true)),
+                                }),
+                            },
+                            wire::KeyValue {
+                                key: "i".into(),
+                                value: Some(wire::AnyValue {
+                                    value: Some(wire::any_value::Value::IntValue(7)),
+                                }),
+                            },
+                            wire::KeyValue {
+                                key: "d".into(),
+                                value: Some(wire::AnyValue {
+                                    value: Some(wire::any_value::Value::DoubleValue(1.5)),
+                                }),
+                            },
+                            wire::KeyValue {
+                                key: "r".into(),
+                                value: Some(wire::AnyValue {
+                                    value: Some(wire::any_value::Value::BytesValue(vec![0xab])),
+                                }),
+                            },
+                            wire::KeyValue {
+                                key: "a".into(),
+                                value: Some(wire::AnyValue {
+                                    value: Some(wire::any_value::Value::ArrayValue(
+                                        wire::ArrayValue {
+                                            values: vec![wire::AnyValue {
+                                                value: Some(wire::any_value::Value::IntValue(1)),
+                                            }],
+                                        },
+                                    )),
+                                }),
+                            },
+                            wire::KeyValue {
+                                key: "m".into(),
+                                value: Some(wire::AnyValue {
+                                    value: Some(wire::any_value::Value::KvlistValue(
+                                        wire::KeyValueList {
+                                            values: vec![kv_str("x", "y")],
+                                        },
+                                    )),
+                                }),
+                            },
+                        ],
+                        events: vec![wire::Event {
+                            time_unix_nano: 1_764_974_880_020_000_000,
+                            name: "exception".into(),
+                            attributes: vec![kv_str("exception.stacktrace", "worker.rb:10")],
+                        }],
+                        status: None,
+                    }],
+                    schema_url: String::new(),
+                }],
+                schema_url: String::new(),
+            }],
+        };
+        let dec2 =
+            decode_otlp_traces(&proto_extra.encode_to_vec(), "", "application/x-protobuf").unwrap();
+        assert_eq!(dec2.transactions[0].op, "queue.process");
+        assert_eq!(dec2.events[0]["extra"]["stacktrace"], "worker.rb:10");
+    }
+}

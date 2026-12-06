@@ -1,11 +1,17 @@
-//! Bounded Sentry envelope decoder. Error events only; other item types are reported.
+//! Bounded Sentry envelope, store, and OTLP trace decoder.
+//! Supports error events, APM transactions, sessions, cron check-ins, client reports, and OTLP traces.
+pub mod apm;
+pub mod otlp;
+
+use brotli::Decompressor;
 use flate2::read::{GzDecoder, ZlibDecoder};
 use serde_json::Value;
 use std::io::Read;
 
-pub const MAX_BODY: usize = 1024 * 1024;
-pub const MAX_DECODED: usize = 8 * 1024 * 1024;
-pub const MAX_EVENT: usize = 256 * 1024;
+pub const MAX_BODY: usize = 4 * 1024 * 1024;
+pub const MAX_DECODED: usize = 16 * 1024 * 1024;
+pub const MAX_EVENT: usize = 512 * 1024;
+pub const MAX_TRANSACTION: usize = 4 * 1024 * 1024;
 pub const MAX_ITEMS: usize = 100;
 
 #[derive(Debug, thiserror::Error)]
@@ -16,32 +22,68 @@ pub struct DecodeError(pub &'static str);
 pub struct Envelope {
     pub header: Value,
     pub events: Vec<Value>,
+    pub transactions: Vec<apm::ExtractedTransaction>,
+    pub sessions: Vec<apm::SessionBucket>,
+    pub check_ins: Vec<apm::ExtractedCheckIn>,
+    pub client_reports: Vec<apm::ClientReport>,
     pub ignored: Vec<String>,
 }
 
-pub fn decode(body: &[u8], encoding: &str) -> Result<Envelope, DecodeError> {
+fn decompress_if_needed<'a>(
+    body: &'a [u8],
+    encoding: &str,
+    max_decoded: usize,
+    exceeded_err: &'static str,
+) -> Result<std::borrow::Cow<'a, [u8]>, DecodeError> {
     if body.len() > MAX_BODY {
-        return Err(DecodeError("compressed body exceeds 1 MiB"));
+        return Err(DecodeError("compressed body exceeds 4 MiB"));
     }
-    // The wire limit is stricter than the decoded limit, so identity bodies can
-    // be parsed directly without allocating a second buffer for the envelope.
     if matches!(encoding, "" | "identity") {
-        return parse(body);
+        if body.len() > max_decoded {
+            return Err(DecodeError(exceeded_err));
+        }
+        return Ok(std::borrow::Cow::Borrowed(body));
     }
     let reader: Box<dyn Read + '_> = match encoding {
         "gzip" => Box::new(GzDecoder::new(body)),
         "deflate" => Box::new(ZlibDecoder::new(body)),
+        "br" => Box::new(Decompressor::new(body, 4096)),
         _ => return Err(DecodeError("unsupported content encoding")),
     };
     let mut bytes = Vec::new();
     reader
-        .take((MAX_DECODED + 1) as u64)
+        .take((max_decoded + 1) as u64)
         .read_to_end(&mut bytes)
         .map_err(|_| DecodeError("invalid compressed body"))?;
-    if bytes.len() > MAX_DECODED {
-        return Err(DecodeError("decoded envelope exceeds 8 MiB"));
+    if bytes.len() > max_decoded {
+        return Err(DecodeError(exceeded_err));
     }
-    parse(&bytes)
+    Ok(std::borrow::Cow::Owned(bytes))
+}
+
+pub fn decode(body: &[u8], encoding: &str) -> Result<Envelope, DecodeError> {
+    let decoded = decompress_if_needed(
+        body,
+        encoding,
+        MAX_DECODED,
+        "decoded envelope exceeds 16 MiB",
+    )?;
+    parse(&decoded)
+}
+
+pub fn decode_store(body: &[u8], encoding: &str) -> Result<Value, DecodeError> {
+    let decoded = decompress_if_needed(body, encoding, MAX_EVENT, "event exceeds 512 KiB")?;
+    let event = object(&decoded)?;
+    if event
+        .get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|t| !matches!(t, "error" | "default" | "event"))
+    {
+        return Err(DecodeError(
+            "non-error event not accepted on store endpoint",
+        ));
+    }
+    Ok(event)
 }
 
 fn object(bytes: &[u8]) -> Result<Value, DecodeError> {
@@ -68,6 +110,10 @@ fn parse(bytes: &[u8]) -> Result<Envelope, DecodeError> {
     let mut envelope = Envelope {
         header,
         events: vec![],
+        transactions: vec![],
+        sessions: vec![],
+        check_ins: vec![],
+        client_reports: vec![],
         ignored: vec![],
     };
     let mut count = 0;
@@ -102,28 +148,53 @@ fn parse(bytes: &[u8]) -> Result<Envelope, DecodeError> {
         } else {
             line(bytes, &mut pos)
         };
-        if kind != "event" {
-            envelope.ignored.push(kind.to_owned());
-            continue;
+        match kind {
+            "event" => {
+                if payload.len() > MAX_EVENT {
+                    return Err(DecodeError("event exceeds 512 KiB"));
+                }
+                let mut event = object(payload)?;
+                if event
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .is_some_and(|t| !matches!(t, "error" | "default" | "event"))
+                {
+                    envelope.ignored.push("non_error_event".into());
+                    continue;
+                }
+                if event.get("event_id").is_none()
+                    && let Some(id) = envelope.header.get("event_id")
+                {
+                    event["event_id"] = id.clone();
+                }
+                envelope.events.push(event);
+            }
+            "transaction" => {
+                if payload.len() > MAX_TRANSACTION {
+                    return Err(DecodeError("transaction exceeds 4 MiB"));
+                }
+                let tx = apm::extract_transaction(payload, &envelope.header)?;
+                envelope.transactions.push(tx);
+            }
+            "session" => {
+                if let Some(sess) = apm::extract_session(payload)? {
+                    envelope.sessions.push(sess);
+                }
+            }
+            "sessions" => {
+                envelope.sessions.extend(apm::extract_sessions(payload)?);
+            }
+            "check_in" => {
+                envelope.check_ins.push(apm::extract_check_in(payload)?);
+            }
+            "client_report" => {
+                let report = apm::extract_client_report(payload)?;
+                envelope.client_reports.push(report);
+            }
+            _ => {
+                envelope.ignored.push(kind.to_owned());
+            }
         }
-        if payload.len() > MAX_EVENT {
-            return Err(DecodeError("event exceeds 256 KiB"));
-        }
-        let mut event = object(payload)?;
-        if event
-            .get("type")
-            .and_then(Value::as_str)
-            .is_some_and(|t| !matches!(t, "error" | "default"))
-        {
-            envelope.ignored.push("non_error_event".into());
-            continue;
-        }
-        if event.get("event_id").is_none()
-            && let Some(id) = envelope.header.get("event_id")
-        {
-            event["event_id"] = id.clone();
-        }
-        envelope.events.push(event);
     }
     Ok(envelope)
 }
@@ -210,7 +281,7 @@ mod boundary_tests {
             body.push(b' ');
             assert_eq!(
                 decode(&body, encoding).unwrap_err().0,
-                "compressed body exceeds 1 MiB"
+                "compressed body exceeds 4 MiB"
             );
 
             for size in [MAX_EVENT, MAX_EVENT + 1] {
@@ -221,15 +292,18 @@ mod boundary_tests {
                 if size == MAX_EVENT {
                     assert_eq!(result.unwrap().events.len(), 1);
                 } else {
-                    assert_eq!(result.unwrap_err().0, "event exceeds 256 KiB");
+                    assert_eq!(result.unwrap_err().0, "event exceeds 512 KiB");
                 }
             }
-            let mut body = format!("{{}}\n{}", "{\"type\":\"session\"}\n{}\n".repeat(MAX_ITEMS));
+            let mut body = format!(
+                "{{}}\n{}",
+                "{\"type\":\"attachment\"}\n{}\n".repeat(MAX_ITEMS)
+            );
             assert_eq!(
                 decode(body.as_bytes(), encoding).unwrap().ignored.len(),
                 MAX_ITEMS
             );
-            body.push_str("{\"type\":\"session\"}\n{}\n");
+            body.push_str("{\"type\":\"attachment\"}\n{}\n");
             assert_eq!(
                 decode(body.as_bytes(), encoding).unwrap_err().0,
                 "too many envelope items"
@@ -252,7 +326,7 @@ mod boundary_tests {
                 decode(&compressed(&body, encoding), encoding)
                     .unwrap_err()
                     .0,
-                "decoded envelope exceeds 8 MiB"
+                "decoded envelope exceeds 16 MiB"
             );
         }
     }
@@ -291,12 +365,12 @@ mod boundary_tests {
         assert!(decode(body.as_bytes(), "").is_err());
         let body = format!(
             "{{}}\n{}",
-            "{\"type\":\"session\"}\n{}\n".repeat(MAX_ITEMS + 1)
+            "{\"type\":\"attachment\"}\n{}\n".repeat(MAX_ITEMS + 1)
         );
         assert!(decode(body.as_bytes(), "").is_err());
     }
     #[test]
-    fn supports_deflate() {
+    fn supports_deflate_and_brotli_and_store_and_transactions() {
         use std::io::Write;
         let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
         encoder
@@ -308,5 +382,50 @@ mod boundary_tests {
                 .events[0]["message"],
             "deflate"
         );
+
+        let tx_envelope = concat!(
+            "{\"event_id\":\"11111111111141118111111111111111\"}\n",
+            "{\"type\":\"transaction\"}\n",
+            "{\"transaction\":\"UsersController#show\",\"start_timestamp\":1764974880.0,\"timestamp\":1764974880.05,\"spans\":[]}\n",
+            "{\"type\":\"client_report\"}\n",
+            "{\"discarded_events\":[{\"reason\":\"sample_rate\",\"category\":\"transaction\",\"quantity\":3}]}"
+        );
+        let mut br_out = Vec::new();
+        {
+            let mut br = brotli::CompressorWriter::new(&mut br_out, 4096, 4, 22);
+            br.write_all(tx_envelope.as_bytes()).unwrap();
+        }
+        let decoded = decode(&br_out, "br").unwrap();
+        assert_eq!(decoded.transactions.len(), 1);
+        assert_eq!(
+            decoded.transactions[0].transaction_name,
+            "UsersController#show"
+        );
+        assert_eq!(decoded.client_reports.len(), 1);
+        assert_eq!(decoded.client_reports[0].discarded_events[0].quantity, 3);
+
+        let store_ev = decode_store(br#"{"message":"legacy store"}"#, "").unwrap();
+        assert_eq!(store_ev["message"], "legacy store");
+        let ruby_ev = decode(
+            b"{}\n{\"type\":\"event\"}\n{\"type\":\"event\",\"message\":\"ruby error\"}",
+            "",
+        )
+        .unwrap();
+        assert_eq!(ruby_ev.events.len(), 1);
+        let meta_env = decode(
+            concat!(
+                "{}\n",
+                "{\"type\":\"session\"}\n{\"init\":true,\"status\":\"ok\",\"attrs\":{\"release\":\"next@1\",\"environment\":\"production\"}}\n",
+                "{\"type\":\"sessions\"}\n{\"attrs\":{\"release\":\"rails@1\",\"environment\":\"production\"},\"aggregates\":[{\"exited\":5,\"errored\":1,\"crashed\":0}]}\n",
+                "{\"type\":\"check_in\"}\n{\"monitor_slug\":\"daily-job\",\"status\":\"ok\",\"duration\":0.42}\n"
+            ).as_bytes(),
+            "",
+        )
+        .unwrap();
+        assert_eq!(meta_env.sessions.len(), 2);
+        assert_eq!(meta_env.check_ins.len(), 1);
+        assert_eq!(meta_env.check_ins[0].monitor_slug, "daily-job");
+        assert!(decode_store(br#"{"type":"transaction"}"#, "").is_err());
+        assert!(decode(b"{}", "zstd").is_err());
     }
 }

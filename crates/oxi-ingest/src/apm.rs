@@ -1,0 +1,1450 @@
+//! Sentry transaction extraction, interval-union span breakdown, SQL
+//! normalization / N+1 detection, and compact 64-bucket latency histograms.
+
+use crate::DecodeError;
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+
+pub const MAX_SQL_LEN: usize = 512;
+pub const MAX_SPANS_PER_TX: usize = 4096;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LatencyHistogram {
+    pub buckets: [u32; 64],
+}
+
+impl Default for LatencyHistogram {
+    fn default() -> Self {
+        Self { buckets: [0; 64] }
+    }
+}
+
+impl LatencyHistogram {
+    pub fn record_us(&mut self, us: u64) {
+        let idx = bucket_for_us(us);
+        self.buckets[idx] = self.buckets[idx].saturating_add(1);
+    }
+
+    pub fn merge(&mut self, other: &Self) {
+        for (dst, src) in self.buckets.iter_mut().zip(other.buckets.iter()) {
+            *dst = dst.saturating_add(*src);
+        }
+    }
+
+    pub fn total_count(&self) -> u64 {
+        self.buckets.iter().map(|&c| u64::from(c)).sum()
+    }
+
+    pub fn to_bytes(&self) -> [u8; 256] {
+        let mut out = [0u8; 256];
+        for (i, &count) in self.buckets.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&count.to_le_bytes());
+        }
+        out
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != 256 {
+            return None;
+        }
+        let mut buckets = [0u32; 64];
+        for (i, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
+            buckets[i] = u32::from_le_bytes(*chunk);
+        }
+        Some(Self { buckets })
+    }
+
+    pub fn quantile_ms(&self, q: f64) -> f64 {
+        let total = self.total_count();
+        if total == 0 {
+            return 0.0;
+        }
+        let q = q.clamp(0.0, 1.0);
+        let target = (total as f64) * q;
+        let mut cum = 0u64;
+        for (idx, &count) in self.buckets.iter().enumerate() {
+            if count == 0 {
+                continue;
+            }
+            let next_cum = cum + u64::from(count);
+            if (next_cum as f64) >= target || next_cum == total {
+                let (lo, hi) = bucket_bounds_us(idx);
+                let frac = ((target - cum as f64) / f64::from(count)).clamp(0.0, 1.0);
+                let us = if hi == u64::MAX {
+                    lo as f64 * (1.0 + frac * 0.25)
+                } else {
+                    lo as f64 + (hi - lo) as f64 * frac
+                };
+                return (us / 1000.0 * 1000.0).round() / 1000.0;
+            }
+            cum = next_cum;
+        }
+        0.0
+    }
+
+    /// Return non-empty buckets (plus surrounding context) for latency histogram UI.
+    pub fn distribution(&self) -> Vec<Value> {
+        self.buckets
+            .iter()
+            .enumerate()
+            .filter(|&(_, &c)| c > 0)
+            .map(|(idx, &count)| {
+                let (lo, hi) = bucket_bounds_us(idx);
+                json!({
+                    "bucket": idx,
+                    "min_ms": lo as f64 / 1000.0,
+                    "max_ms": if hi == u64::MAX { Value::Null } else { json!(hi as f64 / 1000.0) },
+                    "count": count,
+                })
+            })
+            .collect()
+    }
+
+    pub fn count_above_us(&self, threshold_us: u64) -> f64 {
+        let mut above = 0.0;
+        for (idx, &count) in self.buckets.iter().enumerate() {
+            if count == 0 {
+                continue;
+            }
+            let (lo, hi) = bucket_bounds_us(idx);
+            if lo >= threshold_us {
+                above += f64::from(count);
+            } else if hi > threshold_us {
+                let frac = (hi - threshold_us) as f64 / (hi - lo) as f64;
+                above += f64::from(count) * frac.clamp(0.0, 1.0);
+            }
+        }
+        above
+    }
+
+    pub fn count_le_us(&self, threshold_us: u64) -> f64 {
+        (self.total_count() as f64 - self.count_above_us(threshold_us)).max(0.0)
+    }
+
+    /// Sentry-compatible User Misery ratio over threshold_us (typically 1200ms).
+    pub fn user_misery(&self, threshold_us: u64) -> f64 {
+        let total = self.total_count();
+        if total == 0 {
+            return 0.0;
+        }
+        let miserable = self.count_above_us(threshold_us);
+        (miserable + 5.0) / (total as f64 + 100.0)
+    }
+
+    /// Standard Apdex score with satisfied target `satisfied_us` (e.g. 300ms) and tolerating <= 4T.
+    pub fn apdex(&self, satisfied_us: u64) -> f64 {
+        let total = self.total_count();
+        if total == 0 {
+            return 1.0;
+        }
+        let tolerating_us = satisfied_us.saturating_mul(4);
+        let satisfied = self.count_le_us(satisfied_us);
+        let le_tolerating = self.count_le_us(tolerating_us);
+        let tolerating = (le_tolerating - satisfied).max(0.0);
+        ((satisfied + 0.5 * tolerating) / (total as f64)).clamp(0.0, 1.0)
+    }
+}
+
+pub fn bucket_for_us(us: u64) -> usize {
+    if us < 128 {
+        return 0;
+    }
+    if us < 4_194_304 {
+        // 128 = 1 << 7; bit position 7 maps to octave 0.
+        let bit = 63 - us.leading_zeros() as usize;
+        let octave = bit - 7;
+        let base = 128u64 << octave;
+        let step = base >> 2;
+        let sub = ((us - base) / step).min(3) as usize;
+        return 1 + octave * 4 + sub;
+    }
+    if us < 10_000_000 {
+        61
+    } else if us < 30_000_000 {
+        62
+    } else {
+        63
+    }
+}
+
+pub fn bucket_bounds_us(idx: usize) -> (u64, u64) {
+    match idx {
+        0 => (0, 128),
+        1..=60 => {
+            let octave = (idx - 1) / 4;
+            let sub = (idx - 1) % 4;
+            let base = 128u64 << octave;
+            let step = base >> 2;
+            let lo = base + (sub as u64) * step;
+            (lo, lo + step)
+        }
+        61 => (4_194_304, 10_000_000),
+        62 => (10_000_000, 30_000_000),
+        _ => (30_000_000, u64::MAX),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SqlGroupSummary {
+    pub fingerprint: String,
+    pub sample_sql: String,
+    pub source_location: Option<String>,
+    pub exec_count: u64,
+    pub sum_duration_us: u64,
+    pub is_n_plus_one: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct ExtractedTransaction {
+    pub event_id: String,
+    pub trace_id: Option<String>,
+    pub transaction_name: String,
+    pub environment: String,
+    pub release_name: Option<String>,
+    pub platform: String,
+    pub op: String,
+    pub status: String,
+    pub is_error: bool,
+    pub timestamp_ms: i64,
+    pub duration_us: u64,
+    pub db_us: u64,
+    pub view_us: u64,
+    pub cache_us: u64,
+    pub http_us: u64,
+    pub app_us: u64,
+    pub span_count: u32,
+    pub allocations: u64,
+    pub has_n_plus_one: bool,
+    pub sql_groups: Vec<SqlGroupSummary>,
+    pub raw_payload: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
+pub struct SessionBucket {
+    pub release: String,
+    pub environment: String,
+    pub bucket_minute: i64,
+    pub total: u64,
+    pub errored: u64,
+    pub crashed: u64,
+    pub abnormal: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct ExtractedCheckIn {
+    pub check_in_id: String,
+    pub monitor_slug: String,
+    pub status: String,
+    pub duration_ms: Option<f64>,
+    pub environment: String,
+    pub release_name: Option<String>,
+    pub timestamp_ms: i64,
+    pub schedule_type: Option<String>,
+    pub schedule_value: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct ClientReport {
+    pub timestamp: Option<EpochMicros>,
+    #[serde(default)]
+    pub discarded_events: Vec<DiscardedEvent>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DiscardedEvent {
+    pub reason: String,
+    pub category: String,
+    pub quantity: u64,
+}
+
+pub fn extract_client_report(payload: &[u8]) -> Result<ClientReport, DecodeError> {
+    if payload.len() > 64 * 1024 {
+        return Err(DecodeError("client report exceeds 64 KiB"));
+    }
+    serde_json::from_slice(payload).map_err(|_| DecodeError("invalid JSON"))
+}
+
+pub fn extract_session(payload: &[u8]) -> Result<Option<SessionBucket>, DecodeError> {
+    if payload.len() > 64 * 1024 {
+        return Err(DecodeError("session exceeds 64 KiB"));
+    }
+    #[derive(Deserialize)]
+    struct RawSessionAttrs {
+        release: Option<String>,
+        environment: Option<String>,
+    }
+    #[derive(Deserialize)]
+    struct RawSession {
+        init: Option<bool>,
+        started: Option<EpochMicros>,
+        timestamp: Option<EpochMicros>,
+        status: Option<String>,
+        errors: Option<u64>,
+        release: Option<String>,
+        environment: Option<String>,
+        attrs: Option<RawSessionAttrs>,
+    }
+    let raw: RawSession =
+        serde_json::from_slice(payload).map_err(|_| DecodeError("invalid session JSON"))?;
+    let release = raw
+        .attrs
+        .as_ref()
+        .and_then(|a| a.release.as_deref())
+        .or(raw.release.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("unreleased")
+        .chars()
+        .take(128)
+        .collect::<String>();
+    let environment = raw
+        .attrs
+        .as_ref()
+        .and_then(|a| a.environment.as_deref())
+        .or(raw.environment.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("production")
+        .chars()
+        .take(64)
+        .collect::<String>();
+    let status = raw.status.as_deref().unwrap_or("ok");
+    let init = raw.init.unwrap_or(false);
+    let crashed = u64::from(status == "crashed");
+    let abnormal = u64::from(status == "abnormal");
+    let errored = u64::from(
+        crashed > 0 || abnormal > 0 || status == "errored" || raw.errors.unwrap_or(0) > 0,
+    );
+    let total =
+        u64::from(init || matches!(status, "ok" | "exited" | "crashed" | "abnormal" | "errored"));
+    if total == 0 && errored == 0 && crashed == 0 && abnormal == 0 {
+        return Ok(None);
+    }
+    let ts_ms = raw
+        .started
+        .or(raw.timestamp)
+        .map(|t| t.0 / 1000)
+        .unwrap_or_else(now_millis);
+    Ok(Some(SessionBucket {
+        release,
+        environment,
+        bucket_minute: ts_ms.div_euclid(60_000),
+        total,
+        errored,
+        crashed,
+        abnormal,
+    }))
+}
+
+pub fn extract_sessions(payload: &[u8]) -> Result<Vec<SessionBucket>, DecodeError> {
+    if payload.len() > 256 * 1024 {
+        return Err(DecodeError("sessions exceeds 256 KiB"));
+    }
+    #[derive(Deserialize)]
+    struct RawAttrs {
+        release: Option<String>,
+        environment: Option<String>,
+    }
+    #[derive(Deserialize)]
+    struct RawAggregate {
+        started: Option<EpochMicros>,
+        exited: Option<u64>,
+        errored: Option<u64>,
+        crashed: Option<u64>,
+        abnormal: Option<u64>,
+    }
+    #[derive(Deserialize)]
+    struct RawSessions {
+        attrs: Option<RawAttrs>,
+        release: Option<String>,
+        environment: Option<String>,
+        #[serde(default)]
+        aggregates: Vec<RawAggregate>,
+    }
+    let raw: RawSessions =
+        serde_json::from_slice(payload).map_err(|_| DecodeError("invalid sessions JSON"))?;
+    let release = raw
+        .attrs
+        .as_ref()
+        .and_then(|a| a.release.as_deref())
+        .or(raw.release.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("unreleased")
+        .chars()
+        .take(128)
+        .collect::<String>();
+    let environment = raw
+        .attrs
+        .as_ref()
+        .and_then(|a| a.environment.as_deref())
+        .or(raw.environment.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("production")
+        .chars()
+        .take(64)
+        .collect::<String>();
+    let mut out = Vec::with_capacity(raw.aggregates.len());
+    for agg in raw.aggregates {
+        let exited = agg.exited.unwrap_or(0);
+        let errored = agg.errored.unwrap_or(0);
+        let crashed = agg.crashed.unwrap_or(0);
+        let abnormal = agg.abnormal.unwrap_or(0);
+        let total = exited
+            .saturating_add(errored)
+            .saturating_add(crashed)
+            .saturating_add(abnormal);
+        if total == 0 {
+            continue;
+        }
+        let ts_ms = agg.started.map(|t| t.0 / 1000).unwrap_or_else(now_millis);
+        out.push(SessionBucket {
+            release: release.clone(),
+            environment: environment.clone(),
+            bucket_minute: ts_ms.div_euclid(60_000),
+            total,
+            errored,
+            crashed,
+            abnormal,
+        });
+    }
+    Ok(out)
+}
+
+pub fn extract_check_in(payload: &[u8]) -> Result<ExtractedCheckIn, DecodeError> {
+    if payload.len() > 64 * 1024 {
+        return Err(DecodeError("check_in exceeds 64 KiB"));
+    }
+    #[derive(Deserialize)]
+    struct RawSchedule {
+        #[serde(rename = "type")]
+        kind: Option<String>,
+        value: Option<Value>,
+    }
+    #[derive(Deserialize)]
+    struct RawMonitorConfig {
+        schedule: Option<RawSchedule>,
+    }
+    #[derive(Deserialize)]
+    struct RawCheckIn {
+        check_in_id: Option<String>,
+        monitor_slug: Option<String>,
+        status: Option<String>,
+        duration: Option<f64>,
+        environment: Option<String>,
+        release: Option<String>,
+        timestamp: Option<EpochMicros>,
+        monitor_config: Option<RawMonitorConfig>,
+    }
+    let raw: RawCheckIn =
+        serde_json::from_slice(payload).map_err(|_| DecodeError("invalid check_in JSON"))?;
+    let monitor_slug = raw
+        .monitor_slug
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or(DecodeError("missing monitor_slug"))?
+        .chars()
+        .take(128)
+        .collect::<String>();
+    let status = raw
+        .status
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("ok")
+        .chars()
+        .take(32)
+        .collect::<String>();
+    let check_in_id = match raw.check_in_id.as_deref() {
+        Some(id) => uuid::Uuid::parse_str(id)
+            .map(|u| u.simple().to_string())
+            .unwrap_or_else(|_| uuid::Uuid::new_v4().simple().to_string()),
+        None => uuid::Uuid::new_v4().simple().to_string(),
+    };
+    let environment = raw
+        .environment
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("production")
+        .chars()
+        .take(64)
+        .collect::<String>();
+    let release_name = raw
+        .release
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(128).collect());
+    let timestamp_ms = raw.timestamp.map(|t| t.0 / 1000).unwrap_or_else(now_millis);
+    let duration_ms = raw
+        .duration
+        .filter(|d| d.is_finite() && *d >= 0.0)
+        .map(|d| d * 1000.0);
+    let schedule_type = raw
+        .monitor_config
+        .as_ref()
+        .and_then(|c| c.schedule.as_ref())
+        .and_then(|s| s.kind.clone());
+    let schedule_value = raw
+        .monitor_config
+        .as_ref()
+        .and_then(|c| c.schedule.as_ref())
+        .and_then(|s| s.value.as_ref())
+        .map(|v| match v {
+            Value::String(s) => s.clone(),
+            other => other.to_string(),
+        });
+    Ok(ExtractedCheckIn {
+        check_in_id,
+        monitor_slug,
+        status,
+        duration_ms,
+        environment,
+        release_name,
+        timestamp_ms,
+        schedule_type,
+        schedule_value,
+    })
+}
+
+fn now_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+pub fn extract_transaction(
+    payload: &[u8],
+    envelope_header: &Value,
+) -> Result<ExtractedTransaction, DecodeError> {
+    let raw: RawTransaction =
+        serde_json::from_slice(payload).map_err(|_| DecodeError("invalid transaction JSON"))?;
+
+    let raw_id = raw
+        .event_id
+        .as_deref()
+        .or_else(|| envelope_header.get("event_id").and_then(Value::as_str));
+    let event_id = match raw_id {
+        Some(id) => uuid::Uuid::parse_str(id)
+            .map_err(|_| DecodeError("invalid event_id"))?
+            .simple()
+            .to_string(),
+        None => uuid::Uuid::new_v4().simple().to_string(),
+    };
+
+    let start_us = raw.start_timestamp.map(|t| t.0);
+    let end_us = raw.timestamp.map(|t| t.0);
+    let (timestamp_ms, duration_us) = match (start_us, end_us) {
+        (Some(s), Some(e)) => (e / 1000, e.saturating_sub(s).max(0) as u64),
+        (None, Some(e)) => (e / 1000, 0),
+        (Some(s), None) => (s / 1000, 0),
+        (None, None) => {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            (now_ms, 0)
+        }
+    };
+
+    let trace_ctx = raw.contexts.as_ref().and_then(|c| c.trace.as_ref());
+    let trace_id = trace_ctx
+        .and_then(|t| t.trace_id.as_deref())
+        .map(normalize_hex_id);
+    let op = trace_ctx
+        .and_then(|t| t.op.as_deref())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default")
+        .to_owned();
+    let status = trace_ctx
+        .and_then(|t| t.status.as_deref())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("ok")
+        .to_owned();
+
+    let http_status = raw
+        .contexts
+        .as_ref()
+        .and_then(|c| c.response.as_ref())
+        .and_then(|r| r.status_code)
+        .unwrap_or(200);
+    let is_error = !matches!(status.as_str(), "" | "ok" | "cancelled") || http_status >= 500;
+
+    let transaction_name = raw
+        .transaction
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("<unlabeled>")
+        .chars()
+        .take(240)
+        .collect();
+    let environment = raw
+        .environment
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("production")
+        .chars()
+        .take(64)
+        .collect();
+    let release_name = raw
+        .release
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.chars().take(128).collect());
+    let platform = raw
+        .platform
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("unknown")
+        .to_ascii_lowercase()
+        .chars()
+        .take(32)
+        .collect();
+
+    let tx_start = start_us.unwrap_or_else(|| end_us.unwrap_or(0));
+    let tx_end = tx_start.saturating_add(duration_us as i64);
+
+    let span_inputs = raw.spans.iter().take(MAX_SPANS_PER_TX).map(|span| {
+        let data = span.data.as_ref();
+        SpanMetricInput {
+            op: span.op.as_deref().unwrap_or(""),
+            description: span.description.as_deref(),
+            start_us: span.start_timestamp.map(|t| t.0),
+            end_us: span.timestamp.map(|t| t.0),
+            cached: data.and_then(|d| d.cached).unwrap_or(false),
+            sql_override: data
+                .and_then(|d| d.db_query_text.as_deref().or(d.db_statement.as_deref())),
+            db_system: data.and_then(|d| d.db_system.as_deref()),
+            source_location: data.and_then(extract_source_location),
+            allocations: data.and_then(|d| d.ruby_allocations).unwrap_or(0),
+        }
+    });
+    let metrics = compute_span_metrics(span_inputs, tx_start, tx_end, duration_us);
+
+    let measurement_allocs = raw
+        .measurements
+        .as_ref()
+        .and_then(|m| m.get("ruby_allocations"))
+        .and_then(|v| v.value)
+        .map(|v| v.max(0.0) as u64)
+        .unwrap_or(0);
+    let allocations = measurement_allocs.max(metrics.span_allocations);
+    let span_count = raw.spans.len().min(u32::MAX as usize) as u32;
+
+    Ok(ExtractedTransaction {
+        event_id,
+        trace_id,
+        transaction_name,
+        environment,
+        release_name,
+        platform,
+        op,
+        status,
+        is_error,
+        timestamp_ms,
+        duration_us,
+        db_us: metrics.db_us,
+        view_us: metrics.view_us,
+        cache_us: metrics.cache_us,
+        http_us: metrics.http_us,
+        app_us: metrics.app_us,
+        span_count,
+        allocations,
+        has_n_plus_one: metrics.has_n_plus_one,
+        sql_groups: metrics.sql_groups,
+        raw_payload: payload.to_vec(),
+    })
+}
+
+pub struct SpanMetricInput<'a> {
+    pub op: &'a str,
+    pub description: Option<&'a str>,
+    pub start_us: Option<i64>,
+    pub end_us: Option<i64>,
+    pub cached: bool,
+    pub sql_override: Option<&'a str>,
+    pub db_system: Option<&'a str>,
+    pub source_location: Option<String>,
+    pub allocations: u64,
+}
+
+pub struct SpanMetrics {
+    pub db_us: u64,
+    pub view_us: u64,
+    pub cache_us: u64,
+    pub http_us: u64,
+    pub app_us: u64,
+    pub span_allocations: u64,
+    pub has_n_plus_one: bool,
+    pub sql_groups: Vec<SqlGroupSummary>,
+}
+
+pub fn compute_span_metrics<'a>(
+    spans: impl IntoIterator<Item = SpanMetricInput<'a>>,
+    tx_start: i64,
+    tx_end: i64,
+    duration_us: u64,
+) -> SpanMetrics {
+    let mut db_intervals = Vec::new();
+    let mut cache_intervals = Vec::new();
+    let mut http_intervals = Vec::new();
+    let mut view_intervals = Vec::new();
+    let mut sql_map: HashMap<String, SqlAccum> = HashMap::new();
+    let mut span_allocations = 0u64;
+
+    for span in spans {
+        let cat = classify_op_and_system(span.op, span.db_system);
+        let span_dur = if let (Some(s), Some(e)) = (span.start_us, span.end_us) {
+            let s_clamped = s.clamp(tx_start, tx_end);
+            let e_clamped = e.clamp(s_clamped, tx_end);
+            let rel_s = (s_clamped - tx_start) as u64;
+            let rel_e = (e_clamped - tx_start) as u64;
+            if rel_e > rel_s {
+                match cat {
+                    SpanCategory::Db => db_intervals.push((rel_s, rel_e)),
+                    SpanCategory::Cache => cache_intervals.push((rel_s, rel_e)),
+                    SpanCategory::Http => http_intervals.push((rel_s, rel_e)),
+                    SpanCategory::View => view_intervals.push((rel_s, rel_e)),
+                    SpanCategory::Other => {}
+                }
+            }
+            e.saturating_sub(s).max(0) as u64
+        } else {
+            0
+        };
+
+        span_allocations = span_allocations.saturating_add(span.allocations);
+
+        let is_sql = is_sql_span(span.op)
+            || (span
+                .db_system
+                .is_some_and(|s| !matches!(s, "redis" | "memcached"))
+                && !span.op.starts_with("cache"));
+        if is_sql
+            && !span.cached
+            && let Some(raw_sql) = span
+                .sql_override
+                .filter(|s| !s.trim().is_empty())
+                .or(span.description)
+            && !is_non_query_sql(raw_sql)
+        {
+            let norm = normalize_sql(raw_sql);
+            if !norm.is_empty() {
+                let fp = sql_fingerprint(&norm);
+                let entry = sql_map.entry(fp).or_insert_with(|| SqlAccum {
+                    sample_sql: norm,
+                    source_location: span.source_location.clone(),
+                    exec_count: 0,
+                    sum_duration_us: 0,
+                });
+                entry.exec_count += 1;
+                entry.sum_duration_us = entry.sum_duration_us.saturating_add(span_dur);
+                if entry.source_location.is_none() && span.source_location.is_some() {
+                    entry.source_location = span.source_location;
+                }
+            }
+        }
+    }
+
+    let db_union = merge_intervals(db_intervals);
+    let cache_union = merge_intervals(cache_intervals);
+    let http_union = merge_intervals(http_intervals);
+    let view_union = merge_intervals(view_intervals);
+
+    let db_us = intervals_len(&db_union);
+    let mut occupied = db_union;
+
+    let cache_excl = subtract_intervals(&cache_union, &occupied);
+    let cache_us = intervals_len(&cache_excl);
+    occupied = union_intervals(occupied, cache_excl);
+
+    let http_excl = subtract_intervals(&http_union, &occupied);
+    let http_us = intervals_len(&http_excl);
+    occupied = union_intervals(occupied, http_excl);
+
+    let view_excl = subtract_intervals(&view_union, &occupied);
+    let view_us = intervals_len(&view_excl);
+
+    let accounted = db_us + cache_us + http_us + view_us;
+    let app_us = duration_us.saturating_sub(accounted);
+
+    let mut has_n_plus_one = false;
+    let mut sql_groups: Vec<SqlGroupSummary> = sql_map
+        .into_iter()
+        .map(|(fingerprint, acc)| {
+            let is_n_plus_one =
+                acc.exec_count >= 5 && (acc.sum_duration_us >= 2_000 || acc.exec_count >= 10);
+            if is_n_plus_one {
+                has_n_plus_one = true;
+            }
+            SqlGroupSummary {
+                fingerprint,
+                sample_sql: acc.sample_sql,
+                source_location: acc.source_location,
+                exec_count: acc.exec_count,
+                sum_duration_us: acc.sum_duration_us,
+                is_n_plus_one,
+            }
+        })
+        .collect();
+    sql_groups.sort_by_key(|a| std::cmp::Reverse(a.sum_duration_us));
+
+    SpanMetrics {
+        db_us,
+        view_us,
+        cache_us,
+        http_us,
+        app_us,
+        span_allocations,
+        has_n_plus_one,
+        sql_groups,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SpanCategory {
+    Db,
+    Cache,
+    Http,
+    View,
+    Other,
+}
+
+fn classify_op_and_system(op: &str, db_system: Option<&str>) -> SpanCategory {
+    if op.starts_with("cache") {
+        SpanCategory::Cache
+    } else if op.starts_with("db")
+        || op == "instantiation.active_record"
+        || op.starts_with("redis")
+        || db_system.is_some()
+    {
+        SpanCategory::Db
+    } else if op.starts_with("http.client")
+        || op.starts_with("fetch")
+        || op.starts_with("rpc.client")
+    {
+        SpanCategory::Http
+    } else if op.starts_with("view.process_action") {
+        SpanCategory::Other
+    } else if op.starts_with("template")
+        || op.starts_with("view")
+        || op.starts_with("ui.render")
+        || op.starts_with("ui.react")
+        || op.starts_with("rsc.")
+        || op.starts_with("nextjs.")
+        || op.starts_with("browser.paint")
+        || op.starts_with("render")
+    {
+        SpanCategory::View
+    } else {
+        SpanCategory::Other
+    }
+}
+
+fn is_sql_span(op: &str) -> bool {
+    op.starts_with("db.sql") || op == "db.query" || op == "db.prisma" || op == "db"
+}
+
+fn is_non_query_sql(sql: &str) -> bool {
+    let trimmed = sql.trim_start();
+    let upper: String = trimmed
+        .chars()
+        .take(12)
+        .collect::<String>()
+        .to_ascii_uppercase();
+    upper.starts_with("BEGIN")
+        || upper.starts_with("COMMIT")
+        || upper.starts_with("ROLLBACK")
+        || upper.starts_with("SAVEPOINT")
+        || upper.starts_with("RELEASE ")
+        || upper.starts_with("PRAGMA ")
+        || upper == "SCHEMA"
+}
+
+fn extract_source_location(data: &RawSpanData) -> Option<String> {
+    if let Some(loc) = data.source.as_deref().filter(|s| !s.is_empty()) {
+        return Some(loc.chars().take(200).collect());
+    }
+    let file = data
+        .filepath
+        .as_deref()
+        .or(data.code_filepath.as_deref())
+        .filter(|s| !s.is_empty())?;
+    let line = data.lineno.or(data.code_lineno);
+    let func = data
+        .function
+        .as_deref()
+        .or(data.code_function.as_deref())
+        .filter(|s| !s.is_empty());
+    let mut out = file.to_owned();
+    if let Some(line) = line {
+        out.push(':');
+        out.push_str(&line.to_string());
+    }
+    if let Some(func) = func {
+        out.push_str(" in ");
+        out.push_str(func);
+    }
+    Some(out.chars().take(200).collect())
+}
+
+fn normalize_hex_id(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .collect::<String>()
+        .to_ascii_lowercase()
+}
+
+struct SqlAccum {
+    sample_sql: String,
+    source_location: Option<String>,
+    exec_count: u64,
+    sum_duration_us: u64,
+}
+
+/// Normalize SQL queries cleanly by stripping comments, replacing string/number
+/// literals and `$1` binds with `?`, collapsing whitespace, and folding `IN (?, ...)`.
+pub fn normalize_sql(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len().min(MAX_SQL_LEN));
+    let mut i = 0usize;
+    let mut last_space = true;
+
+    let push_space = |out: &mut String, last_space: &mut bool| {
+        if !*last_space {
+            out.push(' ');
+            *last_space = true;
+        }
+    };
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        // Strip /* ... */ block comments (e.g., Rails QueryLogs).
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            push_space(&mut out, &mut last_space);
+            continue;
+        }
+        // Strip -- ... line comments.
+        if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            push_space(&mut out, &mut last_space);
+            continue;
+        }
+        // Collapse whitespace.
+        if b.is_ascii_whitespace() {
+            push_space(&mut out, &mut last_space);
+            i += 1;
+            continue;
+        }
+        // Preserve double-quoted or backtick identifiers intact.
+        if b == b'"' || b == b'`' {
+            let quote = b;
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == quote {
+                    if i + 1 < bytes.len() && bytes[i + 1] == quote {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            if let Ok(s) = std::str::from_utf8(&bytes[start..i]) {
+                out.push_str(s);
+                last_space = false;
+            }
+            continue;
+        }
+        // Replace single-quoted string literals with '?'.
+        if b == b'\'' {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'\'' {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            out.push('?');
+            last_space = false;
+            continue;
+        }
+        // Positional parameters ($1, $2, ...) preceded by non-identifier char.
+        if b == b'$'
+            && i + 1 < bytes.len()
+            && bytes[i + 1].is_ascii_digit()
+            && (i == 0 || !is_ident_char(bytes[i - 1]))
+        {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            out.push('?');
+            last_space = false;
+            continue;
+        }
+        // Numeric literals (including optional leading '-' after operator/space).
+        let neg_num = b == b'-'
+            && i + 1 < bytes.len()
+            && bytes[i + 1].is_ascii_digit()
+            && (i == 0
+                || matches!(
+                    bytes[i - 1],
+                    b' ' | b'(' | b',' | b'=' | b'<' | b'>' | b'+' | b'-' | b'*' | b'/'
+                ));
+        if (b.is_ascii_digit() && (i == 0 || !is_ident_char(bytes[i - 1]))) || neg_num {
+            if neg_num {
+                i += 1;
+            }
+            if b == b'0' && i + 1 < bytes.len() && matches!(bytes[i + 1], b'x' | b'X') {
+                i += 2;
+                while i < bytes.len() && bytes[i].is_ascii_hexdigit() {
+                    i += 1;
+                }
+            } else {
+                while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+                    i += 1;
+                }
+            }
+            out.push('?');
+            last_space = false;
+            continue;
+        }
+        // Copy UTF-8 char verbatim.
+        let ch_len = utf8_char_len(b);
+        let end = (i + ch_len).min(bytes.len());
+        if let Ok(s) = std::str::from_utf8(&bytes[i..end]) {
+            out.push_str(s);
+            last_space = false;
+        } else {
+            out.push('\u{FFFD}');
+            last_space = false;
+        }
+        i = end;
+    }
+
+    let trimmed = out.trim();
+    let folded = fold_in_lists(trimmed);
+    if folded.len() <= MAX_SQL_LEN {
+        folded
+    } else {
+        let mut end = MAX_SQL_LEN;
+        while !folded.is_char_boundary(end) {
+            end -= 1;
+        }
+        folded[..end].to_owned()
+    }
+}
+
+fn is_ident_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn utf8_char_len(first: u8) -> usize {
+    if first < 0x80 {
+        1
+    } else if first & 0xE0 == 0xC0 {
+        2
+    } else if first & 0xF0 == 0xE0 {
+        3
+    } else {
+        4
+    }
+}
+
+fn fold_in_lists(sql: &str) -> String {
+    let mut out = String::with_capacity(sql.len());
+    let bytes = sql.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if i + 4 <= bytes.len()
+            && bytes[i..i + 2].eq_ignore_ascii_case(b"IN")
+            && (i == 0 || !is_ident_char(bytes[i - 1]))
+        {
+            let mut j = i + 2;
+            while j < bytes.len() && bytes[j] == b' ' {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'(' {
+                let mut k = j + 1;
+                let mut only_q_and_commas = false;
+                while k < bytes.len() && bytes[k] != b')' {
+                    if bytes[k] == b'?' {
+                        only_q_and_commas = true;
+                        k += 1;
+                    } else if matches!(bytes[k], b',' | b' ') {
+                        k += 1;
+                    } else {
+                        only_q_and_commas = false;
+                        break;
+                    }
+                }
+                if only_q_and_commas && k < bytes.len() && bytes[k] == b')' {
+                    out.push_str(&sql[i..i + 2]);
+                    out.push_str(" (?)");
+                    i = k + 1;
+                    continue;
+                }
+            }
+        }
+        let ch_len = utf8_char_len(bytes[i]);
+        let end = (i + ch_len).min(bytes.len());
+        out.push_str(&sql[i..end]);
+        i = end;
+    }
+    out
+}
+
+pub fn sql_fingerprint(normalized: &str) -> String {
+    let hex = blake3::hash(normalized.as_bytes()).to_hex();
+    hex.as_str()[..16].to_owned()
+}
+
+fn merge_intervals(mut intervals: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    if intervals.is_empty() {
+        return intervals;
+    }
+    intervals.sort_unstable();
+    let mut merged = Vec::with_capacity(intervals.len());
+    let mut cur = intervals[0];
+    for (s, e) in intervals.into_iter().skip(1) {
+        if s <= cur.1 {
+            cur.1 = cur.1.max(e);
+        } else {
+            merged.push(cur);
+            cur = (s, e);
+        }
+    }
+    merged.push(cur);
+    merged
+}
+
+fn union_intervals(mut a: Vec<(u64, u64)>, b: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    a.extend(b);
+    merge_intervals(a)
+}
+
+fn subtract_intervals(targets: &[(u64, u64)], occupied: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    if targets.is_empty() || occupied.is_empty() {
+        return targets.to_vec();
+    }
+    let mut out = Vec::with_capacity(targets.len());
+    let mut occ_idx = 0usize;
+    for &(mut s, e) in targets {
+        while occ_idx < occupied.len() && occupied[occ_idx].1 <= s {
+            occ_idx += 1;
+        }
+        let mut j = occ_idx;
+        while j < occupied.len() && occupied[j].0 < e {
+            let (os, oe) = occupied[j];
+            if os > s {
+                out.push((s, os.min(e)));
+            }
+            s = s.max(oe);
+            if s >= e {
+                break;
+            }
+            j += 1;
+        }
+        if s < e {
+            out.push((s, e));
+        }
+    }
+    out
+}
+
+fn intervals_len(intervals: &[(u64, u64)]) -> u64 {
+    intervals.iter().map(|(s, e)| e - s).sum()
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct EpochMicros(pub i64);
+
+impl<'de> Deserialize<'de> for EpochMicros {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = EpochMicros;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("unix epoch seconds or RFC3339 timestamp")
+            }
+            fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
+                Ok(EpochMicros((v * 1_000_000.0).round() as i64))
+            }
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(EpochMicros(v.saturating_mul(1_000_000)))
+            }
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(EpochMicros((v as i64).saturating_mul(1_000_000)))
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(v) {
+                    return Ok(EpochMicros(dt.timestamp_micros()));
+                }
+                if let Ok(secs) = v.parse::<f64>() {
+                    return Ok(EpochMicros((secs * 1_000_000.0).round() as i64));
+                }
+                Err(E::custom("invalid timestamp"))
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+#[derive(Deserialize)]
+struct RawTransaction {
+    event_id: Option<String>,
+    transaction: Option<String>,
+    environment: Option<String>,
+    release: Option<String>,
+    platform: Option<String>,
+    start_timestamp: Option<EpochMicros>,
+    timestamp: Option<EpochMicros>,
+    contexts: Option<RawContexts>,
+    #[serde(default)]
+    spans: Vec<RawSpan>,
+    measurements: Option<HashMap<String, RawMeasurement>>,
+}
+
+#[derive(Deserialize)]
+struct RawContexts {
+    trace: Option<RawTraceContext>,
+    response: Option<RawResponseContext>,
+}
+
+#[derive(Deserialize)]
+struct RawTraceContext {
+    trace_id: Option<String>,
+    op: Option<String>,
+    status: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RawResponseContext {
+    status_code: Option<u16>,
+}
+
+#[derive(Deserialize)]
+struct RawMeasurement {
+    value: Option<f64>,
+}
+
+#[derive(Deserialize)]
+struct RawSpan {
+    op: Option<String>,
+    description: Option<String>,
+    start_timestamp: Option<EpochMicros>,
+    timestamp: Option<EpochMicros>,
+    data: Option<RawSpanData>,
+}
+
+#[derive(Deserialize)]
+struct RawSpanData {
+    cached: Option<bool>,
+    filepath: Option<String>,
+    lineno: Option<u64>,
+    function: Option<String>,
+    #[serde(rename = "code.filepath")]
+    code_filepath: Option<String>,
+    #[serde(rename = "code.lineno")]
+    code_lineno: Option<u64>,
+    #[serde(rename = "code.function")]
+    code_function: Option<String>,
+    #[serde(rename = "db.query.text")]
+    db_query_text: Option<String>,
+    #[serde(rename = "db.statement")]
+    db_statement: Option<String>,
+    #[serde(rename = "db.system")]
+    db_system: Option<String>,
+    source: Option<String>,
+    #[serde(rename = "ruby.allocations")]
+    ruby_allocations: Option<u64>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sql_normalization_strips_comments_and_preserves_identifiers() {
+        let raw = r#"/*application:Shop,controller:orders*/ SELECT "products".* FROM "products" WHERE "products"."id" IN (1, 2, 3) AND "name" = 'foo''bar' AND v2_tier = $1 -- tail"#;
+        let norm = normalize_sql(raw);
+        assert_eq!(
+            norm,
+            r#"SELECT "products".* FROM "products" WHERE "products"."id" IN (?) AND "name" = ? AND v2_tier = ?"#
+        );
+        assert_eq!(sql_fingerprint(&norm).len(), 16);
+    }
+
+    #[test]
+    fn histogram_records_merges_and_computes_quantiles() {
+        let mut a = LatencyHistogram::default();
+        for us in [50, 200, 1_500, 12_000, 45_000, 500_000, 12_000_000] {
+            a.record_us(us);
+        }
+        let bytes = a.to_bytes();
+        let mut b = LatencyHistogram::from_bytes(&bytes).unwrap();
+        b.merge(&a);
+        assert_eq!(b.total_count(), 14);
+        assert!(b.quantile_ms(0.5) > 1.0 && b.quantile_ms(0.5) < 50.0);
+        assert!(b.quantile_ms(0.99) >= b.quantile_ms(0.95));
+        assert!(LatencyHistogram::from_bytes(&[0u8; 10]).is_none());
+        assert!(!b.distribution().is_empty());
+    }
+
+    #[test]
+    fn extracts_rails_transaction_breakdown_and_n_plus_one() {
+        let mut spans = vec![json!({
+            "op": "template.render",
+            "description": "orders/show.html.erb",
+            "start_timestamp": 1764974880.010,
+            "timestamp": 1764974880.110,
+        })];
+        for i in 0..6 {
+            let s = 1764974880.020 + (i as f64) * 0.010;
+            spans.push(json!({
+                "op": "db.sql.active_record",
+                "description": format!("SELECT \"products\".* FROM \"products\" WHERE \"products\".\"id\" = {}", i + 1),
+                "start_timestamp": s,
+                "timestamp": s + 0.005,
+                "data": {"cached": false, "filepath": "app/controllers/orders_controller.rb", "lineno": 14}
+            }));
+        }
+        spans.push(json!({
+            "op": "cache.read",
+            "description": "rates:usd",
+            "start_timestamp": 1764974880.115,
+            "timestamp": 1764974880.120,
+        }));
+        spans.push(json!({
+            "op": "http.client",
+            "description": "POST https://pay.example.test/charge",
+            "start_timestamp": 1764974880.125,
+            "timestamp": 1764974880.145,
+        }));
+        let tx = json!({
+            "event_id": "a73646571773420fa4932148737b6781",
+            "type": "transaction",
+            "platform": "ruby",
+            "transaction": "OrdersController#show",
+            "environment": "production",
+            "release": "shop@1.2.3",
+            "start_timestamp": 1764974880.000,
+            "timestamp": 1764974880.200,
+            "contexts": {
+                "trace": {"trace_id": "81387d89ab124b88934123481237abcd", "op": "http.server", "status": "ok"}
+            },
+            "measurements": {"ruby_allocations": {"value": 4200.0}},
+            "spans": spans
+        });
+        let extracted = extract_transaction(tx.to_string().as_bytes(), &json!({})).unwrap();
+        assert_eq!(extracted.transaction_name, "OrdersController#show");
+        assert_eq!(extracted.platform, "ruby");
+        assert_eq!(extracted.duration_us, 200_000);
+        assert_eq!(extracted.db_us, 30_000);
+        // View wrapped 6 * 5ms = 30ms of DB inside its 100ms window -> exclusive view = 70ms!
+        assert_eq!(extracted.view_us, 70_000);
+        assert_eq!(extracted.cache_us, 5_000);
+        assert_eq!(extracted.http_us, 20_000);
+        assert_eq!(extracted.app_us, 75_000);
+        assert_eq!(
+            extracted.db_us
+                + extracted.view_us
+                + extracted.cache_us
+                + extracted.http_us
+                + extracted.app_us,
+            extracted.duration_us
+        );
+        assert!(extracted.has_n_plus_one);
+        assert_eq!(extracted.sql_groups.len(), 1);
+        assert_eq!(extracted.sql_groups[0].exec_count, 6);
+        assert_eq!(
+            extracted.sql_groups[0].source_location.as_deref(),
+            Some("app/controllers/orders_controller.rb:14")
+        );
+        assert_eq!(extracted.allocations, 4200);
+    }
+
+    #[test]
+    fn rfc3339_timestamps_sessions_check_ins_and_apdex() {
+        let tx = json!({
+            "transaction": "HealthController#show",
+            "platform": "node",
+            "start_timestamp": "2026-12-05T16:50:00.000Z",
+            "timestamp": "2026-12-05T16:50:00.050Z",
+            "spans": [
+                {"op": "db.sql.active_record", "description": "SELECT 1", "data": {"cached": true}},
+                {"op": "db.sql.active_record", "description": "BEGIN"},
+                {"op": "rsc.render", "description": "HomePage", "start_timestamp": "2026-12-05T16:50:00.010Z", "timestamp": "2026-12-05T16:50:00.025Z"}
+            ]
+        });
+        let extracted = extract_transaction(tx.to_string().as_bytes(), &json!({})).unwrap();
+        assert_eq!(extracted.platform, "node");
+        assert_eq!(extracted.duration_us, 50_000);
+        assert_eq!(extracted.view_us, 15_000);
+        assert!(!extracted.has_n_plus_one);
+        assert!(extracted.sql_groups.is_empty());
+
+        let cr = extract_client_report(
+            br#"{"timestamp":"2026-12-05T16:50:00Z","discarded_events":[{"reason":"network_error","category":"transaction","quantity":2}]}"#,
+        )
+        .unwrap();
+        assert!(cr.timestamp.is_some());
+        assert_eq!(cr.discarded_events[0].quantity, 2);
+
+        let sess = extract_session(
+            br#"{"init":true,"status":"crashed","errors":1,"started":"2026-12-05T16:50:00Z","attrs":{"release":"web@2.0.0","environment":"production"}}"#,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(sess.release, "web@2.0.0");
+        assert_eq!((sess.total, sess.errored, sess.crashed), (1, 1, 1));
+
+        let aggs = extract_sessions(
+            br#"{"attrs":{"release":"api@1.0.0","environment":"staging"},"aggregates":[{"started":"2026-12-05T16:50:00Z","exited":18,"errored":1,"crashed":1}]}"#,
+        )
+        .unwrap();
+        assert_eq!(aggs[0].total, 20);
+        assert_eq!(aggs[0].crashed, 1);
+
+        let ci = extract_check_in(
+            br#"{"monitor_slug":"nightly-sync","status":"ok","duration":1.25,"environment":"production","monitor_config":{"schedule":{"type":"crontab","value":"0 2 * * *"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(ci.monitor_slug, "nightly-sync");
+        assert_eq!(ci.duration_ms, Some(1250.0));
+        assert_eq!(ci.schedule_value.as_deref(), Some("0 2 * * *"));
+
+        let mut hist = LatencyHistogram::default();
+        hist.record_us(100_000); // satisfied (<300ms)
+        hist.record_us(600_000); // tolerating (300ms..1200ms)
+        hist.record_us(2_000_000); // miserable (>1200ms)
+        assert!(hist.apdex(300_000) > 0.4 && hist.apdex(300_000) < 0.6);
+        assert!(hist.user_misery(1_200_000) > 0.05);
+    }
+}
