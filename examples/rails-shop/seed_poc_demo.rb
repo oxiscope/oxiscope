@@ -203,6 +203,32 @@ http_json(
   body: otlp_payload
 )
 
+# Record baseline + current deploy markers via API (`POST /api/v1/deploys`) for timeline alignment.
+now_ms = (Time.now.to_f * 1000).to_i
+http_json(
+  :post,
+  "#{OXISCOPE_URL}/api/v1/deploys",
+  headers: { "X-Oxiscope-Key" => rails_proj.fetch("ingest_key") },
+  body: {
+    environment: "production",
+    release: "rails-shop@0.9.0-gdeadbeef",
+    deployed_at_ms: now_ms - (25 * 60_000),
+    description: "Baseline release before catalog pricing rollout"
+  }
+)
+http_json(
+  :post,
+  "#{OXISCOPE_URL}/api/v1/deploys",
+  headers: { "X-Oxiscope-Key" => rails_proj.fetch("ingest_key") },
+  body: {
+    environment: "production",
+    release: "rails-shop@1.0.0",
+    deployed_at_ms: now_ms - (2 * 60_000),
+    git_sha: "cafebabe42",
+    description: "Order summary presenter + heavy export endpoint"
+  }
+)
+
 # Flush rollups so OrdersController#show N+1, call stacks, and StackProf profiles are immediately queryable.
 http_json(:post, "#{OXISCOPE_URL}/api/v1/apm/flush", token: api_token)
 

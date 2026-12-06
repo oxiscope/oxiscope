@@ -210,8 +210,10 @@ class ReportsController < ActionController::Base
         rows << "#{p.sku}:#{p.name}:#{'x' * 120}"
       end
     end
+    # Deliberate high allocation burst so P1 allocation anomaly detection triggers reliably.
+    batch_tags = Array.new(12_000) { |k| "batch-#{k}" }
     TaxSignatureCalculator.new.compute_digest(order_id: 0, total_cents: rows.size, iterations: 85_000)
-    Sentry.set_tags(report_batch: "heavy", payload_pad: "p" * 2048)
+    Sentry.set_tags(report_batch: "heavy", batch_items: batch_tags.size, payload_pad: "p" * 2048)
     render json: { count: rows.size }
   end
 end

@@ -43,7 +43,7 @@ def free_port
   port
 end
 
-def http_json(method, url, token: nil, body: nil)
+def http_json(method, url, token: nil, headers: {}, body: nil)
   uri = URI.parse(url)
   http = Net::HTTP.new(uri.host, uri.port)
   req = case method
@@ -53,6 +53,7 @@ def http_json(method, url, token: nil, body: nil)
         else raise "unsupported method #{method}"
         end
   req["Authorization"] = "Bearer #{token}" if token
+  headers.each { |k, v| req[k] = v }
   if body
     req["Content-Type"] = "application/json"
     req.body = JSON.generate(body)
@@ -318,15 +319,17 @@ Dir.mktmpdir("oxiscope-rails-e2e-") do |tmpdir|
     slow_tree = gql_slow.dig("aggregate_trace", "tree_text").to_s
     raise "Expected collapsed middleware chain in aggregate trace; got:\n#{slow_tree}" unless slow_tree.include?("3 middleware layers")
     raise "Expected SELECT FROM products in slowest GraphQL tree; got:\n#{slow_tree}" unless slow_tree.include?("SELECT FROM products")
-    gql_n1_node = gql_slow.dig("aggregate_trace", "issues", 0, "node_id")
+    gql_n1_issue = gql_slow.dig("aggregate_trace", "issues")&.find { |x| x["kind"] == "n_plus_one" }
+    gql_n1_node = gql_n1_issue && gql_n1_issue["node_id"]
     raise "Expected N+1 issue node_id in GraphQL aggregate trace; got #{gql_slow['aggregate_trace']}" unless gql_n1_node
     puts "GraphQL + Aggregate Trace verified: fast=#{fast_ms}ms vs slow=#{slow_ms}ms, node_id=#{gql_n1_node}"
     orders_ep = endpoints["items"].find { |i| i["transaction"] == "OrdersController#show" }
     raise "Expected platform == ruby on OrdersController#show" unless orders_ep["platform"] == "ruby"
     raise "Expected impact_score & user_misery & apdex on OrdersController#show" unless orders_ep.key?("impact_score") && orders_ep.key?("user_misery") && orders_ep.key?("apdex")
     raise "Expected breakdown_ms.app on OrdersController#show" unless orders_ep.dig("breakdown_ms", "app").is_a?(Numeric)
-    reports_ep = endpoints["items"].find { |i| i["transaction"] == "ReportsController#heavy" }
-    raise "Expected automatic oxiscope-rails allocations >= 500 on ReportsController#heavy; got #{reports_ep}" unless reports_ep && reports_ep["avg_allocations"].to_f >= 500
+    alloc_eps = http_json(:get, "#{base_url}/api/v1/apm/endpoints?project_id=#{project_id}&sort=allocations&limit=10", token: api_token)
+    reports_ep = alloc_eps["items"].find { |i| i["transaction"] == "ReportsController#heavy" }
+    raise "Expected high_allocations >= 10000 on ReportsController#heavy; got #{reports_ep}" unless reports_ep && reports_ep["avg_allocations"].to_f >= 10_000 && reports_ep["high_allocations"] == true
 
     job_endpoints = http_json(:get, "#{base_url}/api/v1/apm/endpoints?project_id=#{project_id}&op_class=job&limit=50", token: api_token)
     job_names = job_endpoints.fetch("items").map { |i| i["transaction"] }
@@ -471,7 +474,42 @@ Dir.mktmpdir("oxiscope-rails-e2e-") do |tmpdir|
 
     perf_issues = http_json(:get, "#{base_url}/api/v1/issues?project_id=#{project_id}&category=performance", token: api_token)
     raise "Expected automatic N+1 performance issue" if perf_issues["items"].empty?
-    puts "Unified Performance Issue: #{perf_issues['items'].first['title']} (#{perf_issues['items'].first['culprit']})"
+    unless perf_issues["items"].any? { |i| i["title"].include?("High Memory Allocations") }
+      raise "Expected automatic High Memory Allocations performance issue; got #{perf_issues['items']}"
+    end
+    puts "Unified Performance Issues: #{perf_issues['items'].map { |i| i['title'] }.join(' | ')}"
+
+    # Verify Deploy Timeline (`POST /api/v1/deploys` + auto-tracked `rails-shop@1.0.0`) & Trends (`GET /api/v1/apm/trends`)
+    ingest_key = proj.fetch("project").fetch("ingest_key")
+    http_json(
+      :post,
+      "#{base_url}/api/v1/deploys",
+      headers: { "X-Oxiscope-Key" => ingest_key },
+      body: { environment: "production", release: "rails-shop@0.9.0-gdeadbeef", description: "Baseline E2E deploy" }
+    )
+    deploys = http_json(:get, "#{base_url}/api/v1/deploys?project_id=#{project_id}", token: api_token)
+    auto_dep = deploys.fetch("items").find { |d| d["release"] == "rails-shop@1.0.0" }
+    api_dep = deploys.fetch("items").find { |d| d["release"] == "rails-shop@0.9.0-gdeadbeef" }
+    raise "Expected auto-tracked deploy rails-shop@1.0.0; got #{deploys}" unless auto_dep && auto_dep["tx_count"].to_i >= 1 && !auto_dep["crash_free_rate"].nil?
+    raise "Expected explicit API deploy with inferred SHA deadbeef; got #{deploys}" unless api_dep && api_dep["git_sha"] == "deadbeef"
+
+    trends = http_json(:get, "#{base_url}/api/v1/apm/trends?project_id=#{project_id}", token: api_token)
+    raise "Expected non-empty trend series; got #{trends}" if trends.fetch("series").empty?
+    raise "Expected aligned deploys inside trends; got #{trends['deploys']}" if trends.fetch("deploys").empty?
+
+    mcp_dep = Net::HTTP.post(
+      mcp_uri,
+      JSON.generate(jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "list_deploys", arguments: { project_id: project_id } }),
+      mcp_headers
+    )
+    raise "MCP list_deploys failed: #{mcp_dep.code}" unless mcp_dep.is_a?(Net::HTTPSuccess)
+    mcp_trd = Net::HTTP.post(
+      mcp_uri,
+      JSON.generate(jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "get_latency_trends", arguments: { project_id: project_id } }),
+      mcp_headers
+    )
+    raise "MCP get_latency_trends failed: #{mcp_trd.code}" unless mcp_trd.is_a?(Net::HTTPSuccess)
+    puts "Deploys + Latency Trends + High Allocations verified via HTTP & MCP!"
 
     # Verify Cron Monitors (`NightlySettlementCronWorker` check-in)
     monitors = http_json(:get, "#{base_url}/api/v1/monitors?project_id=#{project_id}", token: api_token)
@@ -491,6 +529,7 @@ Dir.mktmpdir("oxiscope-rails-e2e-") do |tmpdir|
       "#{base_url}/api/v1/apm/endpoints/detail?project_id=#{project_id}&transaction=#{URI.encode_www_form_component('ReportsController#heavy')}",
       token: api_token
     )
+    raise "Expected high_allocations aggregate tree badge on ReportsController#heavy" unless heavy_detail.dig("aggregate_trace", "tree_text").to_s.include?("[alloc!")
     heavy_trace_id = heavy_detail.fetch("traces").first.fetch("event_id")
     heavy_trace = http_json(:get, "#{base_url}/api/v1/apm/traces/#{heavy_trace_id}", token: api_token)
     raise "Expected >= 120 spans on ReportsController#heavy" unless heavy_trace["span_count"] >= 120
