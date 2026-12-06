@@ -3,7 +3,7 @@
 An Apache-2.0, clean-room **OpenTelemetry + Sentry** error tracking, APM, and structured log platform written in Rust.
 One executable, embedded SQLite (Schema v5), multi-protocol HTTP API (`/envelope/`, `/api/tunnel`, `/v1/traces`, `/v1/logs`), dual-mode agent-native CLI (`oxi` & `oxiscope`), embedded Web UI (`/ui`), and read-only stdio MCP.
 
-> See [RFC 0003](docs/rfcs/0003-sentry-otel-apm-and-scale.md), [Full-Stack Capacity Report (1x–300x)](docs/fullstack-apm-benchmark.md), and [Agent-Native CLI Guide](docs/agent-cli.md).
+> See [RFC 0003](docs/rfcs/0003-sentry-otel-apm-and-scale.md), [Canonical Telemetry Contract & Enrichers](docs/semantic-conventions-and-enrichers.md), [Full-Stack Capacity Report (1x–300x)](docs/fullstack-apm-benchmark.md), and [Agent-Native CLI Guide](docs/agent-cli.md).
 
 ## Run locally
 
