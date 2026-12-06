@@ -27,6 +27,23 @@ pub struct ExtractedProfile {
     pub compact_payload: Vec<u8>,
 }
 
+impl ExtractedProfile {
+    pub fn reconcile_transaction_name(&mut self, tx_name: &str) {
+        if tx_name.trim().is_empty() || tx_name == "<unlabeled>" || self.transaction_name == tx_name
+        {
+            return;
+        }
+        let cleaned: String = tx_name.chars().take(240).collect();
+        self.transaction_name = cleaned.clone();
+        if let Ok(mut doc) = serde_json::from_slice::<Value>(&self.compact_payload) {
+            doc["transaction"] = Value::String(cleaned);
+            if let Ok(bytes) = serde_json::to_vec(&doc) {
+                self.compact_payload = bytes;
+            }
+        }
+    }
+}
+
 pub fn extract_profile(
     payload: &[u8],
     envelope_header: &Value,

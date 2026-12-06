@@ -1235,11 +1235,20 @@ impl Store {
         environment: Option<&str>,
     ) -> Result<(usize, Vec<Value>)> {
         let mut stmt = self.conn.prepare(
-            "SELECT payload_zstd FROM apm_profiles
-             WHERE project_id = ?1 AND transaction_name = ?2
-               AND timestamp_ms >= ?3 AND timestamp_ms <= ?4
-               AND (?5 IS NULL OR environment = ?5)
-             ORDER BY timestamp_ms DESC
+            "SELECT p.payload_zstd FROM apm_profiles p
+             WHERE p.project_id = ?1
+               AND (
+                 p.transaction_name = ?2
+                 OR EXISTS (
+                   SELECT 1 FROM apm_traces t
+                   WHERE t.project_id = p.project_id
+                     AND t.transaction_name = ?2
+                     AND (t.event_id = p.transaction_id OR (p.trace_id IS NOT NULL AND t.trace_id = p.trace_id))
+                 )
+               )
+               AND p.timestamp_ms >= ?3 AND p.timestamp_ms <= ?4
+               AND (?5 IS NULL OR p.environment = ?5)
+             ORDER BY p.timestamp_ms DESC
              LIMIT 10",
         )?;
         let blobs: Vec<Vec<u8>> = stmt

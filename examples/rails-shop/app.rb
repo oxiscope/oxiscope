@@ -8,7 +8,12 @@ require "sidekiq"
 require "sentry-ruby"
 require "sentry-rails"
 require "sentry-sidekiq"
+require "stackprof"
 require "tempfile"
+
+require_relative "app/services/tax_signature_calculator"
+require_relative "app/services/catalog_pricing_service"
+require_relative "app/presenters/order_summary_presenter"
 
 module RailsShop
   class CheckoutGatewayError < StandardError; end
@@ -32,7 +37,10 @@ module RailsShop
         config.dsn = ENV.fetch("SENTRY_DSN")
         config.environment = ENV.fetch("RAILS_ENV", "production")
         config.release = ENV.fetch("APP_RELEASE", "rails-shop@1.0.0")
+        config.project_root = __dir__
+        config.app_dirs_pattern = "(app|lib|app\\.rb)"
         config.traces_sample_rate = 1.0
+        config.profiles_sample_rate = 1.0
         config.auto_session_tracking = true
         config.send_default_pii = true
         config.rails.enable_db_query_source = true
@@ -46,7 +54,10 @@ module RailsShop
             event
           end
           config.before_send_transaction = lambda do |event, _hint|
-            File.open(wire_path, "a") { |f| f.puts(JSON.generate(type: "transaction", payload: event.to_hash)) }
+            File.open(wire_path, "a") do |f|
+              f.puts(JSON.generate(type: "transaction", payload: event.to_hash))
+              f.puts(JSON.generate(type: "profile", payload: event.profile)) if event.profile
+            end
             event
           end
         end
@@ -78,6 +89,33 @@ module RailsShop
 
     seed!
     app.initialize!
+    @sql_backtrace_subscribed ||= begin
+      root_prefix = "#{__dir__}/"
+      ActiveSupport::Notifications.subscribe("sql.active_record") do |*args|
+        payload = args.last
+        next if payload.is_a?(Hash) && payload[:name] == "SCHEMA"
+
+        frames = []
+        caller_locations(2, 60)&.each do |loc|
+          abs = loc.absolute_path || loc.path.to_s
+          next unless abs.start_with?(root_prefix)
+          rel = abs.delete_prefix(root_prefix)
+          next if rel.start_with?("vendor/") || rel == "verify_e2e.rb" || rel == "seed_poc_demo.rb"
+
+          frames << "#{rel}:#{loc.lineno}:in `#{loc.base_label}'"
+          break if frames.length >= 8
+        end
+        next if frames.empty?
+
+        spans = Sentry.get_current_scope&.get_transaction&.span_recorder&.spans
+        span = spans&.reverse_each&.find { |s| s.op == "db.sql.active_record" }
+        if span
+          span.set_data("call_stack", frames)
+          span.set_data("code.stacktrace", frames.join("\n"))
+        end
+      end
+      true
+    end
     define_routes!(app)
     app
   end
@@ -161,12 +199,12 @@ end
 class OrdersController < ActionController::Base
   def show
     @order = Order.find(params[:id])
-    # Deliberate N+1 bug (no eager loading) so Oxiscope detects it and reports file:line!
-    @items = @order.line_items.map do |li|
-      product = Product.find(li.product_id)
-      { name: product.name, qty: li.qty, price_cents: product.price_cents }
-    end
-    render inline: "<% sleep 0.003 %><%= @order.id %>:<% @items.each do |i| %><%= i[:name] %>(<%= i[:qty] %>),<% end %>"
+    # Deliberate N+1 bug routed through presenter + service layers so Oxiscope
+    # captures multi-frame SQL backtraces AND StackProf CPU flamegraphs.
+    summary = OrderSummaryPresenter.new.present(@order)
+    @items = summary[:items]
+    @signature = summary[:signature]
+    render inline: "<% sleep 0.003 %><%= @order.id %>[<%= @signature %>]:<% @items.each do |i| %><%= i[:name] %>(<%= i[:qty] %>),<% end %>"
   end
 end
 
@@ -197,6 +235,7 @@ class ReportsController < ActionController::Base
         rows << "#{p.sku}:#{p.name}:#{'x' * 120}"
       end
     end
+    TaxSignatureCalculator.new.compute_digest(order_id: 0, total_cents: rows.size, iterations: 85_000)
     Sentry.set_tags(report_batch: "heavy", payload_pad: "p" * 2048)
     render json: { count: rows.size }
   end

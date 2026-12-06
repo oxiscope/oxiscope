@@ -140,6 +140,7 @@ Dir.mktmpdir("oxiscope-rails-e2e-") do |tmpdir|
     "--port", port.to_s,
     "serve",
     "--apm-flush-ms", "200",
+    "--ui-dir", File.join(ROOT, "apps/oxiscope-app/.nsh/out/Oxiscope"),
     "--alert-webhook-url", "http://127.0.0.1:#{webhook_port}/hook",
     out: server_log, err: server_log
   )
@@ -275,6 +276,33 @@ Dir.mktmpdir("oxiscope-rails-e2e-") do |tmpdir|
     raise "Expected N+1 count >= 1 on OrdersController#show" unless orders_detail["n_plus_one_count"] >= 1
     raise "Expected view breakdown > 0 on OrdersController#show" unless orders_detail["breakdown_ms"]["view"] > 0
     raise "Expected db breakdown > 0 on OrdersController#show" unless orders_detail["breakdown_ms"]["db"] > 0
+
+    attributed_sql = orders_detail.fetch("sql_queries").find do |q|
+      cs = q["call_stack"]
+      cs.is_a?(Array) &&
+        cs.any? { |f| f.include?("catalog_pricing_service.rb") } &&
+        cs.any? { |f| f.include?("order_summary_presenter.rb") }
+    end
+    raise "Expected multi-frame SQL call_stack on OrdersController#show; got #{orders_detail['sql_queries']}" unless attributed_sql
+
+    top_fns = orders_detail.fetch("top_functions")
+    raise "Expected TaxSignatureCalculator#compute_digest in orders_detail top_functions; got #{top_fns}" unless top_fns.any? { |f| f["function"].to_s.include?("compute_digest") }
+
+    profiled_entry = orders_detail.fetch("traces").find { |t| t["has_profile"] } || orders_detail.fetch("traces").first
+    raise "Expected sampled trace on OrdersController#show" unless profiled_entry
+    profiled_trace = http_json(:get, "#{base_url}/api/v1/apm/traces/#{profiled_entry['event_id']}", token: api_token)
+    seq = profiled_trace.fetch("event_sequence")
+    collapsed_n1 = seq.find { |item| item["count"].to_i >= 15 && item["is_n_plus_one"] == true && item["call_stack"].is_a?(Array) && !item["call_stack"].empty? }
+    raise "Expected collapsed >= 15x N+1 SQL event_sequence item with call_stack; got #{seq}" unless collapsed_n1
+    profile = profiled_trace["profile"]
+    raise "Expected StackProf profile on #{profiled_entry['event_id']}; got #{profile}" unless profile && profile["sample_count"].to_i >= 3
+    unless profile.fetch("top_functions").any? { |f| f["function"].to_s.include?("TaxSignatureCalculator") || f["function"].to_s.include?("compute_digest") }
+      raise "Expected TaxSignatureCalculator in trace profile top_functions; got #{profile['top_functions']}"
+    end
+    puts "StackProf + multi-frame SQL verified: samples=#{profile['sample_count']}, collapsed_n1=#{collapsed_n1['count']}x, frames=#{collapsed_n1['call_stack'].length}"
+
+    ui_res = Net::HTTP.get_response(URI.parse("#{base_url}/ui/"))
+    raise "Expected GET /ui/ 200 HTML; got #{ui_res.code}" unless ui_res.is_a?(Net::HTTPSuccess) && ui_res.body.include?("Oxiscope")
 
     n1 = http_json(:get, "#{base_url}/api/v1/apm/n-plus-one?project_id=#{project_id}", token: api_token)
     n1_top = n1.fetch("items").find { |i| i["transaction"] == "OrdersController#show" }

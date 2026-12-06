@@ -229,6 +229,17 @@ fn parse(bytes: &[u8]) -> Result<Envelope, DecodeError> {
             }
         }
     }
+    if !envelope.profiles.is_empty() && !envelope.transactions.is_empty() {
+        for prof in &mut envelope.profiles {
+            let matched = envelope.transactions.iter().find(|tx| {
+                prof.transaction_id.as_deref() == Some(tx.event_id.as_str())
+                    || (prof.trace_id.is_some() && prof.trace_id == tx.trace_id)
+            });
+            if let Some(tx) = matched {
+                prof.reconcile_transaction_name(&tx.transaction_name);
+            }
+        }
+    }
     Ok(envelope)
 }
 
@@ -276,6 +287,42 @@ mod tests {
         let env = decode(bytes.as_bytes(), "identity").unwrap();
         assert_eq!(env.profiles.len(), 1);
         assert_eq!(env.profiles[0].top_function.as_deref(), Some("work"));
+    }
+    #[test]
+    fn reconciles_profile_transaction_name_with_transaction_item() {
+        let tx = serde_json::json!({
+            "event_id": "22222222222242228222222222222222",
+            "type": "transaction",
+            "transaction": "OrdersController#show",
+            "start_timestamp": 1700000000.0,
+            "timestamp": 1700000000.05,
+            "contexts": {"trace": {"trace_id": "aaaa1111bbbb2222cccc3333dddd4444", "span_id": "1111222233334444", "op": "http.server"}},
+            "spans": []
+        })
+        .to_string();
+        let prof = serde_json::json!({
+            "event_id": "11111111111141118111111111111111",
+            "platform": "ruby",
+            "transaction": {"id": "22222222222242228222222222222222", "name": "/orders/1", "trace_id": "aaaa1111bbbb2222cccc3333dddd4444"},
+            "profile": {
+                "frames": [{"function": "compute_digest", "filename": "app/services/tax_signature_calculator.rb", "lineno": 8, "in_app": true}],
+                "stacks": [[0]],
+                "samples": [{"stack_id": 0, "thread_id": "0", "elapsed_since_start_ns": "5000000"}]
+            }
+        })
+        .to_string();
+        let bytes = format!(
+            "{{}}\n{{\"type\":\"transaction\",\"length\":{}}}\n{}\n{{\"type\":\"profile\",\"length\":{}}}\n{}\n",
+            tx.len(),
+            tx,
+            prof.len(),
+            prof
+        );
+        let env = decode(bytes.as_bytes(), "identity").unwrap();
+        assert_eq!(env.profiles.len(), 1);
+        assert_eq!(env.profiles[0].transaction_name, "OrdersController#show");
+        let compact: Value = serde_json::from_slice(&env.profiles[0].compact_payload).unwrap();
+        assert_eq!(compact["transaction"], "OrdersController#show");
     }
 }
 
