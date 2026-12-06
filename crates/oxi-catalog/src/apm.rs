@@ -1,0 +1,1213 @@
+//! SQLite v4 APM persistence, multi-project registry, rollup queries,
+//! N+1 leaderboards & Performance Issues, Release Health, Cron Monitors,
+//! Zstd exemplar trace retrieval, and retention pruning.
+
+use crate::{IssueAlert, Store, UpsertIssueParams, upsert_issue_row};
+use anyhow::{Context, Result, ensure};
+use oxi_ingest::apm::LatencyHistogram;
+use rusqlite::{OptionalExtension, params};
+use serde::Serialize;
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, HashMap},
+    io::Read,
+};
+use uuid::Uuid;
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Project {
+    pub id: i64,
+    pub slug: String,
+    pub name: String,
+    pub ingest_key: String,
+    pub created_at: i64,
+}
+
+#[derive(Clone, Debug)]
+pub struct ApmRollupDelta {
+    pub project_id: i64,
+    pub environment: String,
+    pub transaction_name: String,
+    pub op: String,
+    pub platform: String,
+    pub bucket_minute: i64,
+    pub count: u64,
+    pub error_count: u64,
+    pub n_plus_one_count: u64,
+    pub sum_duration_us: u64,
+    pub sum_db_us: u64,
+    pub sum_view_us: u64,
+    pub sum_cache_us: u64,
+    pub sum_http_us: u64,
+    pub sum_app_us: u64,
+    pub sum_allocations: u64,
+    pub histogram: LatencyHistogram,
+}
+
+#[derive(Clone, Debug)]
+pub struct ApmSqlRollupDelta {
+    pub project_id: i64,
+    pub environment: String,
+    pub transaction_name: String,
+    pub sql_fingerprint: String,
+    pub bucket_minute: i64,
+    pub sample_sql: String,
+    pub source_location: Option<String>,
+    pub exec_count: u64,
+    pub tx_count: u64,
+    pub n_plus_one_tx_count: u64,
+    pub sum_duration_us: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct ApmTraceRecord {
+    pub event_id: String,
+    pub project_id: i64,
+    pub trace_id: Option<String>,
+    pub transaction_name: String,
+    pub environment: String,
+    pub release_name: Option<String>,
+    pub platform: String,
+    pub op: String,
+    pub status: String,
+    pub timestamp_ms: i64,
+    pub duration_us: u64,
+    pub db_us: u64,
+    pub view_us: u64,
+    pub cache_us: u64,
+    pub http_us: u64,
+    pub app_us: u64,
+    pub span_count: u32,
+    pub has_n_plus_one: bool,
+    pub sample_reason: String,
+    pub payload_zstd: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ClientReportDelta {
+    pub project_id: i64,
+    pub bucket_minute: i64,
+    pub reason: String,
+    pub category: String,
+    pub quantity: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct SessionRollupDelta {
+    pub project_id: i64,
+    pub environment: String,
+    pub release_name: String,
+    pub bucket_minute: i64,
+    pub total_sessions: u64,
+    pub errored_sessions: u64,
+    pub crashed_sessions: u64,
+    pub abnormal_sessions: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct CheckInRecord {
+    pub check_in_id: String,
+    pub project_id: i64,
+    pub monitor_slug: String,
+    pub environment: String,
+    pub release_name: Option<String>,
+    pub status: String,
+    pub duration_ms: Option<f64>,
+    pub timestamp_ms: i64,
+    pub schedule_type: Option<String>,
+    pub schedule_value: Option<String>,
+}
+
+#[derive(Default, Debug)]
+pub struct ApmFlushBatch {
+    pub rollups: Vec<ApmRollupDelta>,
+    pub sql_rollups: Vec<ApmSqlRollupDelta>,
+    pub traces: Vec<ApmTraceRecord>,
+    pub client_reports: Vec<ClientReportDelta>,
+    pub sessions: Vec<SessionRollupDelta>,
+    pub check_ins: Vec<CheckInRecord>,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct ApmFlushStats {
+    pub rollups_written: usize,
+    pub sql_rollups_written: usize,
+    pub traces_written: usize,
+    pub sessions_written: usize,
+    pub check_ins_written: usize,
+    #[serde(skip)]
+    pub alerts: Vec<IssueAlert>,
+}
+
+#[derive(Clone, Debug)]
+pub struct EndpointListQuery {
+    pub project_id: i64,
+    pub environment: Option<String>,
+    pub op_class: String,
+    pub since_ms: i64,
+    pub until_ms: i64,
+    pub sort: String,
+    pub limit: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct EndpointDetailQuery {
+    pub project_id: i64,
+    pub environment: Option<String>,
+    pub transaction_name: String,
+    pub since_ms: i64,
+    pub until_ms: i64,
+}
+
+impl Store {
+    pub fn projects(&self) -> Result<Vec<Project>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, slug, name, ingest_key, created_at FROM projects ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(Project {
+                id: r.get(0)?,
+                slug: r.get(1)?,
+                name: r.get(2)?,
+                ingest_key: r.get(3)?,
+                created_at: r.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn create_project(&mut self, slug: &str, name: &str) -> Result<Project> {
+        ensure!(
+            !slug.is_empty()
+                && slug.len() <= 64
+                && slug.bytes().all(|b| b.is_ascii_lowercase()
+                    || b.is_ascii_digit()
+                    || b == b'-'
+                    || b == b'_'),
+            "project slug must be 1..64 lowercase alphanumeric, '-' or '_' chars"
+        );
+        let display_name = if name.trim().is_empty() {
+            slug
+        } else {
+            name.trim()
+        };
+        let ingest_key = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_millis() as i64;
+        self.conn.execute(
+            "INSERT INTO projects (slug, name, ingest_key, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![slug, display_name, ingest_key, now],
+        )?;
+        let id = self.conn.last_insert_rowid();
+        Ok(Project {
+            id,
+            slug: slug.to_owned(),
+            name: display_name.to_owned(),
+            ingest_key,
+            created_at: now,
+        })
+    }
+
+    pub fn flush_apm_batch(&mut self, batch: &ApmFlushBatch) -> Result<ApmFlushStats> {
+        if batch.rollups.is_empty()
+            && batch.sql_rollups.is_empty()
+            && batch.traces.is_empty()
+            && batch.client_reports.is_empty()
+            && batch.sessions.is_empty()
+            && batch.check_ins.is_empty()
+        {
+            return Ok(ApmFlushStats::default());
+        }
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_millis() as i64;
+        let mut alerts = Vec::new();
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        {
+            let mut select_hist = tx.prepare_cached(
+                "SELECT histogram FROM apm_rollups_1m
+                 WHERE project_id=?1 AND environment=?2 AND transaction_name=?3 AND op=?4 AND bucket_minute=?5",
+            )?;
+            let mut upsert_rollup = tx.prepare_cached(
+                "INSERT INTO apm_rollups_1m (
+                    project_id, environment, transaction_name, op, platform, bucket_minute,
+                    count, error_count, n_plus_one_count,
+                    sum_duration_us, sum_db_us, sum_view_us, sum_cache_us, sum_http_us, sum_app_us,
+                    sum_allocations, histogram
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+                ON CONFLICT(project_id, environment, transaction_name, op, bucket_minute) DO UPDATE SET
+                    platform = CASE WHEN apm_rollups_1m.platform = 'unknown' THEN excluded.platform ELSE apm_rollups_1m.platform END,
+                    count = count + excluded.count,
+                    error_count = error_count + excluded.error_count,
+                    n_plus_one_count = n_plus_one_count + excluded.n_plus_one_count,
+                    sum_duration_us = sum_duration_us + excluded.sum_duration_us,
+                    sum_db_us = sum_db_us + excluded.sum_db_us,
+                    sum_view_us = sum_view_us + excluded.sum_view_us,
+                    sum_cache_us = sum_cache_us + excluded.sum_cache_us,
+                    sum_http_us = sum_http_us + excluded.sum_http_us,
+                    sum_app_us = sum_app_us + excluded.sum_app_us,
+                    sum_allocations = sum_allocations + excluded.sum_allocations,
+                    histogram = excluded.histogram",
+            )?;
+            for r in &batch.rollups {
+                let existing: Option<Vec<u8>> = select_hist
+                    .query_row(
+                        params![
+                            r.project_id,
+                            r.environment,
+                            r.transaction_name,
+                            r.op,
+                            r.bucket_minute
+                        ],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                let mut merged = r.histogram.clone();
+                if let Some(bytes) = existing.as_deref()
+                    && let Some(prev) = LatencyHistogram::from_bytes(bytes)
+                {
+                    merged.merge(&prev);
+                }
+                let hist_bytes = merged.to_bytes();
+                upsert_rollup.execute(params![
+                    r.project_id,
+                    r.environment,
+                    r.transaction_name,
+                    r.op,
+                    r.platform,
+                    r.bucket_minute,
+                    r.count as i64,
+                    r.error_count as i64,
+                    r.n_plus_one_count as i64,
+                    r.sum_duration_us as i64,
+                    r.sum_db_us as i64,
+                    r.sum_view_us as i64,
+                    r.sum_cache_us as i64,
+                    r.sum_http_us as i64,
+                    r.sum_app_us as i64,
+                    r.sum_allocations as i64,
+                    hist_bytes.as_slice(),
+                ])?;
+            }
+
+            let mut upsert_sql = tx.prepare_cached(
+                "INSERT INTO apm_sql_rollups_1m (
+                    project_id, environment, transaction_name, sql_fingerprint, bucket_minute,
+                    sample_sql, source_location, exec_count, tx_count, n_plus_one_tx_count, sum_duration_us
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                ON CONFLICT(project_id, environment, transaction_name, sql_fingerprint, bucket_minute) DO UPDATE SET
+                    exec_count = exec_count + excluded.exec_count,
+                    tx_count = tx_count + excluded.tx_count,
+                    n_plus_one_tx_count = n_plus_one_tx_count + excluded.n_plus_one_tx_count,
+                    sum_duration_us = sum_duration_us + excluded.sum_duration_us,
+                    source_location = COALESCE(apm_sql_rollups_1m.source_location, excluded.source_location)",
+            )?;
+            for s in &batch.sql_rollups {
+                upsert_sql.execute(params![
+                    s.project_id,
+                    s.environment,
+                    s.transaction_name,
+                    s.sql_fingerprint,
+                    s.bucket_minute,
+                    s.sample_sql,
+                    s.source_location,
+                    s.exec_count as i64,
+                    s.tx_count as i64,
+                    s.n_plus_one_tx_count as i64,
+                    s.sum_duration_us as i64,
+                ])?;
+                if s.n_plus_one_tx_count > 0 {
+                    let perf_id = blake3::hash(
+                        format!(
+                            "perf-n1-v1:{}:{}:{}",
+                            s.project_id, s.transaction_name, s.sql_fingerprint
+                        )
+                        .as_bytes(),
+                    )
+                    .to_hex()
+                    .to_string();
+                    let short_sql: String = s.sample_sql.chars().take(180).collect();
+                    let perf_title = format!("N+1 DB Query: {short_sql}");
+                    let matching_trace = batch
+                        .traces
+                        .iter()
+                        .find(|t| {
+                            t.project_id == s.project_id
+                                && t.transaction_name == s.transaction_name
+                                && t.has_n_plus_one
+                        })
+                        .or_else(|| {
+                            batch.traces.iter().find(|t| {
+                                t.project_id == s.project_id
+                                    && t.transaction_name == s.transaction_name
+                            })
+                        });
+                    let platform = batch
+                        .rollups
+                        .iter()
+                        .find(|r| {
+                            r.project_id == s.project_id && r.transaction_name == s.transaction_name
+                        })
+                        .map(|r| r.platform.as_str())
+                        .or_else(|| matching_trace.map(|t| t.platform.as_str()))
+                        .unwrap_or("unknown");
+                    let latest_ev = matching_trace.map(|t| t.event_id.as_str()).unwrap_or("");
+                    if let Some(alert) = upsert_issue_row(
+                        &tx,
+                        UpsertIssueParams {
+                            id: &perf_id,
+                            project_id: s.project_id,
+                            category: "performance",
+                            title: &perf_title,
+                            level: "warning",
+                            platform,
+                            culprit: Some(s.transaction_name.as_str()),
+                            delta_count: s.n_plus_one_tx_count as i64,
+                            seen_at: now_ms,
+                            latest_event_id: latest_ev,
+                        },
+                    )? {
+                        alerts.push(alert);
+                    }
+                }
+            }
+
+            let mut insert_trace = tx.prepare_cached(
+                "INSERT OR IGNORE INTO apm_traces (
+                    event_id, project_id, trace_id, transaction_name, environment, release_name,
+                    platform, op, status, timestamp_ms, duration_us, db_us, view_us, cache_us, http_us,
+                    app_us, span_count, has_n_plus_one, sample_reason, payload_zstd
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+            )?;
+            for t in &batch.traces {
+                insert_trace.execute(params![
+                    t.event_id,
+                    t.project_id,
+                    t.trace_id,
+                    t.transaction_name,
+                    t.environment,
+                    t.release_name,
+                    t.platform,
+                    t.op,
+                    t.status,
+                    t.timestamp_ms,
+                    t.duration_us as i64,
+                    t.db_us as i64,
+                    t.view_us as i64,
+                    t.cache_us as i64,
+                    t.http_us as i64,
+                    t.app_us as i64,
+                    i64::from(t.span_count),
+                    i64::from(t.has_n_plus_one),
+                    t.sample_reason,
+                    t.payload_zstd.as_slice(),
+                ])?;
+            }
+
+            let mut upsert_report = tx.prepare_cached(
+                "INSERT INTO client_reports_1m (project_id, bucket_minute, reason, category, quantity)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(project_id, bucket_minute, reason, category) DO UPDATE SET
+                    quantity = quantity + excluded.quantity",
+            )?;
+            for c in &batch.client_reports {
+                upsert_report.execute(params![
+                    c.project_id,
+                    c.bucket_minute,
+                    c.reason,
+                    c.category,
+                    c.quantity as i64,
+                ])?;
+            }
+
+            let mut upsert_session = tx.prepare_cached(
+                "INSERT INTO release_health_1m (
+                    project_id, environment, release_name, bucket_minute,
+                    total_sessions, errored_sessions, crashed_sessions, abnormal_sessions
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                ON CONFLICT(project_id, environment, release_name, bucket_minute) DO UPDATE SET
+                    total_sessions = total_sessions + excluded.total_sessions,
+                    errored_sessions = errored_sessions + excluded.errored_sessions,
+                    crashed_sessions = crashed_sessions + excluded.crashed_sessions,
+                    abnormal_sessions = abnormal_sessions + excluded.abnormal_sessions",
+            )?;
+            for s in &batch.sessions {
+                upsert_session.execute(params![
+                    s.project_id,
+                    s.environment,
+                    s.release_name,
+                    s.bucket_minute,
+                    s.total_sessions as i64,
+                    s.errored_sessions as i64,
+                    s.crashed_sessions as i64,
+                    s.abnormal_sessions as i64,
+                ])?;
+            }
+
+            let mut insert_checkin = tx.prepare_cached(
+                "INSERT OR REPLACE INTO cron_checkins (
+                    check_in_id, project_id, monitor_slug, environment, release_name,
+                    status, duration_ms, timestamp_ms
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            )?;
+            let mut upsert_monitor = tx.prepare_cached(
+                "INSERT INTO cron_monitors (
+                    project_id, monitor_slug, environment, schedule_type, schedule_value,
+                    last_status, last_checkin_ms, last_duration_ms, ok_count, error_count
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                ON CONFLICT(project_id, monitor_slug, environment) DO UPDATE SET
+                    schedule_type = COALESCE(excluded.schedule_type, cron_monitors.schedule_type),
+                    schedule_value = COALESCE(excluded.schedule_value, cron_monitors.schedule_value),
+                    last_status = CASE WHEN excluded.last_checkin_ms >= cron_monitors.last_checkin_ms THEN excluded.last_status ELSE cron_monitors.last_status END,
+                    last_checkin_ms = MAX(cron_monitors.last_checkin_ms, excluded.last_checkin_ms),
+                    last_duration_ms = CASE WHEN excluded.last_duration_ms IS NOT NULL THEN excluded.last_duration_ms ELSE cron_monitors.last_duration_ms END,
+                    ok_count = cron_monitors.ok_count + excluded.ok_count,
+                    error_count = cron_monitors.error_count + excluded.error_count",
+            )?;
+            for ci in &batch.check_ins {
+                insert_checkin.execute(params![
+                    ci.check_in_id,
+                    ci.project_id,
+                    ci.monitor_slug,
+                    ci.environment,
+                    ci.release_name,
+                    ci.status,
+                    ci.duration_ms,
+                    ci.timestamp_ms,
+                ])?;
+                let ok_delta = i64::from(ci.status == "ok");
+                let err_delta =
+                    i64::from(matches!(ci.status.as_str(), "error" | "missed" | "timeout"));
+                upsert_monitor.execute(params![
+                    ci.project_id,
+                    ci.monitor_slug,
+                    ci.environment,
+                    ci.schedule_type,
+                    ci.schedule_value,
+                    ci.status,
+                    ci.timestamp_ms,
+                    ci.duration_ms,
+                    ok_delta,
+                    err_delta,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(ApmFlushStats {
+            rollups_written: batch.rollups.len(),
+            sql_rollups_written: batch.sql_rollups.len(),
+            traces_written: batch.traces.len(),
+            sessions_written: batch.sessions.len(),
+            check_ins_written: batch.check_ins.len(),
+            alerts,
+        })
+    }
+
+    pub fn prune_apm(
+        &mut self,
+        trace_before_ms: i64,
+        rollup_before_minute: i64,
+        max_rows: usize,
+    ) -> Result<Value> {
+        let limit = max_rows.clamp(1, 50_000) as i64;
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let deleted_traces = tx.execute(
+            "DELETE FROM apm_traces WHERE rowid IN (SELECT rowid FROM apm_traces WHERE timestamp_ms < ?1 LIMIT ?2)",
+            params![trace_before_ms, limit],
+        )?;
+        let deleted_rollups = tx.execute(
+            "DELETE FROM apm_rollups_1m WHERE rowid IN (SELECT rowid FROM apm_rollups_1m WHERE bucket_minute < ?1 LIMIT ?2)",
+            params![rollup_before_minute, limit],
+        )?;
+        let deleted_sql = tx.execute(
+            "DELETE FROM apm_sql_rollups_1m WHERE rowid IN (SELECT rowid FROM apm_sql_rollups_1m WHERE bucket_minute < ?1 LIMIT ?2)",
+            params![rollup_before_minute, limit],
+        )?;
+        let deleted_sessions = tx.execute(
+            "DELETE FROM release_health_1m WHERE rowid IN (SELECT rowid FROM release_health_1m WHERE bucket_minute < ?1 LIMIT ?2)",
+            params![rollup_before_minute, limit],
+        )?;
+        let deleted_checkins = tx.execute(
+            "DELETE FROM cron_checkins WHERE rowid IN (SELECT rowid FROM cron_checkins WHERE timestamp_ms < ?1 LIMIT ?2)",
+            params![trace_before_ms, limit],
+        )?;
+        tx.commit()?;
+        Ok(json!({
+            "deleted_traces": deleted_traces,
+            "deleted_rollups": deleted_rollups,
+            "deleted_sql_rollups": deleted_sql,
+            "deleted_sessions": deleted_sessions,
+            "deleted_checkins": deleted_checkins,
+        }))
+    }
+
+    pub fn apm_endpoints(&self, q: &EndpointListQuery) -> Result<Value> {
+        let since_min = q.since_ms.div_euclid(60_000);
+        let until_min = q.until_ms.div_euclid(60_000);
+        let window_minutes = ((until_min - since_min + 1).max(1)) as f64;
+        let limit = q.limit.clamp(1, 100);
+
+        let mut stmt = self.conn.prepare(
+            "SELECT transaction_name, op, platform, count, error_count, n_plus_one_count,
+                    sum_duration_us, sum_db_us, sum_view_us, sum_cache_us, sum_http_us, sum_app_us,
+                    sum_allocations, histogram
+             FROM apm_rollups_1m
+             WHERE project_id = ?1 AND bucket_minute >= ?2 AND bucket_minute <= ?3
+               AND (?4 IS NULL OR environment = ?4)",
+        )?;
+        let env_param = q.environment.as_deref();
+        let mut rows = stmt.query(params![q.project_id, since_min, until_min, env_param])?;
+
+        #[derive(Default)]
+        struct Agg {
+            platform: String,
+            count: u64,
+            error_count: u64,
+            n_plus_one_count: u64,
+            sum_duration_us: u64,
+            sum_db_us: u64,
+            sum_view_us: u64,
+            sum_cache_us: u64,
+            sum_http_us: u64,
+            sum_app_us: u64,
+            sum_allocations: u64,
+            hist: LatencyHistogram,
+        }
+
+        let mut grouped: HashMap<(String, String), Agg> = HashMap::new();
+        let mut grand_total_us: u64 = 0;
+
+        while let Some(row) = rows.next()? {
+            let tx_name: String = row.get(0)?;
+            let op: String = row.get(1)?;
+            if !matches_op_class(&op, &q.op_class) {
+                continue;
+            }
+            let platform: String = row.get(2)?;
+            let count = row.get::<_, i64>(3)?.max(0) as u64;
+            let error_count = row.get::<_, i64>(4)?.max(0) as u64;
+            let n_plus_one_count = row.get::<_, i64>(5)?.max(0) as u64;
+            let sum_duration_us = row.get::<_, i64>(6)?.max(0) as u64;
+            let sum_db_us = row.get::<_, i64>(7)?.max(0) as u64;
+            let sum_view_us = row.get::<_, i64>(8)?.max(0) as u64;
+            let sum_cache_us = row.get::<_, i64>(9)?.max(0) as u64;
+            let sum_http_us = row.get::<_, i64>(10)?.max(0) as u64;
+            let sum_app_us = row.get::<_, i64>(11)?.max(0) as u64;
+            let sum_allocations = row.get::<_, i64>(12)?.max(0) as u64;
+            let hist_blob: Vec<u8> = row.get(13)?;
+
+            grand_total_us = grand_total_us.saturating_add(sum_duration_us);
+            let entry = grouped.entry((tx_name, op)).or_default();
+            if entry.platform.is_empty() || (entry.platform == "unknown" && platform != "unknown") {
+                entry.platform = platform;
+            }
+            entry.count = entry.count.saturating_add(count);
+            entry.error_count = entry.error_count.saturating_add(error_count);
+            entry.n_plus_one_count = entry.n_plus_one_count.saturating_add(n_plus_one_count);
+            entry.sum_duration_us = entry.sum_duration_us.saturating_add(sum_duration_us);
+            entry.sum_db_us = entry.sum_db_us.saturating_add(sum_db_us);
+            entry.sum_view_us = entry.sum_view_us.saturating_add(sum_view_us);
+            entry.sum_cache_us = entry.sum_cache_us.saturating_add(sum_cache_us);
+            entry.sum_http_us = entry.sum_http_us.saturating_add(sum_http_us);
+            entry.sum_app_us = entry.sum_app_us.saturating_add(sum_app_us);
+            entry.sum_allocations = entry.sum_allocations.saturating_add(sum_allocations);
+            if let Some(h) = LatencyHistogram::from_bytes(&hist_blob) {
+                entry.hist.merge(&h);
+            }
+        }
+
+        let mut total_count: u64 = 0;
+        let mut items: Vec<(f64, Value)> = grouped
+            .into_iter()
+            .map(|((tx_name, op), agg)| {
+                total_count = total_count.saturating_add(agg.count);
+                let cnt = agg.count.max(1) as f64;
+                let rpm = round2(agg.count as f64 / window_minutes);
+                let p50_ms = agg.hist.quantile_ms(0.50);
+                let p95_ms = agg.hist.quantile_ms(0.95);
+                let p99_ms = agg.hist.quantile_ms(0.99);
+                let mean_ms = round2((agg.sum_duration_us as f64 / cnt) / 1000.0);
+                let user_misery = round4(agg.hist.user_misery(1_200_000));
+                let apdex = round4(agg.hist.apdex(300_000));
+                let impact_score =
+                    round2(rpm * p50_ms * (1.0 + (p95_ms / p50_ms.max(1.0)).max(1.0).ln()));
+                let total_time_pct = if grand_total_us > 0 {
+                    round2((agg.sum_duration_us as f64 / grand_total_us as f64) * 100.0)
+                } else {
+                    0.0
+                };
+                let error_rate = round4(agg.error_count as f64 / cnt);
+                let n_plus_one_rate = round4(agg.n_plus_one_count as f64 / cnt);
+                let sort_key = match q.sort.as_str() {
+                    "rpm" | "count" => agg.count as f64,
+                    "p95" => p95_ms,
+                    "p99" => p99_ms,
+                    "errors" => agg.error_count as f64,
+                    "misery" | "user_misery" => user_misery,
+                    _ => impact_score,
+                };
+                let obj = json!({
+                    "transaction": tx_name,
+                    "op": op,
+                    "platform": agg.platform,
+                    "count": agg.count,
+                    "rpm": rpm,
+                    "error_count": agg.error_count,
+                    "error_rate": error_rate,
+                    "n_plus_one_count": agg.n_plus_one_count,
+                    "n_plus_one_rate": n_plus_one_rate,
+                    "p50_ms": p50_ms,
+                    "p95_ms": p95_ms,
+                    "p99_ms": p99_ms,
+                    "mean_ms": mean_ms,
+                    "impact_score": impact_score,
+                    "user_misery": user_misery,
+                    "apdex": apdex,
+                    "total_time_pct": total_time_pct,
+                    "avg_allocations": (agg.sum_allocations as f64 / cnt).round() as u64,
+                    "breakdown_ms": {
+                        "db": round2((agg.sum_db_us as f64 / cnt) / 1000.0),
+                        "view": round2((agg.sum_view_us as f64 / cnt) / 1000.0),
+                        "cache": round2((agg.sum_cache_us as f64 / cnt) / 1000.0),
+                        "http": round2((agg.sum_http_us as f64 / cnt) / 1000.0),
+                        "app": round2((agg.sum_app_us as f64 / cnt) / 1000.0),
+                    }
+                });
+                (sort_key, obj)
+            })
+            .collect();
+
+        items.sort_by(|a, b| b.0.total_cmp(&a.0));
+        items.truncate(limit);
+        let items: Vec<Value> = items.into_iter().map(|(_, v)| v).collect();
+
+        Ok(json!({
+            "project_id": q.project_id,
+            "since_ms": q.since_ms,
+            "until_ms": q.until_ms,
+            "total_count": total_count,
+            "items": items,
+        }))
+    }
+
+    pub fn apm_endpoint_detail(&self, q: &EndpointDetailQuery) -> Result<Option<Value>> {
+        let since_min = q.since_ms.div_euclid(60_000);
+        let until_min = q.until_ms.div_euclid(60_000);
+        let window_minutes = ((until_min - since_min + 1).max(1)) as f64;
+        let env_param = q.environment.as_deref();
+
+        let mut stmt = self.conn.prepare(
+            "SELECT bucket_minute, op, platform, count, error_count, n_plus_one_count,
+                    sum_duration_us, sum_db_us, sum_view_us, sum_cache_us, sum_http_us, sum_app_us,
+                    sum_allocations, histogram
+             FROM apm_rollups_1m
+             WHERE project_id = ?1 AND transaction_name = ?2
+               AND bucket_minute >= ?3 AND bucket_minute <= ?4
+               AND (?5 IS NULL OR environment = ?5)
+             ORDER BY bucket_minute ASC",
+        )?;
+        let mut rows = stmt.query(params![
+            q.project_id,
+            q.transaction_name,
+            since_min,
+            until_min,
+            env_param
+        ])?;
+
+        let mut count = 0u64;
+        let mut error_count = 0u64;
+        let mut n_plus_one_count = 0u64;
+        let mut sum_duration_us = 0u64;
+        let mut sum_db_us = 0u64;
+        let mut sum_view_us = 0u64;
+        let mut sum_cache_us = 0u64;
+        let mut sum_http_us = 0u64;
+        let mut sum_app_us = 0u64;
+        let mut sum_allocations = 0u64;
+        let mut op = String::from("http.server");
+        let mut platform = String::from("unknown");
+        let mut total_hist = LatencyHistogram::default();
+
+        #[derive(Default)]
+        struct MinuteBucket {
+            count: u64,
+            error_count: u64,
+            sum_duration_us: u64,
+            sum_db_us: u64,
+            sum_view_us: u64,
+            sum_cache_us: u64,
+            sum_http_us: u64,
+            sum_app_us: u64,
+            hist: LatencyHistogram,
+        }
+        let mut series: BTreeMap<i64, MinuteBucket> = BTreeMap::new();
+
+        while let Some(row) = rows.next()? {
+            let minute: i64 = row.get(0)?;
+            op = row.get(1)?;
+            let row_platform: String = row.get(2)?;
+            if platform == "unknown" && row_platform != "unknown" {
+                platform = row_platform;
+            }
+            let c = row.get::<_, i64>(3)?.max(0) as u64;
+            let err = row.get::<_, i64>(4)?.max(0) as u64;
+            let n1 = row.get::<_, i64>(5)?.max(0) as u64;
+            let dur = row.get::<_, i64>(6)?.max(0) as u64;
+            let db = row.get::<_, i64>(7)?.max(0) as u64;
+            let view = row.get::<_, i64>(8)?.max(0) as u64;
+            let cache = row.get::<_, i64>(9)?.max(0) as u64;
+            let http = row.get::<_, i64>(10)?.max(0) as u64;
+            let app = row.get::<_, i64>(11)?.max(0) as u64;
+            let allocs = row.get::<_, i64>(12)?.max(0) as u64;
+            let hist_blob: Vec<u8> = row.get(13)?;
+
+            count += c;
+            error_count += err;
+            n_plus_one_count += n1;
+            sum_duration_us += dur;
+            sum_db_us += db;
+            sum_view_us += view;
+            sum_cache_us += cache;
+            sum_http_us += http;
+            sum_app_us += app;
+            sum_allocations += allocs;
+
+            let m = series.entry(minute).or_default();
+            m.count += c;
+            m.error_count += err;
+            m.sum_duration_us += dur;
+            m.sum_db_us += db;
+            m.sum_view_us += view;
+            m.sum_cache_us += cache;
+            m.sum_http_us += http;
+            m.sum_app_us += app;
+            if let Some(h) = LatencyHistogram::from_bytes(&hist_blob) {
+                total_hist.merge(&h);
+                m.hist.merge(&h);
+            }
+        }
+
+        if count == 0 {
+            return Ok(None);
+        }
+
+        let timeseries: Vec<Value> = series
+            .into_iter()
+            .map(|(minute, m)| {
+                let d = m.count.max(1) as f64;
+                json!({
+                    "timestamp_ms": minute * 60_000,
+                    "count": m.count,
+                    "error_count": m.error_count,
+                    "p50_ms": m.hist.quantile_ms(0.50),
+                    "p95_ms": m.hist.quantile_ms(0.95),
+                    "mean_ms": round2((m.sum_duration_us as f64 / d) / 1000.0),
+                    "breakdown_ms": {
+                        "db": round2((m.sum_db_us as f64 / d) / 1000.0),
+                        "view": round2((m.sum_view_us as f64 / d) / 1000.0),
+                        "cache": round2((m.sum_cache_us as f64 / d) / 1000.0),
+                        "http": round2((m.sum_http_us as f64 / d) / 1000.0),
+                        "app": round2((m.sum_app_us as f64 / d) / 1000.0),
+                    }
+                })
+            })
+            .collect();
+
+        let mut sql_stmt = self.conn.prepare(
+            "SELECT sql_fingerprint, sample_sql, MAX(source_location),
+                    SUM(exec_count), SUM(tx_count), SUM(n_plus_one_tx_count), SUM(sum_duration_us)
+             FROM apm_sql_rollups_1m
+             WHERE project_id = ?1 AND transaction_name = ?2
+               AND bucket_minute >= ?3 AND bucket_minute <= ?4
+               AND (?5 IS NULL OR environment = ?5)
+             GROUP BY sql_fingerprint
+             ORDER BY SUM(sum_duration_us) DESC
+             LIMIT 30",
+        )?;
+        let sql_queries = sql_stmt
+            .query_map(
+                params![
+                    q.project_id,
+                    q.transaction_name,
+                    since_min,
+                    until_min,
+                    env_param
+                ],
+                |r| {
+                    let exec_count = r.get::<_, i64>(3)?.max(0) as u64;
+                    let tx_count = r.get::<_, i64>(4)?.max(1) as u64;
+                    let n1_tx = r.get::<_, i64>(5)?.max(0) as u64;
+                    let dur_us = r.get::<_, i64>(6)?.max(0) as u64;
+                    Ok(json!({
+                        "sql_fingerprint": r.get::<_, String>(0)?,
+                        "sample_sql": r.get::<_, String>(1)?,
+                        "source_location": r.get::<_, Option<String>>(2)?,
+                        "exec_count": exec_count,
+                        "tx_count": tx_count,
+                        "avg_calls_per_tx": round2(exec_count as f64 / tx_count as f64),
+                        "n_plus_one_tx_count": n1_tx,
+                        "is_n_plus_one": n1_tx > 0,
+                        "total_ms": round2(dur_us as f64 / 1000.0),
+                        "avg_ms": round2((dur_us as f64 / exec_count.max(1) as f64) / 1000.0),
+                    }))
+                },
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        let mut trace_stmt = self.conn.prepare(
+            "SELECT event_id, trace_id, status, timestamp_ms, duration_us, db_us, view_us,
+                    cache_us, http_us, app_us, span_count, has_n_plus_one, sample_reason, release_name, platform
+             FROM apm_traces
+             WHERE project_id = ?1 AND transaction_name = ?2
+               AND timestamp_ms >= ?3 AND timestamp_ms <= ?4
+               AND (?5 IS NULL OR environment = ?5)
+             ORDER BY timestamp_ms DESC
+             LIMIT 20",
+        )?;
+        let traces = trace_stmt
+            .query_map(
+                params![
+                    q.project_id,
+                    q.transaction_name,
+                    q.since_ms,
+                    q.until_ms,
+                    env_param
+                ],
+                |r| {
+                    Ok(json!({
+                        "event_id": r.get::<_, String>(0)?,
+                        "trace_id": r.get::<_, Option<String>>(1)?,
+                        "status": r.get::<_, String>(2)?,
+                        "timestamp_ms": r.get::<_, i64>(3)?,
+                        "duration_ms": round2(r.get::<_, i64>(4)? as f64 / 1000.0),
+                        "db_ms": round2(r.get::<_, i64>(5)? as f64 / 1000.0),
+                        "view_ms": round2(r.get::<_, i64>(6)? as f64 / 1000.0),
+                        "cache_ms": round2(r.get::<_, i64>(7)? as f64 / 1000.0),
+                        "http_ms": round2(r.get::<_, i64>(8)? as f64 / 1000.0),
+                        "app_ms": round2(r.get::<_, i64>(9)? as f64 / 1000.0),
+                        "span_count": r.get::<_, i64>(10)?,
+                        "has_n_plus_one": r.get::<_, i64>(11)? != 0,
+                        "sample_reason": r.get::<_, String>(12)?,
+                        "release": r.get::<_, Option<String>>(13)?,
+                        "platform": r.get::<_, String>(14)?,
+                    }))
+                },
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        let cnt = count.max(1) as f64;
+        let rpm = round2(count as f64 / window_minutes);
+        let p50_ms = total_hist.quantile_ms(0.50);
+        let p95_ms = total_hist.quantile_ms(0.95);
+        let p99_ms = total_hist.quantile_ms(0.99);
+        let user_misery = round4(total_hist.user_misery(1_200_000));
+        let apdex = round4(total_hist.apdex(300_000));
+
+        Ok(Some(json!({
+            "project_id": q.project_id,
+            "transaction": q.transaction_name,
+            "op": op,
+            "platform": platform,
+            "count": count,
+            "rpm": rpm,
+            "error_count": error_count,
+            "n_plus_one_count": n_plus_one_count,
+            "p50_ms": p50_ms,
+            "p95_ms": p95_ms,
+            "p99_ms": p99_ms,
+            "mean_ms": round2((sum_duration_us as f64 / cnt) / 1000.0),
+            "user_misery": user_misery,
+            "apdex": apdex,
+            "avg_allocations": (sum_allocations as f64 / cnt).round() as u64,
+            "breakdown_ms": {
+                "db": round2((sum_db_us as f64 / cnt) / 1000.0),
+                "view": round2((sum_view_us as f64 / cnt) / 1000.0),
+                "cache": round2((sum_cache_us as f64 / cnt) / 1000.0),
+                "http": round2((sum_http_us as f64 / cnt) / 1000.0),
+                "app": round2((sum_app_us as f64 / cnt) / 1000.0),
+            },
+            "histogram": total_hist.distribution(),
+            "timeseries": timeseries,
+            "sql_queries": sql_queries,
+            "traces": traces,
+        })))
+    }
+
+    pub fn apm_n_plus_one(
+        &self,
+        project_id: i64,
+        environment: Option<&str>,
+        since_ms: i64,
+        until_ms: i64,
+        limit: usize,
+    ) -> Result<Value> {
+        let since_min = since_ms.div_euclid(60_000);
+        let until_min = until_ms.div_euclid(60_000);
+        let limit = limit.clamp(1, 100);
+        let mut stmt = self.conn.prepare(
+            "SELECT transaction_name, sql_fingerprint, sample_sql, MAX(source_location),
+                    SUM(exec_count), SUM(tx_count), SUM(n_plus_one_tx_count), SUM(sum_duration_us)
+             FROM apm_sql_rollups_1m
+             WHERE project_id = ?1 AND bucket_minute >= ?2 AND bucket_minute <= ?3
+               AND (?4 IS NULL OR environment = ?4)
+             GROUP BY transaction_name, sql_fingerprint
+             HAVING SUM(n_plus_one_tx_count) > 0
+             ORDER BY SUM(sum_duration_us) DESC
+             LIMIT ?5",
+        )?;
+        let items = stmt
+            .query_map(
+                params![project_id, since_min, until_min, environment, limit as i64],
+                |r| {
+                    let exec_count = r.get::<_, i64>(4)?.max(0) as u64;
+                    let tx_count = r.get::<_, i64>(5)?.max(1) as u64;
+                    let n1_tx = r.get::<_, i64>(6)?.max(0) as u64;
+                    let dur_us = r.get::<_, i64>(7)?.max(0) as u64;
+                    Ok(json!({
+                        "transaction": r.get::<_, String>(0)?,
+                        "sql_fingerprint": r.get::<_, String>(1)?,
+                        "sample_sql": r.get::<_, String>(2)?,
+                        "source_location": r.get::<_, Option<String>>(3)?,
+                        "exec_count": exec_count,
+                        "tx_count": tx_count,
+                        "avg_calls_per_tx": round2(exec_count as f64 / tx_count as f64),
+                        "n_plus_one_tx_count": n1_tx,
+                        "total_ms": round2(dur_us as f64 / 1000.0),
+                    }))
+                },
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        Ok(json!({
+            "project_id": project_id,
+            "since_ms": since_ms,
+            "until_ms": until_ms,
+            "items": items,
+        }))
+    }
+
+    pub fn apm_trace(&self, id: &str) -> Result<Option<Value>> {
+        let row: Option<ApmTraceRecord> = self
+            .conn
+            .query_row(
+                "SELECT event_id, project_id, trace_id, transaction_name, environment, release_name,
+                        platform, op, status, timestamp_ms, duration_us, db_us, view_us, cache_us, http_us,
+                        app_us, span_count, has_n_plus_one, sample_reason, payload_zstd
+                 FROM apm_traces
+                 WHERE event_id = ?1 OR trace_id = ?1
+                 ORDER BY timestamp_ms DESC
+                 LIMIT 1",
+                [id],
+                |r| {
+                    Ok(ApmTraceRecord {
+                        event_id: r.get(0)?,
+                        project_id: r.get(1)?,
+                        trace_id: r.get(2)?,
+                        transaction_name: r.get(3)?,
+                        environment: r.get(4)?,
+                        release_name: r.get(5)?,
+                        platform: r.get(6)?,
+                        op: r.get(7)?,
+                        status: r.get(8)?,
+                        timestamp_ms: r.get(9)?,
+                        duration_us: r.get::<_, i64>(10)?.max(0) as u64,
+                        db_us: r.get::<_, i64>(11)?.max(0) as u64,
+                        view_us: r.get::<_, i64>(12)?.max(0) as u64,
+                        cache_us: r.get::<_, i64>(13)?.max(0) as u64,
+                        http_us: r.get::<_, i64>(14)?.max(0) as u64,
+                        app_us: r.get::<_, i64>(15)?.max(0) as u64,
+                        span_count: r.get::<_, i64>(16)?.max(0) as u32,
+                        has_n_plus_one: r.get::<_, i64>(17)? != 0,
+                        sample_reason: r.get(18)?,
+                        payload_zstd: r.get(19)?,
+                    })
+                },
+            )
+            .optional()?;
+
+        let Some(trace) = row else {
+            return Ok(None);
+        };
+
+        let mut decoder = zstd::stream::read::Decoder::new(trace.payload_zstd.as_slice())
+            .context("init zstd decoder")?;
+        let mut raw_bytes = Vec::new();
+        decoder
+            .by_ref()
+            .take((oxi_ingest::MAX_TRANSACTION + 1) as u64)
+            .read_to_end(&mut raw_bytes)?;
+        ensure!(
+            raw_bytes.len() <= oxi_ingest::MAX_TRANSACTION,
+            "stored trace exceeds max transaction size"
+        );
+        let payload: Value = serde_json::from_slice(&raw_bytes)?;
+
+        let linked_errors = if let Some(tid) = trace.trace_id.as_deref() {
+            let mut err_stmt = self.conn.prepare(
+                "SELECT e.id, e.issue_id, i.title, e.received_at
+                 FROM events e
+                 JOIN issues i ON i.id = e.issue_id
+                 WHERE e.trace_id = ?1
+                 ORDER BY e.received_at DESC
+                 LIMIT 20",
+            )?;
+            err_stmt
+                .query_map([tid], |r| {
+                    Ok(json!({
+                        "event_id": r.get::<_, String>(0)?,
+                        "issue_id": r.get::<_, String>(1)?,
+                        "title": r.get::<_, String>(2)?,
+                        "received_at": r.get::<_, i64>(3)?,
+                    }))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        } else {
+            Vec::new()
+        };
+
+        Ok(Some(json!({
+            "event_id": trace.event_id,
+            "project_id": trace.project_id,
+            "trace_id": trace.trace_id,
+            "transaction": trace.transaction_name,
+            "environment": trace.environment,
+            "release": trace.release_name,
+            "platform": trace.platform,
+            "op": trace.op,
+            "status": trace.status,
+            "timestamp_ms": trace.timestamp_ms,
+            "duration_ms": round2(trace.duration_us as f64 / 1000.0),
+            "breakdown_ms": {
+                "db": round2(trace.db_us as f64 / 1000.0),
+                "view": round2(trace.view_us as f64 / 1000.0),
+                "cache": round2(trace.cache_us as f64 / 1000.0),
+                "http": round2(trace.http_us as f64 / 1000.0),
+                "app": round2(trace.app_us as f64 / 1000.0),
+            },
+            "span_count": trace.span_count,
+            "has_n_plus_one": trace.has_n_plus_one,
+            "sample_reason": trace.sample_reason,
+            "linked_errors": linked_errors,
+            "payload": payload,
+        })))
+    }
+
+    pub fn release_health(
+        &self,
+        project_id: i64,
+        environment: Option<&str>,
+        since_ms: i64,
+        until_ms: i64,
+        limit: usize,
+    ) -> Result<Value> {
+        let since_min = since_ms.div_euclid(60_000);
+        let until_min = until_ms.div_euclid(60_000);
+        let limit = limit.clamp(1, 100) as i64;
+        let mut stmt = self.conn.prepare(
+            "SELECT release_name, environment,
+                    SUM(total_sessions), SUM(errored_sessions), SUM(crashed_sessions), SUM(abnormal_sessions)
+             FROM release_health_1m
+             WHERE project_id = ?1 AND bucket_minute >= ?2 AND bucket_minute <= ?3
+               AND (?4 IS NULL OR environment = ?4)
+             GROUP BY release_name, environment
+             ORDER BY SUM(total_sessions) DESC
+             LIMIT ?5",
+        )?;
+        let items = stmt
+            .query_map(
+                params![project_id, since_min, until_min, environment, limit],
+                |r| {
+                    let total = r.get::<_, i64>(2)?.max(0) as u64;
+                    let errored = r.get::<_, i64>(3)?.max(0) as u64;
+                    let crashed = r.get::<_, i64>(4)?.max(0) as u64;
+                    let abnormal = r.get::<_, i64>(5)?.max(0) as u64;
+                    let crash_free_rate = if total > 0 {
+                        round4((total.saturating_sub(crashed) as f64) / (total as f64))
+                    } else {
+                        1.0
+                    };
+                    Ok(json!({
+                        "release": r.get::<_, String>(0)?,
+                        "environment": r.get::<_, String>(1)?,
+                        "total_sessions": total,
+                        "errored_sessions": errored,
+                        "crashed_sessions": crashed,
+                        "abnormal_sessions": abnormal,
+                        "crash_free_rate": crash_free_rate,
+                    }))
+                },
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(json!({
+            "project_id": project_id,
+            "since_ms": since_ms,
+            "until_ms": until_ms,
+            "items": items,
+        }))
+    }
+
+    pub fn cron_monitors(
+        &self,
+        project_id: i64,
+        environment: Option<&str>,
+        limit: usize,
+    ) -> Result<Value> {
+        let limit = limit.clamp(1, 100) as i64;
+        let mut stmt = self.conn.prepare(
+            "SELECT monitor_slug, environment, schedule_type, schedule_value,
+                    last_status, last_checkin_ms, last_duration_ms, ok_count, error_count
+             FROM cron_monitors
+             WHERE project_id = ?1 AND (?2 IS NULL OR environment = ?2)
+             ORDER BY last_checkin_ms DESC
+             LIMIT ?3",
+        )?;
+        let items = stmt
+            .query_map(params![project_id, environment, limit], |r| {
+                Ok(json!({
+                    "monitor_slug": r.get::<_, String>(0)?,
+                    "environment": r.get::<_, String>(1)?,
+                    "schedule_type": r.get::<_, Option<String>>(2)?,
+                    "schedule_value": r.get::<_, Option<String>>(3)?,
+                    "last_status": r.get::<_, String>(4)?,
+                    "last_checkin_ms": r.get::<_, i64>(5)?,
+                    "last_duration_ms": r.get::<_, Option<f64>>(6)?,
+                    "ok_count": r.get::<_, i64>(7)?,
+                    "error_count": r.get::<_, i64>(8)?,
+                }))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(json!({
+            "project_id": project_id,
+            "items": items,
+        }))
+    }
+}
+
+fn matches_op_class(op: &str, op_class: &str) -> bool {
+    match op_class {
+        "web" => op.starts_with("http.server") || op == "default" || op.starts_with("rpc.server"),
+        "browser" => op == "pageload" || op == "navigation" || op.starts_with("ui.action"),
+        "job" => {
+            op.starts_with("queue")
+                || op.contains("active_job")
+                || op.contains("sidekiq")
+                || op.starts_with("job")
+                || op.starts_with("messaging.process")
+                || op.starts_with("faas")
+        }
+        _ => true,
+    }
+}
+
+fn round2(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+fn round4(v: f64) -> f64 {
+    (v * 10000.0).round() / 10000.0
+}

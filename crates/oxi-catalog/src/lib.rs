@@ -1,5 +1,9 @@
-//! SQLite POC store. One project, durable atomic batches and idempotent event IDs.
-use anyhow::{Context, Result, bail};
+//! SQLite POC store. Durable atomic error batches, multi-project registry,
+//! unified error+performance issues with regression detection, release health,
+//! cron monitors, and schema-v4 APM rollups + Zstd exemplar traces.
+pub mod apm;
+
+use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -79,6 +83,68 @@ pub struct IngestResult {
 #[derive(Debug)]
 pub struct QueueFull;
 
+#[derive(Clone, Debug, Serialize)]
+pub struct IssueAlert {
+    pub kind: &'static str,
+    pub issue: Value,
+}
+
+#[derive(Clone, Debug)]
+pub struct IssueListQuery {
+    pub project_id: Option<i64>,
+    pub status: Option<String>,
+    pub category: Option<String>,
+    pub limit: usize,
+    pub offset: usize,
+}
+
+pub(crate) struct UpsertIssueParams<'a> {
+    pub id: &'a str,
+    pub project_id: i64,
+    pub category: &'a str,
+    pub title: &'a str,
+    pub level: &'a str,
+    pub platform: &'a str,
+    pub culprit: Option<&'a str>,
+    pub delta_count: i64,
+    pub seen_at: i64,
+    pub latest_event_id: &'a str,
+}
+
+fn has_column(tx: &rusqlite::Transaction<'_>, table: &str, column: &str) -> Result<bool> {
+    let mut info = tx.prepare(&format!("PRAGMA table_info({table})"))?;
+    let cols = info
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(cols.iter().any(|c| c == column))
+}
+
+fn ensure_column(
+    tx: &rusqlite::Transaction<'_>,
+    table: &str,
+    column: &str,
+    decl: &str,
+) -> Result<()> {
+    if !has_column(tx, table, column)? {
+        tx.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl};"))?;
+    }
+    Ok(())
+}
+
+fn rename_column_if_exists(
+    tx: &rusqlite::Transaction<'_>,
+    table: &str,
+    old_col: &str,
+    new_col: &str,
+) -> Result<()> {
+    if has_column(tx, table, old_col)? && !has_column(tx, table, new_col)? {
+        tx.execute_batch(&format!(
+            "ALTER TABLE {table} RENAME COLUMN {old_col} TO {new_col};"
+        ))?;
+    }
+    Ok(())
+}
+
 impl Store {
     pub fn open(dir: &Path) -> Result<Self> {
         let mut builder = std::fs::DirBuilder::new();
@@ -102,25 +168,176 @@ impl Store {
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA cache_size=-4096;")?;
         let version: u32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if version > 2 {
+        if version > 4 {
             bail!("database schema is newer than this binary");
         }
         let tx = conn.transaction()?;
         tx.execute_batch("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS issues (
                 id TEXT PRIMARY KEY, title TEXT NOT NULL, count INTEGER NOT NULL,
-                first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL, latest_event_id TEXT NOT NULL);
+                first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL, latest_event_id TEXT NOT NULL,
+                project_id INTEGER NOT NULL DEFAULT 1,
+                category TEXT NOT NULL DEFAULT 'error',
+                status TEXT NOT NULL DEFAULT 'unresolved',
+                level TEXT NOT NULL DEFAULT 'error',
+                platform TEXT NOT NULL DEFAULT 'unknown',
+                culprit TEXT,
+                regression_count INTEGER NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS events (
                 id TEXT PRIMARY KEY, issue_id TEXT NOT NULL REFERENCES issues(id),
-                received_at INTEGER NOT NULL, payload TEXT NOT NULL);
+                received_at INTEGER NOT NULL, payload TEXT NOT NULL, trace_id TEXT,
+                project_id INTEGER NOT NULL DEFAULT 1);
             CREATE INDEX IF NOT EXISTS issues_recent ON issues(last_seen DESC, id DESC);
             CREATE INDEX IF NOT EXISTS events_issue ON events(issue_id, received_at DESC);
-            CREATE TABLE IF NOT EXISTS inbox (id TEXT PRIMARY KEY, received_at INTEGER NOT NULL, payload TEXT NOT NULL, bytes INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS inbox (
+                id TEXT PRIMARY KEY, received_at INTEGER NOT NULL, payload TEXT NOT NULL,
+                bytes INTEGER NOT NULL, project_id INTEGER NOT NULL DEFAULT 1);
             CREATE TABLE IF NOT EXISTS inbox_size (singleton INTEGER PRIMARY KEY CHECK(singleton=1), events INTEGER NOT NULL, bytes INTEGER NOT NULL);
             INSERT OR IGNORE INTO inbox_size VALUES (1, 0, 0);
             CREATE TRIGGER IF NOT EXISTS inbox_insert AFTER INSERT ON inbox BEGIN UPDATE inbox_size SET events=events+1,bytes=bytes+NEW.bytes WHERE singleton=1; END;
             CREATE TRIGGER IF NOT EXISTS inbox_delete AFTER DELETE ON inbox BEGIN UPDATE inbox_size SET events=events-1,bytes=bytes-OLD.bytes WHERE singleton=1; END;
-            PRAGMA user_version=2;")?;
+            CREATE TABLE IF NOT EXISTS projects (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                slug TEXT NOT NULL UNIQUE,
+                name TEXT NOT NULL,
+                ingest_key TEXT NOT NULL UNIQUE,
+                created_at INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS apm_rollups_1m (
+                project_id INTEGER NOT NULL,
+                environment TEXT NOT NULL,
+                transaction_name TEXT NOT NULL,
+                op TEXT NOT NULL,
+                platform TEXT NOT NULL DEFAULT 'unknown',
+                bucket_minute INTEGER NOT NULL,
+                count INTEGER NOT NULL,
+                error_count INTEGER NOT NULL,
+                n_plus_one_count INTEGER NOT NULL,
+                sum_duration_us INTEGER NOT NULL,
+                sum_db_us INTEGER NOT NULL,
+                sum_view_us INTEGER NOT NULL,
+                sum_cache_us INTEGER NOT NULL,
+                sum_http_us INTEGER NOT NULL,
+                sum_app_us INTEGER NOT NULL,
+                sum_allocations INTEGER NOT NULL,
+                histogram BLOB NOT NULL,
+                PRIMARY KEY(project_id, environment, transaction_name, op, bucket_minute));
+            CREATE INDEX IF NOT EXISTS apm_rollups_time ON apm_rollups_1m(project_id, bucket_minute DESC);
+            CREATE TABLE IF NOT EXISTS apm_sql_rollups_1m (
+                project_id INTEGER NOT NULL,
+                environment TEXT NOT NULL,
+                transaction_name TEXT NOT NULL,
+                sql_fingerprint TEXT NOT NULL,
+                bucket_minute INTEGER NOT NULL,
+                sample_sql TEXT NOT NULL,
+                source_location TEXT,
+                exec_count INTEGER NOT NULL,
+                tx_count INTEGER NOT NULL,
+                n_plus_one_tx_count INTEGER NOT NULL,
+                sum_duration_us INTEGER NOT NULL,
+                PRIMARY KEY(project_id, environment, transaction_name, sql_fingerprint, bucket_minute));
+            CREATE INDEX IF NOT EXISTS apm_sql_time ON apm_sql_rollups_1m(project_id, bucket_minute DESC);
+            CREATE TABLE IF NOT EXISTS apm_traces (
+                event_id TEXT PRIMARY KEY,
+                project_id INTEGER NOT NULL,
+                trace_id TEXT,
+                transaction_name TEXT NOT NULL,
+                environment TEXT NOT NULL,
+                release_name TEXT,
+                platform TEXT NOT NULL DEFAULT 'unknown',
+                op TEXT NOT NULL,
+                status TEXT NOT NULL,
+                timestamp_ms INTEGER NOT NULL,
+                duration_us INTEGER NOT NULL,
+                db_us INTEGER NOT NULL,
+                view_us INTEGER NOT NULL,
+                cache_us INTEGER NOT NULL,
+                http_us INTEGER NOT NULL,
+                app_us INTEGER NOT NULL,
+                span_count INTEGER NOT NULL,
+                has_n_plus_one INTEGER NOT NULL,
+                sample_reason TEXT NOT NULL,
+                payload_zstd BLOB NOT NULL);
+            CREATE INDEX IF NOT EXISTS apm_traces_lookup ON apm_traces(project_id, transaction_name, timestamp_ms DESC);
+            CREATE INDEX IF NOT EXISTS apm_traces_trace_id ON apm_traces(trace_id) WHERE trace_id IS NOT NULL;
+            CREATE TABLE IF NOT EXISTS client_reports_1m (
+                project_id INTEGER NOT NULL,
+                bucket_minute INTEGER NOT NULL,
+                reason TEXT NOT NULL,
+                category TEXT NOT NULL,
+                quantity INTEGER NOT NULL,
+                PRIMARY KEY(project_id, bucket_minute, reason, category));
+            CREATE TABLE IF NOT EXISTS release_health_1m (
+                project_id INTEGER NOT NULL,
+                environment TEXT NOT NULL,
+                release_name TEXT NOT NULL,
+                bucket_minute INTEGER NOT NULL,
+                total_sessions INTEGER NOT NULL,
+                errored_sessions INTEGER NOT NULL,
+                crashed_sessions INTEGER NOT NULL,
+                abnormal_sessions INTEGER NOT NULL,
+                PRIMARY KEY(project_id, environment, release_name, bucket_minute));
+            CREATE INDEX IF NOT EXISTS release_health_time ON release_health_1m(project_id, bucket_minute DESC);
+            CREATE TABLE IF NOT EXISTS cron_monitors (
+                project_id INTEGER NOT NULL,
+                monitor_slug TEXT NOT NULL,
+                environment TEXT NOT NULL,
+                schedule_type TEXT,
+                schedule_value TEXT,
+                last_status TEXT NOT NULL,
+                last_checkin_ms INTEGER NOT NULL,
+                last_duration_ms REAL,
+                ok_count INTEGER NOT NULL DEFAULT 0,
+                error_count INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY(project_id, monitor_slug, environment));
+            CREATE TABLE IF NOT EXISTS cron_checkins (
+                check_in_id TEXT PRIMARY KEY,
+                project_id INTEGER NOT NULL,
+                monitor_slug TEXT NOT NULL,
+                environment TEXT NOT NULL,
+                release_name TEXT,
+                status TEXT NOT NULL,
+                duration_ms REAL,
+                timestamp_ms INTEGER NOT NULL);
+            CREATE INDEX IF NOT EXISTS cron_checkins_lookup ON cron_checkins(project_id, monitor_slug, timestamp_ms DESC);")?;
+        ensure_column(&tx, "events", "trace_id", "TEXT")?;
+        ensure_column(&tx, "events", "project_id", "INTEGER NOT NULL DEFAULT 1")?;
+        ensure_column(&tx, "inbox", "project_id", "INTEGER NOT NULL DEFAULT 1")?;
+        ensure_column(&tx, "issues", "project_id", "INTEGER NOT NULL DEFAULT 1")?;
+        ensure_column(&tx, "issues", "category", "TEXT NOT NULL DEFAULT 'error'")?;
+        ensure_column(
+            &tx,
+            "issues",
+            "status",
+            "TEXT NOT NULL DEFAULT 'unresolved'",
+        )?;
+        ensure_column(&tx, "issues", "level", "TEXT NOT NULL DEFAULT 'error'")?;
+        ensure_column(&tx, "issues", "platform", "TEXT NOT NULL DEFAULT 'unknown'")?;
+        ensure_column(&tx, "issues", "culprit", "TEXT")?;
+        ensure_column(
+            &tx,
+            "issues",
+            "regression_count",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        ensure_column(
+            &tx,
+            "apm_rollups_1m",
+            "platform",
+            "TEXT NOT NULL DEFAULT 'unknown'",
+        )?;
+        ensure_column(
+            &tx,
+            "apm_traces",
+            "platform",
+            "TEXT NOT NULL DEFAULT 'unknown'",
+        )?;
+        rename_column_if_exists(&tx, "apm_rollups_1m", "sum_ruby_us", "sum_app_us")?;
+        rename_column_if_exists(&tx, "apm_traces", "ruby_us", "app_us")?;
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS events_trace ON events(trace_id) WHERE trace_id IS NOT NULL;
+             CREATE INDEX IF NOT EXISTS issues_filter ON issues(project_id, status, category, last_seen DESC);
+             PRAGMA user_version=4;",
+        )?;
         for key in ["ingest_key", "api_token"] {
             let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
             tx.execute(
@@ -128,6 +345,18 @@ impl Store {
                 params![key, token],
             )?;
         }
+        let default_ingest_key: String = tx.query_row(
+            "SELECT value FROM settings WHERE key='ingest_key'",
+            [],
+            |r| r.get(0),
+        )?;
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_millis() as i64;
+        tx.execute(
+            "INSERT OR IGNORE INTO projects (id, slug, name, ingest_key, created_at) VALUES (1, 'default', 'Default', ?1, ?2)",
+            params![default_ingest_key, now_ms],
+        )?;
         tx.commit()?;
         Ok(Self {
             conn,
@@ -232,14 +461,30 @@ impl Store {
                 result.duplicates += 1;
                 continue;
             }
-            let title = title(&event);
-            let issue = fingerprint(&event);
-            tx.execute("INSERT INTO issues VALUES (?1, ?2, 1, ?3, ?3, ?4)
-                ON CONFLICT(id) DO UPDATE SET count=count+1, last_seen=excluded.last_seen, latest_event_id=excluded.latest_event_id",
-                params![issue, title, now, id])?;
+            let title_str = title(&event);
+            let issue = fingerprint_for_project(1, &event);
+            let trace_id = extract_event_trace_id(&event);
+            let level = extract_event_level(&event);
+            let platform = extract_event_platform(&event);
+            let culprit = extract_event_culprit(&event);
+            let _ = upsert_issue_row(
+                &tx,
+                UpsertIssueParams {
+                    id: &issue,
+                    project_id: 1,
+                    category: "error",
+                    title: &title_str,
+                    level,
+                    platform,
+                    culprit,
+                    delta_count: 1,
+                    seen_at: now,
+                    latest_event_id: &id,
+                },
+            )?;
             tx.execute(
-                "INSERT INTO events VALUES (?1, ?2, ?3, ?4)",
-                params![id, issue, now, event.to_string()],
+                "INSERT INTO events (id, issue_id, received_at, payload, trace_id, project_id) VALUES (?1, ?2, ?3, ?4, ?5, 1)",
+                params![id, issue, now, event.to_string(), trace_id],
             )?;
             result.accepted += 1;
         }
@@ -251,19 +496,26 @@ impl Store {
         &self.directory
     }
 
-    /// Commit normalized envelopes to the durable inbox before acknowledging receipt.
-    /// Each batch is indivisible; capacity rejection does not affect other batches.
-    /// The bound counts serialized JSON bytes, not SQLite/WAL disk allocation.
     pub fn enqueue_batches(
         &mut self,
         batches: Vec<Vec<Value>>,
+        max_pending_bytes: u64,
+    ) -> Result<Vec<std::result::Result<IngestResult, QueueFull>>> {
+        let tagged = batches.into_iter().map(|b| (1i64, b)).collect();
+        self.enqueue_project_batches(tagged, max_pending_bytes)
+    }
+
+    /// Commit normalized envelopes with project attribution to the durable inbox before acknowledging receipt.
+    pub fn enqueue_project_batches(
+        &mut self,
+        batches: Vec<(i64, Vec<Value>)>,
         max_pending_bytes: u64,
     ) -> Result<Vec<std::result::Result<IngestResult, QueueFull>>> {
         self.last_write = None;
         let start = self.diagnostics_enabled.then(Instant::now);
         let batches = batches
             .into_iter()
-            .map(normalize)
+            .map(|(pid, events)| Ok((pid, normalize(events)?)))
             .collect::<Result<Vec<_>>>()?;
         let normalized = start.map(|_| Instant::now());
         let now = std::time::SystemTime::now()
@@ -278,13 +530,13 @@ impl Store {
             .try_into()
             .context("negative inbox size")?;
         let mut results = Vec::with_capacity(batches.len());
-        // Fixed statements are reused within and across transactions. Drop their
-        // borrows before commit; rusqlite clears bindings when caching them.
         let mut exists = tx.prepare_cached(
             "SELECT 1 FROM events WHERE id=?1 UNION ALL SELECT 1 FROM inbox WHERE id=?1",
         )?;
-        let mut insert = tx.prepare_cached("INSERT INTO inbox VALUES (?1,?2,?3,?4)")?;
-        for batch in batches {
+        let mut insert = tx.prepare_cached(
+            "INSERT INTO inbox (id, received_at, payload, bytes, project_id) VALUES (?1,?2,?3,?4,?5)",
+        )?;
+        for (project_id, batch) in batches {
             let mut result = IngestResult {
                 accepted: 0,
                 duplicates: 0,
@@ -312,7 +564,7 @@ impl Store {
                 continue;
             }
             for (id, payload) in fresh {
-                insert.execute(params![id, now, payload, payload.len() as i64])?;
+                insert.execute(params![id, now, payload, payload.len() as i64, project_id])?;
                 result.accepted += 1;
             }
             pending += bytes;
@@ -334,22 +586,24 @@ impl Store {
         Ok(results)
     }
 
-    /// Index oldest receipts and remove them from the inbox in the same transaction.
-    /// An indexing failure rolls back all effects, leaving receipts available for replay.
-    /// Payload buffering is capped at 4 MiB per batch, except that a single larger
-    /// receipt is always allowed so catalog callers cannot create a stuck queue.
     pub fn drain_pending(&mut self, limit: usize) -> Result<usize> {
         self.drain_pending_with_byte_limit(limit, MAX_INDEX_BATCH_BYTES)
     }
 
-    /// Index up to `limit` receipts within a logical serialized-payload budget.
-    /// The byte budget must be 1..=4 MiB. A first receipt larger than the budget
-    /// is processed alone to guarantee forward progress. This is not an RSS bound.
     pub fn drain_pending_with_byte_limit(
         &mut self,
         limit: usize,
         max_payload_bytes: usize,
     ) -> Result<usize> {
+        let (count, _) = self.drain_pending_with_alerts(limit, max_payload_bytes)?;
+        Ok(count)
+    }
+
+    pub fn drain_pending_with_alerts(
+        &mut self,
+        limit: usize,
+        max_payload_bytes: usize,
+    ) -> Result<(usize, Vec<IssueAlert>)> {
         self.last_write = None;
         anyhow::ensure!(
             (1..=MAX_INDEX_BATCH_BYTES).contains(&max_payload_bytes),
@@ -361,7 +615,7 @@ impl Store {
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let receipts = {
             let mut stmt = tx.prepare_cached(
-                "SELECT id,received_at,payload,bytes FROM inbox ORDER BY rowid LIMIT ?1",
+                "SELECT id,received_at,payload,bytes,project_id FROM inbox ORDER BY rowid LIMIT ?1",
             )?;
             let mut rows = stmt.query([i64::try_from(limit).unwrap_or(i64::MAX)])?;
             let mut receipts = Vec::new();
@@ -377,29 +631,56 @@ impl Store {
                     row.get::<_, String>(0)?,
                     row.get::<_, i64>(1)?,
                     row.get::<_, String>(2)?,
+                    row.get::<_, i64>(4)?,
                 ));
                 buffered_bytes = buffered_bytes.saturating_add(bytes);
             }
             receipts
         };
         let mut exists = tx.prepare_cached("SELECT 1 FROM events WHERE id=?1")?;
-        let mut upsert_issue = tx.prepare_cached("INSERT INTO issues VALUES (?1, ?2, 1, ?3, ?3, ?4)
-                    ON CONFLICT(id) DO UPDATE SET count=count+1,
-                    first_seen=MIN(first_seen,excluded.first_seen),
-                    last_seen=MAX(last_seen,excluded.last_seen),
-                    latest_event_id=CASE WHEN excluded.last_seen>=last_seen THEN excluded.latest_event_id ELSE latest_event_id END")?;
-        let mut insert = tx.prepare_cached("INSERT INTO events VALUES (?1,?2,?3,?4)")?;
+        let mut insert = tx.prepare_cached(
+            "INSERT INTO events (id, issue_id, received_at, payload, trace_id, project_id) VALUES (?1,?2,?3,?4,?5,?6)",
+        )?;
         let mut delete = tx.prepare_cached("DELETE FROM inbox WHERE id=?1")?;
-        for (id, received_at, payload) in &receipts {
+        let mut alerts = Vec::new();
+        for (id, received_at, payload, project_id) in &receipts {
             let event: Value = serde_json::from_str(payload)?;
             if exists.query_row([id], |_| Ok(())).optional()?.is_none() {
-                let issue = fingerprint(&event);
-                upsert_issue.execute(params![issue, title(&event), received_at, id])?;
-                insert.execute(params![id, issue, received_at, payload])?;
+                let issue = fingerprint_for_project(*project_id, &event);
+                let trace_id = extract_event_trace_id(&event);
+                let title_str = title(&event);
+                let level = extract_event_level(&event);
+                let platform = extract_event_platform(&event);
+                let culprit = extract_event_culprit(&event);
+                if let Some(alert) = upsert_issue_row(
+                    &tx,
+                    UpsertIssueParams {
+                        id: &issue,
+                        project_id: *project_id,
+                        category: "error",
+                        title: &title_str,
+                        level,
+                        platform,
+                        culprit,
+                        delta_count: 1,
+                        seen_at: *received_at,
+                        latest_event_id: id,
+                    },
+                )? {
+                    alerts.push(alert);
+                }
+                insert.execute(params![
+                    id,
+                    issue,
+                    received_at,
+                    payload,
+                    trace_id,
+                    project_id
+                ])?;
             }
             delete.execute([id])?;
         }
-        drop((exists, upsert_issue, insert, delete));
+        drop((exists, insert, delete));
         let commit_started = start.map(|_| Instant::now());
         tx.commit()?;
         if let (Some(start), Some(commit_started)) = (start, commit_started) {
@@ -410,7 +691,7 @@ impl Store {
                 commit: commit_started.elapsed(),
             });
         }
-        Ok(receipts.len())
+        Ok((receipts.len(), alerts))
     }
 
     pub fn queue_stats(&self) -> Result<Value> {
@@ -420,13 +701,41 @@ impl Store {
     }
 
     pub fn issues(&self, limit: usize, offset: usize) -> Result<Value> {
-        let limit = limit.clamp(1, 100);
-        let mut stmt = self.conn.prepare("SELECT id,title,count,first_seen,last_seen,latest_event_id FROM issues ORDER BY last_seen DESC,id DESC LIMIT ?1 OFFSET ?2")?;
-        let rows = stmt.query_map(params![(limit + 1) as i64, offset as i64], issue_row)?;
+        self.issues_filtered(&IssueListQuery {
+            project_id: None,
+            status: None,
+            category: None,
+            limit,
+            offset,
+        })
+    }
+
+    pub fn issues_filtered(&self, q: &IssueListQuery) -> Result<Value> {
+        let limit = q.limit.clamp(1, 100);
+        let mut stmt = self.conn.prepare(
+            "SELECT id,title,count,first_seen,last_seen,latest_event_id,
+                    project_id,category,status,level,platform,culprit,regression_count
+             FROM issues
+             WHERE (?1 IS NULL OR project_id = ?1)
+               AND (?2 IS NULL OR status = ?2)
+               AND (?3 IS NULL OR category = ?3)
+             ORDER BY last_seen DESC, id DESC
+             LIMIT ?4 OFFSET ?5",
+        )?;
+        let rows = stmt.query_map(
+            params![
+                q.project_id,
+                q.status.as_deref(),
+                q.category.as_deref(),
+                (limit + 1) as i64,
+                q.offset as i64
+            ],
+            issue_row,
+        )?;
         let mut items = rows.collect::<rusqlite::Result<Vec<_>>>()?;
         let next = if items.len() > limit {
             items.pop();
-            Some(offset + limit)
+            Some(q.offset + limit)
         } else {
             None
         };
@@ -434,7 +743,31 @@ impl Store {
     }
 
     pub fn issue(&self, id: &str) -> Result<Option<Value>> {
-        Ok(self.conn.query_row("SELECT id,title,count,first_seen,last_seen,latest_event_id FROM issues WHERE id=?1", [id], issue_row).optional()?)
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id,title,count,first_seen,last_seen,latest_event_id,
+                        project_id,category,status,level,platform,culprit,regression_count
+                 FROM issues WHERE id=?1",
+                [id],
+                issue_row,
+            )
+            .optional()?)
+    }
+
+    pub fn update_issue_status(&mut self, id: &str, status: &str) -> Result<Option<Value>> {
+        ensure!(
+            matches!(status, "unresolved" | "resolved" | "ignored"),
+            "invalid issue status"
+        );
+        let updated = self.conn.execute(
+            "UPDATE issues SET status = ?2 WHERE id = ?1",
+            params![id, status],
+        )?;
+        if updated == 0 {
+            return Ok(None);
+        }
+        self.issue(id)
     }
 
     pub fn event(&self, id: &str) -> Result<Option<Value>> {
@@ -471,11 +804,135 @@ pub fn valid_event_id(value: &Value) -> bool {
     value.as_str().is_some_and(|id| Uuid::parse_str(id).is_ok())
 }
 
+fn extract_event_trace_id(event: &Value) -> Option<String> {
+    event
+        .pointer("/contexts/trace/trace_id")
+        .and_then(Value::as_str)
+        .map(|s| {
+            s.chars()
+                .filter(|c| c.is_ascii_hexdigit())
+                .collect::<String>()
+                .to_ascii_lowercase()
+        })
+        .filter(|s| !s.is_empty())
+}
+
+fn extract_event_level(event: &Value) -> &str {
+    event["level"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("error")
+}
+
+fn extract_event_platform(event: &Value) -> &str {
+    event["platform"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("unknown")
+}
+
+fn extract_event_culprit(event: &Value) -> Option<&str> {
+    event["transaction"]
+        .as_str()
+        .or_else(|| event["culprit"].as_str())
+        .filter(|s| !s.is_empty())
+}
+
+pub(crate) fn upsert_issue_row(
+    tx: &rusqlite::Transaction<'_>,
+    p: UpsertIssueParams<'_>,
+) -> Result<Option<IssueAlert>> {
+    let prev_status: Option<String> = tx
+        .prepare_cached("SELECT status FROM issues WHERE id = ?1")?
+        .query_row([p.id], |r| r.get(0))
+        .optional()?;
+
+    let alert_kind = match prev_status.as_deref() {
+        None => {
+            tx.prepare_cached(
+                "INSERT INTO issues (
+                    id, title, count, first_seen, last_seen, latest_event_id,
+                    project_id, category, status, level, platform, culprit, regression_count
+                 ) VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6, ?7, 'unresolved', ?8, ?9, ?10, 0)",
+            )?
+            .execute(params![
+                p.id,
+                p.title,
+                p.delta_count,
+                p.seen_at,
+                p.latest_event_id,
+                p.project_id,
+                p.category,
+                p.level,
+                p.platform,
+                p.culprit,
+            ])?;
+            Some("issue.created")
+        }
+        Some(prev) => {
+            let regressed = prev == "resolved";
+            let next_status = if regressed { "unresolved" } else { prev };
+            let reg_delta = i64::from(regressed);
+            tx.prepare_cached(
+                "UPDATE issues SET
+                    count = count + ?2,
+                    first_seen = MIN(first_seen, ?3),
+                    last_seen = MAX(last_seen, ?3),
+                    latest_event_id = CASE
+                        WHEN ?3 >= last_seen AND ?4 != '' THEN ?4
+                        ELSE latest_event_id
+                    END,
+                    status = ?5,
+                    regression_count = regression_count + ?6,
+                    culprit = COALESCE(culprit, ?7)
+                 WHERE id = ?1",
+            )?
+            .execute(params![
+                p.id,
+                p.delta_count,
+                p.seen_at,
+                p.latest_event_id,
+                next_status,
+                reg_delta,
+                p.culprit,
+            ])?;
+            if regressed {
+                Some("issue.regression")
+            } else {
+                None
+            }
+        }
+    };
+
+    let Some(kind) = alert_kind else {
+        return Ok(None);
+    };
+    let issue = tx
+        .prepare_cached(
+            "SELECT id,title,count,first_seen,last_seen,latest_event_id,
+                    project_id,category,status,level,platform,culprit,regression_count
+             FROM issues WHERE id=?1",
+        )?
+        .query_row([p.id], issue_row)?;
+    Ok(Some(IssueAlert { kind, issue }))
+}
+
 fn issue_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
-    Ok(
-        json!({"id":r.get::<_,String>(0)?,"title":r.get::<_,String>(1)?,"count":r.get::<_,i64>(2)?,
-        "first_seen":r.get::<_,i64>(3)?,"last_seen":r.get::<_,i64>(4)?,"latest_event_id":r.get::<_,String>(5)?}),
-    )
+    Ok(json!({
+        "id": r.get::<_, String>(0)?,
+        "title": r.get::<_, String>(1)?,
+        "count": r.get::<_, i64>(2)?,
+        "first_seen": r.get::<_, i64>(3)?,
+        "last_seen": r.get::<_, i64>(4)?,
+        "latest_event_id": r.get::<_, String>(5)?,
+        "project_id": r.get::<_, i64>(6)?,
+        "category": r.get::<_, String>(7)?,
+        "status": r.get::<_, String>(8)?,
+        "level": r.get::<_, String>(9)?,
+        "platform": r.get::<_, String>(10)?,
+        "culprit": r.get::<_, Option<String>>(11)?,
+        "regression_count": r.get::<_, i64>(12)?,
+    }))
 }
 
 fn title(event: &Value) -> String {
@@ -500,7 +957,12 @@ fn title(event: &Value) -> String {
     s.chars().take(240).collect()
 }
 
+#[cfg(test)]
 fn fingerprint(event: &Value) -> String {
+    fingerprint_for_project(1, event)
+}
+
+fn fingerprint_for_project(project_id: i64, event: &Value) -> String {
     let exceptions = event.pointer("/exception/values").and_then(Value::as_array);
     let default = if let Some(values) = exceptions {
         let keys: Vec<Value> = values
@@ -543,13 +1005,14 @@ fn fingerprint(event: &Value) -> String {
                 .collect::<Vec<_>>()
         })
         .unwrap_or_else(|| vec![json!(default)]);
-    blake3::hash(
+    let key = if project_id <= 1 {
         json!(["grouping-v1", event["platform"], parts])
-            .to_string()
-            .as_bytes(),
-    )
-    .to_hex()
-    .to_string()
+    } else {
+        json!(["grouping-v1", project_id, event["platform"], parts])
+    };
+    blake3::hash(key.to_string().as_bytes())
+        .to_hex()
+        .to_string()
 }
 
 #[cfg(test)]
@@ -1062,7 +1525,7 @@ mod inbox_tests {
                 .conn
                 .query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
                 .unwrap(),
-            2
+            4
         );
     }
 
@@ -1153,5 +1616,231 @@ mod inbox_tests {
         assert_eq!(complete.busy, 0);
         assert_eq!(complete.checkpointed_pages, complete.log_pages);
         assert_eq!(store.queue_stats().unwrap()["pending_events"], 2);
+    }
+}
+
+#[cfg(test)]
+mod apm_tests {
+    use super::*;
+    use crate::apm::*;
+    use oxi_ingest::apm::LatencyHistogram;
+
+    #[test]
+    fn projects_apm_rollups_queries_and_trace_error_linking() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+
+        let projects = store.projects().unwrap();
+        assert_eq!(projects.len(), 1);
+        assert_eq!(projects[0].id, 1);
+        let p2 = store.create_project("rails-prod", "Rails Prod").unwrap();
+        assert_eq!(p2.id, 2);
+        assert!(store.create_project("INVALID SLUG", "Bad").is_err());
+
+        let now_ms = 1_764_974_880_000_i64;
+        let bucket_minute = now_ms.div_euclid(60_000);
+        let trace_id = "81387d89ab124b88934123481237abcd";
+        let tx_event_id = "a73646571773420fa4932148737b6781";
+
+        store
+            .ingest(vec![json!({
+                "event_id": "b73646571773420fa4932148737b6782",
+                "message": "Checkout failed",
+                "contexts": {"trace": {"trace_id": trace_id}}
+            })])
+            .unwrap();
+
+        let mut hist = LatencyHistogram::default();
+        hist.record_us(120_000);
+        hist.record_us(40_000);
+        let raw_tx = json!({
+            "event_id": tx_event_id,
+            "transaction": "OrdersController#show",
+            "spans": []
+        })
+        .to_string();
+        let payload_zstd = zstd::bulk::compress(raw_tx.as_bytes(), 1).unwrap();
+
+        let batch = ApmFlushBatch {
+            rollups: vec![ApmRollupDelta {
+                project_id: 2,
+                environment: "production".into(),
+                transaction_name: "OrdersController#show".into(),
+                op: "http.server".into(),
+                platform: "ruby".into(),
+                bucket_minute,
+                count: 2,
+                error_count: 1,
+                n_plus_one_count: 1,
+                sum_duration_us: 160_000,
+                sum_db_us: 80_000,
+                sum_view_us: 30_000,
+                sum_cache_us: 5_000,
+                sum_http_us: 15_000,
+                sum_app_us: 30_000,
+                sum_allocations: 5000,
+                histogram: hist,
+            }],
+            sql_rollups: vec![ApmSqlRollupDelta {
+                project_id: 2,
+                environment: "production".into(),
+                transaction_name: "OrdersController#show".into(),
+                sql_fingerprint: "deadbeef12345678".into(),
+                bucket_minute,
+                sample_sql: "SELECT * FROM products WHERE id = ?".into(),
+                source_location: Some("app/controllers/orders_controller.rb:14".into()),
+                exec_count: 15,
+                tx_count: 2,
+                n_plus_one_tx_count: 1,
+                sum_duration_us: 75_000,
+            }],
+            traces: vec![ApmTraceRecord {
+                event_id: tx_event_id.into(),
+                project_id: 2,
+                trace_id: Some(trace_id.into()),
+                transaction_name: "OrdersController#show".into(),
+                environment: "production".into(),
+                release_name: Some("shop@1.0".into()),
+                platform: "ruby".into(),
+                op: "http.server".into(),
+                status: "internal_error".into(),
+                timestamp_ms: now_ms,
+                duration_us: 120_000,
+                db_us: 60_000,
+                view_us: 20_000,
+                cache_us: 2_000,
+                http_us: 10_000,
+                app_us: 28_000,
+                span_count: 16,
+                has_n_plus_one: true,
+                sample_reason: "error".into(),
+                payload_zstd,
+            }],
+            client_reports: vec![ClientReportDelta {
+                project_id: 2,
+                bucket_minute,
+                reason: "sample_rate".into(),
+                category: "transaction".into(),
+                quantity: 4,
+            }],
+            sessions: vec![SessionRollupDelta {
+                project_id: 2,
+                environment: "production".into(),
+                release_name: "shop@1.0".into(),
+                bucket_minute,
+                total_sessions: 20,
+                errored_sessions: 1,
+                crashed_sessions: 1,
+                abnormal_sessions: 0,
+            }],
+            check_ins: vec![CheckInRecord {
+                check_in_id: "c73646571773420fa4932148737b6783".into(),
+                project_id: 2,
+                monitor_slug: "nightly-sync".into(),
+                environment: "production".into(),
+                release_name: Some("shop@1.0".into()),
+                status: "ok".into(),
+                duration_ms: Some(412.5),
+                timestamp_ms: now_ms,
+                schedule_type: Some("crontab".into()),
+                schedule_value: Some("0 2 * * *".into()),
+            }],
+        };
+        let stats = store.flush_apm_batch(&batch).unwrap();
+        assert_eq!(stats.rollups_written, 1);
+        assert_eq!(stats.sessions_written, 1);
+        assert_eq!(stats.check_ins_written, 1);
+        assert_eq!(stats.alerts.len(), 1);
+        assert_eq!(stats.alerts[0].kind, "issue.created");
+        assert_eq!(stats.alerts[0].issue["category"], "performance");
+
+        let perf_id = stats.alerts[0].issue["id"].as_str().unwrap().to_owned();
+        let resolved = store
+            .update_issue_status(&perf_id, "resolved")
+            .unwrap()
+            .unwrap();
+        assert_eq!(resolved["status"], "resolved");
+
+        // Flushing again merges counts AND triggers regression on the resolved N+1 performance issue!
+        let stats2 = store.flush_apm_batch(&batch).unwrap();
+        assert_eq!(stats2.alerts.len(), 1);
+        assert_eq!(stats2.alerts[0].kind, "issue.regression");
+        assert_eq!(stats2.alerts[0].issue["status"], "unresolved");
+        assert_eq!(stats2.alerts[0].issue["regression_count"], 1);
+
+        let perf_issues = store
+            .issues_filtered(&IssueListQuery {
+                project_id: Some(2),
+                status: Some("unresolved".into()),
+                category: Some("performance".into()),
+                limit: 20,
+                offset: 0,
+            })
+            .unwrap();
+        assert_eq!(perf_issues["items"].as_array().unwrap().len(), 1);
+
+        let endpoints = store
+            .apm_endpoints(&EndpointListQuery {
+                project_id: 2,
+                environment: Some("production".into()),
+                op_class: "web".into(),
+                since_ms: now_ms - 60_000,
+                until_ms: now_ms + 60_000,
+                sort: "impact".into(),
+                limit: 20,
+            })
+            .unwrap();
+        assert_eq!(endpoints["total_count"], 4);
+        assert_eq!(
+            endpoints["items"][0]["transaction"],
+            "OrdersController#show"
+        );
+        assert_eq!(endpoints["items"][0]["platform"], "ruby");
+        assert!(
+            endpoints["items"][0]["breakdown_ms"]["app"]
+                .as_f64()
+                .unwrap()
+                > 0.0
+        );
+
+        let detail = store
+            .apm_endpoint_detail(&EndpointDetailQuery {
+                project_id: 2,
+                environment: Some("production".into()),
+                transaction_name: "OrdersController#show".into(),
+                since_ms: now_ms - 60_000,
+                until_ms: now_ms + 60_000,
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(detail["count"], 4);
+        assert_eq!(detail["sql_queries"][0]["is_n_plus_one"], true);
+        assert_eq!(detail["traces"].as_array().unwrap().len(), 1);
+
+        let n1 = store
+            .apm_n_plus_one(2, None, now_ms - 60_000, now_ms + 60_000, 10)
+            .unwrap();
+        assert_eq!(n1["items"][0]["n_plus_one_tx_count"], 2);
+
+        let trace = store.apm_trace(trace_id).unwrap().unwrap();
+        assert_eq!(trace["event_id"], tx_event_id);
+        assert_eq!(trace["linked_errors"].as_array().unwrap().len(), 1);
+        assert_eq!(trace["linked_errors"][0]["title"], "Checkout failed");
+
+        let rel = store
+            .release_health(2, Some("production"), now_ms - 60_000, now_ms + 60_000, 10)
+            .unwrap();
+        assert_eq!(rel["items"][0]["release"], "shop@1.0");
+        assert_eq!(rel["items"][0]["total_sessions"], 40);
+
+        let mons = store.cron_monitors(2, Some("production"), 10).unwrap();
+        assert_eq!(mons["items"][0]["monitor_slug"], "nightly-sync");
+        assert_eq!(mons["items"][0]["ok_count"], 2);
+
+        let pruned = store.prune_apm(now_ms + 1, bucket_minute + 1, 100).unwrap();
+        assert_eq!(pruned["deleted_traces"], 1);
+        assert_eq!(pruned["deleted_rollups"], 1);
+        assert_eq!(pruned["deleted_sql_rollups"], 1);
+        assert_eq!(pruned["deleted_sessions"], 1);
     }
 }
