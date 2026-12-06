@@ -3,13 +3,17 @@
 require "digest"
 
 class TaxSignatureCalculator
-  # Runs deterministic CPU work (~60ms) so StackProf (101Hz) reliably records
-  # multiple samples inside TaxSignatureCalculator#compute_digest when profiling.
-  def compute_digest(order_id:, total_cents:, iterations: 105_000)
+  # Runs deterministic Ruby + SHA256 CPU work (~60ms) so StackProf (101Hz) reliably records
+  # samples directly inside TaxSignatureCalculator#compute_digest when profiling.
+  def compute_digest(order_id:, total_cents:, iterations: 320_000)
+    state = ((order_id.to_i * 1_103_515_245) ^ total_cents.to_i) & 0xffffffff_ffffffff
     acc = "#{order_id}:#{total_cents}".b
-    iterations.times do |i|
-      acc = Digest::SHA256.digest("#{acc}:#{i}")
+    i = 0
+    while i < iterations
+      state = ((state * 6_364_136_223_846_793_005) + 1_442_695_040_888_963_407 + i) & 0xffffffff_ffffffff
+      acc = Digest::SHA256.digest("#{acc}:#{state}") if (i & 255).zero?
+      i += 1
     end
-    acc.unpack1("H*")[0, 16]
+    Digest::SHA256.hexdigest("#{acc}:#{state}")[0, 16]
   end
 end

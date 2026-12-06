@@ -200,8 +200,12 @@ pub enum SharedCommand {
     Event { id: String },
     /// Inspect durable pending and indexed event counts.
     Queue,
-    /// Read-only MCP over stdio (local mode only).
-    Mcp,
+    /// Read-only MCP over stdio (`modelcontextprotocol/rust-sdk`; supports local SQLite or remote HTTP).
+    Mcp {
+        /// Enable triage write tools such as `update_issue_status` (read-only by default).
+        #[arg(long, env = "OXISCOPE_MCP_ALLOW_WRITES", default_value_t = false)]
+        allow_writes: bool,
+    },
     /// Check HTTP readiness without external curl/wget.
     Healthcheck,
 }
@@ -532,10 +536,15 @@ pub async fn run_shared(global: GlobalArgs, command: SharedCommand) -> Result<()
             });
             print_rendered(&val, RenderView::Pretty, &global)
         }
-        SharedCommand::Mcp => {
+        SharedCommand::Mcp { allow_writes } => {
             let backend = global.backend()?;
-            let store = backend.open_local_store(true)?;
-            oxi_mcp::run(store)
+            match backend {
+                Backend::Local { .. } => {
+                    let store = backend.open_local_store(true)?;
+                    oxi_mcp::serve_stdio(oxi_mcp::StoreMcpBackend::new(store), allow_writes).await
+                }
+                remote @ Backend::Remote { .. } => oxi_mcp::serve_stdio(remote, allow_writes).await,
+            }
         }
         SharedCommand::Status => {
             let val = global.backend()?.status().await?;
@@ -1169,6 +1178,7 @@ pub fn schema_document() -> Value {
             {"name": "trace <id>", "purpose": "Full trace waterfall, linked errors, and correlated logs"},
             {"name": "releases", "purpose": "Release Health session crash-free rates"},
             {"name": "monitors", "purpose": "Cron Monitor check-in health"},
+            {"name": "mcp", "purpose": "Official rmcp stdio MCP server (local SQLite or remote HTTP via --url/--profile)", "flags": ["--allow-writes"]},
             {"name": "auth login|status|list|use|logout", "purpose": "Manage saved remote server profiles"}
         ],
         "agent_workflow": [

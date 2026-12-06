@@ -50,6 +50,9 @@ struct ServeOptions {
     /// Optional packaged NSH Web bundle directory served under `/ui/`.
     #[arg(long, env = "OXISCOPE_UI_DIR")]
     ui_dir: Option<std::path::PathBuf>,
+    /// Enable triage write tools (such as `update_issue_status`) on `/mcp`.
+    #[arg(long, env = "OXISCOPE_MCP_ALLOW_WRITES", default_value_t = false)]
+    mcp_allow_writes: bool,
 }
 
 #[derive(Subcommand)]
@@ -129,6 +132,7 @@ async fn run_serve(global: GlobalArgs, options: ServeOptions) -> anyhow::Result<
                         .is_file()
                         .then_some(default_ui)
                 }),
+                mcp_allow_writes: options.mcp_allow_writes,
                 ..Default::default()
             },
         )?),

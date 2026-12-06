@@ -208,21 +208,67 @@ pub fn router(app: App) -> Router {
                 .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE]),
         );
 
-    Router::new()
+    let mcp_service = oxi_mcp::streamable_http_service(
+        oxi_mcp::StoreMcpBackend::shared(app.store.clone(), app.db_slots.clone()),
+        app.apm_config.mcp_allow_writes,
+    );
+    let mcp_router = Router::new()
+        .route_service("/mcp", mcp_service.clone())
+        .route_service("/mcp/", mcp_service)
+        .layer(middleware::from_fn_with_state(app.clone(), mcp_auth))
+        .layer(
+            CorsLayer::new()
+                .allow_origin(Any)
+                .allow_methods([Method::GET, Method::POST, Method::DELETE, Method::OPTIONS])
+                .allow_headers([
+                    header::AUTHORIZATION,
+                    header::CONTENT_TYPE,
+                    header::ACCEPT,
+                    HeaderName::from_static("mcp-session-id"),
+                    HeaderName::from_static("mcp-protocol-version"),
+                    HeaderName::from_static("last-event-id"),
+                ])
+                .expose_headers([
+                    HeaderName::from_static("mcp-session-id"),
+                    HeaderName::from_static("mcp-protocol-version"),
+                ]),
+        );
+
+    let core = Router::new()
         .merge(ingest)
         .merge(read_api)
-        .route("/", get(|| async { Json(json!({"name":"oxiscope","status":"apm+errors+otlp","project_id":1,"ui":"/ui","capabilities":"/api/v1/capabilities"})) }))
+        .route("/", get(|| async { Json(json!({"name":"oxiscope","status":"apm+errors+otlp","project_id":1,"ui":"/ui","mcp":"/mcp","capabilities":"/api/v1/capabilities"})) }))
         .route("/ui", get(serve_ui_index))
         .route("/ui/", get(serve_ui_index))
         .route("/ui/{*path}", get(serve_ui_asset))
         .route("/health/live", get(|| async { Json(json!({"status":"ok"})) }))
         .route("/health/ready", get(ready))
-        .route("/api/v1/capabilities", get(|| async { Json(json!({"schema_version":6,"signals":["errors","transactions","profiles","sessions","check_ins","client_reports","logs","otlp_traces","otlp_logs"],"projects":"multi","tunnel":"/api/tunnel","otlp":"/v1/traces","otlp_logs":"/v1/logs","diagnose":"/api/v1/diagnose","mcp":"stdio","ui":"/ui","max_event_bytes":oxi_ingest::MAX_EVENT,"max_transaction_bytes":oxi_ingest::MAX_TRANSACTION,"unsupported":["source_maps","replay","attachments"],"durability":"SQLite inbox WAL synchronous=FULL for errors; sharded 1m rollups + Zstd exemplars for APM & logs","ingest_receipt":"durable_queue","queue_status":"/api/v1/queue"})) }))
+        .route("/api/v1/capabilities", get(|| async { Json(json!({"schema_version":6,"signals":["errors","transactions","profiles","sessions","check_ins","client_reports","logs","otlp_traces","otlp_logs"],"projects":"multi","tunnel":"/api/tunnel","otlp":"/v1/traces","otlp_logs":"/v1/logs","diagnose":"/api/v1/diagnose","mcp":"stdio+streamable-http","mcp_endpoint":"/mcp","ui":"/ui","max_event_bytes":oxi_ingest::MAX_EVENT,"max_transaction_bytes":oxi_ingest::MAX_TRANSACTION,"unsupported":["source_maps","replay","attachments"],"durability":"SQLite inbox WAL synchronous=FULL for errors; sharded 1m rollups + Zstd exemplars for APM & logs","ingest_receipt":"durable_queue","queue_status":"/api/v1/queue"})) }))
         .layer(DefaultBodyLimit::max(oxi_ingest::MAX_BODY))
         .layer(TimeoutLayer::with_status_code(StatusCode::REQUEST_TIMEOUT, Duration::from_secs(15)))
         .layer(middleware::from_fn_with_state(app.clone(), capacity))
+        .with_state(app);
+
+    Router::new()
+        .merge(core)
+        .merge(mcp_router)
         .layer(middleware::from_fn(error_contract))
-        .with_state(app)
+}
+
+async fn mcp_auth(State(app): State<App>, request: Request, next: Next) -> Response {
+    if read_auth(request.headers(), &app.keys.api_token).is_err() {
+        return (
+            StatusCode::UNAUTHORIZED,
+            [(header::WWW_AUTHENTICATE, "Bearer")],
+            Json(json!({
+                "error": "unauthorized",
+                "code": "unauthorized",
+                "retryable": false
+            })),
+        )
+            .into_response();
+    }
+    next.run(request).await
 }
 
 async fn serve_ui_index(State(app): State<App>) -> Response {
@@ -277,8 +323,11 @@ async fn serve_ui_asset(State(app): State<App>, Path(path): Path<String>) -> Res
 // Normalize framework rejections as well as application errors. Keep status and
 // headers (including CORS) intact; do not expose parser internals to clients.
 async fn error_contract(request: Request, next: Next) -> Response {
-    let ingest_origin =
-        is_ingest_path(request.uri().path()) && request.headers().contains_key(header::ORIGIN);
+    let path = request.uri().path();
+    if path == "/mcp" || path == "/mcp/" {
+        return next.run(request).await;
+    }
+    let ingest_origin = is_ingest_path(path) && request.headers().contains_key(header::ORIGIN);
     let response = next.run(request).await;
     let status = response.status();
     if !status.is_client_error() && !status.is_server_error() {

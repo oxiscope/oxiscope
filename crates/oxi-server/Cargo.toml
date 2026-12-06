@@ -33,3 +33,4 @@ rusqlite.workspace = true
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
 flate2 = "1"
+rmcp = { workspace = true, features = ["client", "transport-streamable-http-client-reqwest", "reqwest"] }

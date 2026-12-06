@@ -304,6 +304,66 @@ Dir.mktmpdir("oxiscope-rails-e2e-") do |tmpdir|
     ui_res = Net::HTTP.get_response(URI.parse("#{base_url}/ui/"))
     raise "Expected GET /ui/ 200 HTML; got #{ui_res.code}" unless ui_res.is_a?(Net::HTTPSuccess) && ui_res.body.include?("Oxiscope")
 
+    # Verify official rmcp Streamable HTTP `/mcp` authentication + tools/call (`get_trace_profile`)
+    mcp_uri = URI.parse("#{base_url}/mcp")
+    unauth_mcp = Net::HTTP.post(mcp_uri, "{}", "Content-Type" => "application/json")
+    raise "Expected 401 on unauthenticated POST /mcp; got #{unauth_mcp.code}" unless unauth_mcp.code == "401"
+    raise "Expected WWW-Authenticate Bearer on unauthenticated POST /mcp" unless unauth_mcp["www-authenticate"]&.include?("Bearer")
+
+    parse_mcp_body = lambda do |raw|
+      if raw.lstrip.start_with?("{")
+        JSON.parse(raw)
+      else
+        data_lines = raw.lines.filter_map { |l| l.start_with?("data:") ? l.delete_prefix("data:").strip : nil }.reject(&:empty?)
+        JSON.parse(data_lines.last || raise("Empty SSE MCP response: #{raw}"))
+      end
+    end
+
+    mcp_init = Net::HTTP.post(
+      mcp_uri,
+      JSON.generate(
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: {
+          protocolVersion: "2025-11-25",
+          capabilities: {},
+          clientInfo: { name: "rails-e2e", version: "1.0" }
+        }
+      ),
+      "Authorization" => "Bearer #{api_token}",
+      "Content-Type" => "application/json",
+      "Accept" => "application/json, text/event-stream"
+    )
+    raise "MCP initialize failed: #{mcp_init.code} #{mcp_init.body}" unless mcp_init.is_a?(Net::HTTPSuccess)
+    session_id = mcp_init["mcp-session-id"]
+    init_json = parse_mcp_body.call(mcp_init.body)
+    raise "Expected serverInfo.name == oxiscope in MCP init: #{init_json}" unless init_json.dig("result", "serverInfo", "name") == "oxiscope"
+
+    mcp_headers = {
+      "Authorization" => "Bearer #{api_token}",
+      "Content-Type" => "application/json",
+      "Accept" => "application/json, text/event-stream"
+    }
+    mcp_headers["Mcp-Session-Id"] = session_id if session_id
+    Net::HTTP.post(mcp_uri, JSON.generate(jsonrpc: "2.0", method: "notifications/initialized"), mcp_headers)
+
+    mcp_prof = Net::HTTP.post(
+      mcp_uri,
+      JSON.generate(
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: { name: "get_trace_profile", arguments: { trace_id: profiled_entry["event_id"], in_app_only: true } }
+      ),
+      mcp_headers
+    )
+    raise "MCP get_trace_profile failed: #{mcp_prof.code} #{mcp_prof.body}" unless mcp_prof.is_a?(Net::HTTPSuccess)
+    prof_rpc = parse_mcp_body.call(mcp_prof.body)
+    prof_text = prof_rpc.dig("result", "content", 0, "text").to_s
+    raise "Expected TaxSignatureCalculator in MCP get_trace_profile response; got #{prof_rpc}" unless prof_text.include?("TaxSignatureCalculator")
+    puts "Official rmcp Streamable HTTP `/mcp` verified!"
+
     n1 = http_json(:get, "#{base_url}/api/v1/apm/n-plus-one?project_id=#{project_id}", token: api_token)
     n1_top = n1.fetch("items").find { |i| i["transaction"] == "OrdersController#show" }
     raise "Expected OrdersController#show in N+1 offenders" unless n1_top

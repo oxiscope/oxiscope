@@ -96,7 +96,15 @@ fn cli_config_queries_and_stdio_protocol() {
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    child.stdin.take().unwrap().write_all(b"invalid json\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n").unwrap();
+    child.stdin.take().unwrap().write_all(
+        concat!(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"1.0\"}}}\n",
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n"
+        )
+        .as_bytes(),
+    )
+    .unwrap();
     let output = child.wait_with_output().unwrap();
     assert!(output.status.success());
     let lines: Vec<Value> = String::from_utf8(output.stdout)
@@ -105,8 +113,10 @@ fn cli_config_queries_and_stdio_protocol() {
         .map(|s| serde_json::from_str(s).unwrap())
         .collect();
     assert_eq!(lines.len(), 2);
-    assert_eq!(lines[0]["error"]["code"], -32700);
-    assert!(lines[1]["result"].is_object());
+    assert_eq!(lines[0]["id"], 1);
+    assert!(lines[0]["result"]["capabilities"]["tools"].is_object());
+    assert_eq!(lines[1]["id"], 2);
+    assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 15);
 }
 
 fn assert_json_error(output: std::process::Output, exit: i32, code: &str) {

@@ -40,6 +40,7 @@ pub struct ApmConfig {
     pub alert_webhook_url: Option<String>,
     pub max_logs_per_sec: usize,
     pub ui_dir: Option<std::path::PathBuf>,
+    pub mcp_allow_writes: bool,
 }
 
 impl Default for ApmConfig {
@@ -56,6 +57,7 @@ impl Default for ApmConfig {
             alert_webhook_url: None,
             max_logs_per_sec: 2000,
             ui_dir: None,
+            mcp_allow_writes: false,
         }
     }
 }

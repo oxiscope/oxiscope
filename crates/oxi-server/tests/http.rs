@@ -1716,3 +1716,199 @@ async fn ui_dir_serves_nsh_bundle_rejects_traversal_and_enables_api_cors() {
     assert_eq!(cors.status(), StatusCode::OK);
     assert_eq!(cors.headers()["access-control-allow-origin"], "*");
 }
+
+#[derive(Clone, Default)]
+struct TestMcpClient;
+
+impl rmcp::ClientHandler for TestMcpClient {
+    fn get_info(&self) -> rmcp::model::ClientConfig {
+        rmcp::model::ClientConfig::default()
+    }
+}
+
+#[tokio::test]
+async fn mcp_streamable_http_enforces_bearer_auth_and_serves_tools_resources_prompts() {
+    use rmcp::ServiceExt;
+    use rmcp::transport::streamable_http_client::{
+        StreamableHttpClientTransport, StreamableHttpClientTransportConfig,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path()).unwrap();
+    let keys = store.credentials().unwrap();
+    store
+        .ingest(vec![json!({"message":"mcp http error"})])
+        .unwrap();
+    let issue_id = store.issues(1, 0).unwrap()["items"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let prof_payload = json!({
+        "profile_id": "99999999999949998999999999999999",
+        "transaction_id": "11111111111141118111111111111111",
+        "trace_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "transaction": "OrdersController#show",
+        "platform": "ruby",
+        "sample_count": 4,
+        "duration_ms": 40.0,
+        "in_app_sample_pct": 100.0,
+        "top_function": "TaxSignatureCalculator#compute_digest",
+        "top_functions": [{
+            "function": "TaxSignatureCalculator#compute_digest",
+            "filename": "app/services/tax_signature_calculator.rb",
+            "lineno": 8,
+            "in_app": true,
+            "self_samples": 4,
+            "total_samples": 4,
+            "self_pct": 100.0,
+            "total_pct": 100.0,
+            "self_ms": 40.0,
+            "total_ms": 40.0
+        }],
+        "frames": [],
+        "stacks": [],
+        "samples": []
+    })
+    .to_string();
+    let raw_tx = json!({
+        "event_id": "11111111111141118111111111111111",
+        "transaction": "OrdersController#show",
+        "spans": []
+    })
+    .to_string();
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    store
+        .flush_apm_batch(&oxi_catalog::apm::ApmFlushBatch {
+            traces: vec![oxi_catalog::apm::ApmTraceRecord {
+                event_id: "11111111111141118111111111111111".into(),
+                project_id: 1,
+                trace_id: Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into()),
+                transaction_name: "OrdersController#show".into(),
+                environment: "production".into(),
+                release_name: None,
+                platform: "ruby".into(),
+                op: "http.server".into(),
+                status: "ok".into(),
+                timestamp_ms: now_ms,
+                duration_us: 40_000,
+                db_us: 0,
+                view_us: 0,
+                cache_us: 0,
+                http_us: 0,
+                app_us: 40_000,
+                span_count: 1,
+                has_n_plus_one: false,
+                sample_reason: "profiled".into(),
+                payload_zstd: zstd::bulk::compress(raw_tx.as_bytes(), 1).unwrap(),
+            }],
+            profiles: vec![oxi_catalog::apm::ApmProfileRecord {
+                profile_id: "99999999999949998999999999999999".into(),
+                project_id: 1,
+                transaction_id: Some("11111111111141118111111111111111".into()),
+                trace_id: Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into()),
+                transaction_name: "OrdersController#show".into(),
+                environment: "production".into(),
+                release_name: None,
+                platform: "ruby".into(),
+                timestamp_ms: now_ms,
+                duration_us: 40_000,
+                sample_count: 4,
+                top_function: Some("TaxSignatureCalculator#compute_digest".into()),
+                payload_zstd: zstd::bulk::compress(prof_payload.as_bytes(), 1).unwrap(),
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+
+    let apm_cfg = oxi_server::ApmConfig {
+        mcp_allow_writes: true,
+        ..Default::default()
+    };
+    let app = oxi_server::router(
+        oxi_server::App::with_configs(store, oxi_server::IngestConfig::default(), apm_cfg).unwrap(),
+    );
+
+    // Unauthenticated POST /mcp must return 401 with WWW-Authenticate: Bearer.
+    let unauth = app
+        .clone()
+        .oneshot(
+            Request::post("/mcp")
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(unauth.headers()["www-authenticate"], "Bearer");
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let transport = StreamableHttpClientTransport::from_config(
+        StreamableHttpClientTransportConfig::with_uri(format!("http://{addr}/mcp"))
+            .auth_header(keys.api_token),
+    );
+    let client = TestMcpClient.serve(transport).await.unwrap();
+
+    let tools = client.list_all_tools().await.unwrap();
+    assert_eq!(tools.len(), 16);
+
+    let prof = client
+        .call_tool(
+            rmcp::model::CallToolRequestParams::new("get_trace_profile").with_arguments(
+                json!({"trace_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert!(
+        prof.content[0]
+            .as_text()
+            .unwrap()
+            .text
+            .contains("TaxSignatureCalculator#compute_digest")
+    );
+
+    let upd = client
+        .call_tool(
+            rmcp::model::CallToolRequestParams::new("update_issue_status").with_arguments(
+                json!({"issue_id": issue_id, "status": "resolved"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_ne!(upd.is_error, Some(true));
+
+    let res_list = client.list_all_resources().await.unwrap();
+    assert_eq!(res_list.len(), 2);
+    let status_res = client
+        .read_resource(rmcp::model::ReadResourceRequestParams::new(
+            "oxiscope://status",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(status_res.contents.len(), 1);
+
+    let prompt = client
+        .get_prompt(rmcp::model::GetPromptRequestParams::new("triage-project"))
+        .await
+        .unwrap();
+    assert!(!prompt.messages.is_empty());
+
+    client.cancel().await.unwrap();
+    server.abort();
+}

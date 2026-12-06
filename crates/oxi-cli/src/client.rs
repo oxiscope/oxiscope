@@ -684,6 +684,102 @@ impl Backend {
     }
 }
 
+impl oxi_mcp::McpBackend for Backend {
+    async fn queue_stats(&self) -> Result<Value> {
+        self.queue().await
+    }
+
+    async fn list_projects(&self) -> Result<Value> {
+        Ok(oxi_mcp::sanitize_projects_value(self.projects().await?))
+    }
+
+    async fn diagnose(&self, q: DiagnoseQuery) -> Result<Value> {
+        Self::diagnose(self, &q).await
+    }
+
+    async fn list_issues(&self, q: IssueListQuery) -> Result<Value> {
+        self.issues(&q).await
+    }
+
+    async fn issue_context(&self, issue_id: &str) -> Result<Value> {
+        Self::issue_context(self, issue_id).await
+    }
+
+    async fn update_issue_status(&self, issue_id: &str, status: &str) -> Result<Value> {
+        self.issue_set_status(issue_id, status).await
+    }
+
+    async fn get_event(&self, event_id: &str) -> Result<Value> {
+        self.event(event_id).await
+    }
+
+    async fn list_endpoints(&self, q: EndpointListQuery) -> Result<Value> {
+        self.endpoints(&q).await
+    }
+
+    async fn endpoint_detail(&self, q: EndpointDetailQuery) -> Result<Value> {
+        Self::endpoint_detail(self, &q).await
+    }
+
+    async fn list_n_plus_one(
+        &self,
+        project_id: i64,
+        environment: Option<String>,
+        since_ms: i64,
+        until_ms: i64,
+        limit: usize,
+    ) -> Result<Value> {
+        self.n_plus_one(
+            project_id,
+            environment.as_deref(),
+            since_ms,
+            until_ms,
+            limit,
+        )
+        .await
+    }
+
+    async fn get_trace(&self, trace_id: &str) -> Result<Value> {
+        self.trace(trace_id).await
+    }
+
+    async fn list_releases(
+        &self,
+        project_id: i64,
+        environment: Option<String>,
+        since_ms: i64,
+        until_ms: i64,
+        limit: usize,
+    ) -> Result<Value> {
+        self.releases(
+            project_id,
+            environment.as_deref(),
+            since_ms,
+            until_ms,
+            limit,
+        )
+        .await
+    }
+
+    async fn list_monitors(
+        &self,
+        project_id: i64,
+        environment: Option<String>,
+        limit: usize,
+    ) -> Result<Value> {
+        self.monitors(project_id, environment.as_deref(), limit)
+            .await
+    }
+
+    async fn query_logs(&self, q: LogListQuery) -> Result<Value> {
+        self.logs_query(&q).await
+    }
+
+    async fn list_log_patterns(&self, q: LogPatternQuery) -> Result<Value> {
+        self.logs_patterns(&q).await
+    }
+}
+
 async fn decode_http_response(
     resp: reqwest::Response,
     not_found_err: Option<(&'static str, &'static str)>,

@@ -364,6 +364,13 @@ async fn spawn_store_http_adapter(
                                 None => ("404 Not Found", json!({"error":"issue not found"})),
                             }
                         }
+                        ("GET", p) if p.starts_with("/api/v1/events/") => {
+                            let id = p.trim_start_matches("/api/v1/events/");
+                            match guard.event(id).unwrap() {
+                                Some(v) => ("200 OK", v),
+                                None => ("404 Not Found", json!({"error":"event not found"})),
+                            }
+                        }
                         ("POST", "/api/v1/projects") => {
                             let req: Value = serde_json::from_slice(body_bytes).unwrap();
                             let p = guard
@@ -668,6 +675,92 @@ async fn oxi_cli_local_and_remote_agent_workflows_and_logs() {
             extra,
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    // Remote stdio MCP via `oxi mcp --allow-writes` exercising all 15 McpBackend methods
+    let mcp_calls: Vec<(&str, Value)> = vec![
+        ("get_ingestion_status", json!({})),
+        ("list_projects", json!({})),
+        ("diagnose", json!({"project_id": 1})),
+        ("list_issues", json!({"project_id": 1})),
+        ("get_issue_context", json!({"issue_id": err_issue_id})),
+        (
+            "update_issue_status",
+            json!({"issue_id": err_issue_id, "status": "resolved"}),
+        ),
+        ("get_event", json!({"event_id": "missing"})),
+        ("list_endpoints", json!({"project_id": 1})),
+        (
+            "get_endpoint_detail",
+            json!({"transaction": "OrdersController#create"}),
+        ),
+        ("list_n_plus_one", json!({"project_id": 1})),
+        ("get_trace", json!({"trace_id": trace_id})),
+        ("list_releases", json!({"project_id": 1})),
+        ("list_monitors", json!({"project_id": 1})),
+        ("query_logs", json!({"project_id": 1})),
+        ("list_log_patterns", json!({"project_id": 1})),
+    ];
+    let mut mcp_input = String::from(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"oxi-e2e\",\"version\":\"1.0\"}}}\n\
+         {\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n",
+    );
+    for (idx, (tool_name, args)) in mcp_calls.iter().enumerate() {
+        let req_id = idx + 2;
+        mcp_input.push_str(&format!(
+            "{}\n",
+            json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "tools/call",
+                "params": { "name": tool_name, "arguments": args }
+            })
+        ));
+    }
+
+    let mut mcp_child = oxi(&cfg_dir)
+        .args(["mcp", "--allow-writes"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    mcp_child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(mcp_input.as_bytes())
+        .unwrap();
+    let mcp_out = mcp_child.wait_with_output().unwrap();
+    assert!(
+        mcp_out.status.success(),
+        "remote oxi mcp failed: {}",
+        String::from_utf8_lossy(&mcp_out.stderr)
+    );
+    let mcp_lines: Vec<Value> = String::from_utf8(mcp_out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(mcp_lines.len(), 1 + mcp_calls.len());
+    for (idx, (tool_name, _)) in mcp_calls.iter().enumerate() {
+        let req_id = (idx + 2) as i64;
+        let reply = mcp_lines
+            .iter()
+            .find(|l| l["id"].as_i64() == Some(req_id))
+            .unwrap_or_else(|| panic!("missing reply for {tool_name} id={req_id}"));
+        let expected_err = *tool_name == "get_event";
+        assert_eq!(
+            reply["result"]["isError"], expected_err,
+            "unexpected isError for {tool_name}: {reply}"
+        );
+        if *tool_name == "list_projects" {
+            assert!(
+                !reply["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("ingest_key")
+            );
+        }
     }
 
     let logout = oxi(&cfg_dir)
