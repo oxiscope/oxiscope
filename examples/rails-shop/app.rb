@@ -8,6 +8,7 @@ require "sidekiq"
 require "sentry-ruby"
 require "sentry-rails"
 require "sentry-sidekiq"
+require "oxiscope-rails"
 require "stackprof"
 require "tempfile"
 
@@ -89,33 +90,6 @@ module RailsShop
 
     seed!
     app.initialize!
-    @sql_backtrace_subscribed ||= begin
-      root_prefix = "#{__dir__}/"
-      ActiveSupport::Notifications.subscribe("sql.active_record") do |*args|
-        payload = args.last
-        next if payload.is_a?(Hash) && payload[:name] == "SCHEMA"
-
-        frames = []
-        caller_locations(2, 60)&.each do |loc|
-          abs = loc.absolute_path || loc.path.to_s
-          next unless abs.start_with?(root_prefix)
-          rel = abs.delete_prefix(root_prefix)
-          next if rel.start_with?("vendor/") || rel == "verify_e2e.rb" || rel == "seed_poc_demo.rb"
-
-          frames << "#{rel}:#{loc.lineno}:in `#{loc.base_label}'"
-          break if frames.length >= 8
-        end
-        next if frames.empty?
-
-        spans = Sentry.get_current_scope&.get_transaction&.span_recorder&.spans
-        span = spans&.reverse_each&.find { |s| s.op == "db.sql.active_record" }
-        if span
-          span.set_data("call_stack", frames)
-          span.set_data("code.stacktrace", frames.join("\n"))
-        end
-      end
-      true
-    end
     define_routes!(app)
     app
   end
@@ -251,9 +225,9 @@ class GraphqlController < ActionController::Base
     op_name = payload["operationName"].to_s
     slow = payload.dig("variables", "slow") == true
 
-    Sentry.with_child_span(op: "http.middleware", description: "Rack::Runtime") do
-      Sentry.with_child_span(op: "http.middleware", description: "Rack::ETag") do
-        Sentry.with_child_span(op: "http.middleware", description: "Rack::Attack") do
+    Oxiscope::Rails.trace_middleware("Rack::Runtime") do
+      Oxiscope::Rails.trace_middleware("Rack::ETag") do
+        Oxiscope::Rails.trace_middleware("Rack::Attack") do
           Sentry.with_child_span(op: "graphql.execute", description: "graphql.execute") do
             Sentry.with_child_span(op: "graphql.parse", description: "graphql.parse") do |sp|
               sp&.set_data("graphql.document", query_str)

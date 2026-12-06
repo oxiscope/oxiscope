@@ -1,9 +1,28 @@
 import { NextResponse } from "next/server";
-import { SpanKind, SpanStatusCode, context, trace } from "@opentelemetry/api";
+import { SpanKind, SpanStatusCode, Tracer, context, trace } from "@opentelemetry/api";
 import { resourceFromAttributes } from "@opentelemetry/resources";
 import { BasicTracerProvider, BatchSpanProcessor } from "@opentelemetry/sdk-trace-base";
 import { OTLPTraceExporter as OtlpProtoExporter } from "@opentelemetry/exporter-trace-otlp-proto";
 import { OTLPTraceExporter as OtlpJsonExporter } from "@opentelemetry/exporter-trace-otlp-http";
+import { OxiscopeSpanProcessor } from "@oxiscope/otel";
+
+async function syncWarehouseInventory(protoTracer: Tracer, parentCtx: ReturnType<typeof context.active>) {
+  for (let i = 1; i <= 6; i++) {
+    const dbSpan = protoTracer.startSpan(
+      "SELECT inventory",
+      {
+        kind: SpanKind.CLIENT,
+        attributes: {
+          "db.system": "postgresql",
+          "db.query.text": `SELECT "inventory".* FROM "inventory" WHERE "sku_id" = ${i}`,
+        },
+      },
+      parentCtx
+    );
+    await new Promise((r) => setTimeout(r, 1));
+    dbSpan.end();
+  }
+}
 
 export async function POST() {
   const oxiscopeUrl = process.env.OXISCOPE_URL;
@@ -27,7 +46,10 @@ export async function POST() {
   });
   const protoProvider = new BasicTracerProvider({
     resource: res,
-    spanProcessors: [new BatchSpanProcessor(protoExporter)],
+    spanProcessors: [
+      new OxiscopeSpanProcessor({ appRoot: process.cwd() }),
+      new BatchSpanProcessor(protoExporter),
+    ],
   });
   const protoTracer = protoProvider.getTracer("nextjs-web-otlp-proto");
   const parentSpan = protoTracer.startSpan("POST /api/otlp-sync", {
@@ -37,23 +59,7 @@ export async function POST() {
   const parentCtx = trace.setSpan(context.active(), parentSpan);
   const protoTraceId = parentSpan.spanContext().traceId;
 
-  for (let i = 1; i <= 6; i++) {
-    const dbSpan = protoTracer.startSpan(
-      "SELECT inventory",
-      {
-        kind: SpanKind.CLIENT,
-        attributes: {
-          "db.system": "postgresql",
-          "db.query.text": `SELECT "inventory".* FROM "inventory" WHERE "sku_id" = ${i}`,
-          "code.filepath": "app/api/otlp-sync/route.ts",
-          "code.lineno": 42,
-        },
-      },
-      parentCtx
-    );
-    await new Promise((r) => setTimeout(r, 1));
-    dbSpan.end();
-  }
+  await syncWarehouseInventory(protoTracer, parentCtx);
   parentSpan.recordException(new Error("OtelSyncTimeout: upstream warehouse locked"));
   parentSpan.setStatus({ code: SpanStatusCode.ERROR, message: "warehouse timeout" });
   parentSpan.end();

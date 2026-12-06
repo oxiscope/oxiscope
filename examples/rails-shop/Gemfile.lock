@@ -1,3 +1,8 @@
+PATH
+  remote: ../../sdks/ruby/oxiscope-rails
+  specs:
+    oxiscope-rails (0.1.0)
+
 GEM
   remote: https://rubygems.org/
   specs:
@@ -252,6 +257,7 @@ PLATFORMS
   x86_64-linux-musl
 
 DEPENDENCIES
+  oxiscope-rails!
   puma
   rackup
   rails (~> 8.0)
@@ -310,6 +316,7 @@ CHECKSUMS
   nokogiri (1.19.7-x86_64-darwin) sha256=508e81e8c5f84aaa240dce981bf1c43faae60808726f0ce7024ee92effc5cafe
   nokogiri (1.19.7-x86_64-linux-gnu) sha256=25865ccb462f714e712fdf8906fde07849cb6704a808e3d629d75baa5af5dd3b
   nokogiri (1.19.7-x86_64-linux-musl) sha256=464d1f3dfb0d53cf54c0c6a7e23e8e91cf68ec3cafc2b27dc4a7682f2d9bf546
+  oxiscope-rails (0.1.0)
   pp (0.6.4) sha256=dfcb0fce700c41456265922884f9fe195d7fbb0674a3578e6c0f69588e82b570
   prettyprint (0.2.1) sha256=d555d57ea6d7cf001d4774b693546a6bd88bec1e778ddffb5c60b68ceec4b7d4
   prism (2.1.0-aarch64-linux-gnu) sha256=808dddc72def68e1a0463689414c97e0ba211938eddbab05387a4844aa2b3ec2

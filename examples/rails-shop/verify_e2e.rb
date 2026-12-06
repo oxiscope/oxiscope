@@ -325,6 +325,8 @@ Dir.mktmpdir("oxiscope-rails-e2e-") do |tmpdir|
     raise "Expected platform == ruby on OrdersController#show" unless orders_ep["platform"] == "ruby"
     raise "Expected impact_score & user_misery & apdex on OrdersController#show" unless orders_ep.key?("impact_score") && orders_ep.key?("user_misery") && orders_ep.key?("apdex")
     raise "Expected breakdown_ms.app on OrdersController#show" unless orders_ep.dig("breakdown_ms", "app").is_a?(Numeric)
+    reports_ep = endpoints["items"].find { |i| i["transaction"] == "ReportsController#heavy" }
+    raise "Expected automatic oxiscope-rails allocations >= 500 on ReportsController#heavy; got #{reports_ep}" unless reports_ep && reports_ep["avg_allocations"].to_f >= 500
 
     job_endpoints = http_json(:get, "#{base_url}/api/v1/apm/endpoints?project_id=#{project_id}&op_class=job&limit=50", token: api_token)
     job_names = job_endpoints.fetch("items").map { |i| i["transaction"] }
