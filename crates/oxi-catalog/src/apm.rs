@@ -1907,11 +1907,12 @@ impl Store {
 
 pub fn infer_git_sha_from_release(release_name: &str) -> Option<String> {
     let trimmed = release_name.trim();
-    let candidate = trimmed
-        .rsplit_once('@')
+    let after_at = trimmed.rsplit_once('@').map(|(_, r)| r).unwrap_or(trimmed);
+    let candidate = after_at
+        .rsplit_once("-g")
         .map(|(_, r)| r)
-        .or_else(|| trimmed.rsplit_once("-g").map(|(_, r)| r))
-        .unwrap_or(trimmed);
+        .or_else(|| after_at.rsplit_once('+').map(|(_, r)| r))
+        .unwrap_or(after_at);
     let len = candidate.len();
     if (7..=40).contains(&len)
         && candidate.bytes().all(|b| b.is_ascii_hexdigit())

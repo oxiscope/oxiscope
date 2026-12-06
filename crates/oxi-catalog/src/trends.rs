@@ -776,5 +776,13 @@ mod tests {
             Some("deadbeef12")
         );
         assert_eq!(crate::apm::infer_git_sha_from_release("web@1.0.0"), None);
+        assert_eq!(
+            crate::apm::infer_git_sha_from_release("rails-shop@0.9.0-gdeadbeef").as_deref(),
+            Some("deadbeef")
+        );
+        assert_eq!(
+            crate::apm::infer_git_sha_from_release("rails-shop@1.0.0+deadbeef").as_deref(),
+            Some("deadbeef")
+        );
     }
 }
