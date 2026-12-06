@@ -5,7 +5,10 @@
 
 use crate::{
     DecodeError,
-    apm::{ExtractedTransaction, MAX_SPANS_PER_TX, SpanMetricInput, compute_span_metrics},
+    apm::{
+        ExtractedTransaction, MAX_SPANS_PER_TX, SpanMetricInput, compute_span_metrics,
+        infer_segment, promote_graphql_transaction_name, split_sk_segment,
+    },
     decompress_if_needed,
     logs::{ExtractedLog, RawLogInput, build_extracted_log},
 };
@@ -581,7 +584,8 @@ fn build_transactions_and_events(spans: Vec<NormSpan>) -> Result<OtlpDecoded, De
         let duration_us = tx_end_us.saturating_sub(tx_start_us).max(0) as u64;
         let timestamp_ms = tx_end_us / 1000;
 
-        let tx_name: String = transaction_name_for_span(&root).chars().take(240).collect();
+        let raw_tx_name = transaction_name_for_span(&root);
+        let (base_tx_name, inline_seg) = split_sk_segment(&raw_tx_name);
         let op = sentry_op_for_span(&root);
         let has_err = root.status_code == 2
             || group.iter().any(|s| s.status_code == 2)
@@ -603,6 +607,26 @@ fn build_transactions_and_events(spans: Vec<NormSpan>) -> Result<OtlpDecoded, De
             .take(MAX_SPANS_PER_TX)
             .map(|s| extract_otel_call_stack(&s.attrs))
             .collect();
+
+        let promoted_name = promote_graphql_transaction_name(
+            &base_tx_name,
+            &op,
+            attr_str(&root.attrs, "graphql.operation.name"),
+            attr_str(&root.attrs, "graphql.document"),
+            group
+                .iter()
+                .take(MAX_SPANS_PER_TX)
+                .enumerate()
+                .map(|(i, s)| {
+                    (
+                        child_ops[i].as_str(),
+                        Some(s.name.as_str()),
+                        attr_str(&s.attrs, "graphql.operation.name"),
+                        attr_str(&s.attrs, "graphql.document"),
+                    )
+                }),
+        );
+        let tx_name: String = promoted_name.chars().take(240).collect();
 
         let metrics = compute_span_metrics(
             group
@@ -629,6 +653,25 @@ fn build_transactions_and_events(spans: Vec<NormSpan>) -> Result<OtlpDecoded, De
             tx_start_us,
             tx_end_us,
             duration_us,
+        );
+
+        let explicit_seg = inline_seg.as_deref().or_else(|| {
+            attr_str(&root.attrs, "oxiscope.segment").or_else(|| attr_str(&root.attrs, "segment"))
+        });
+        let content_type = attr_str(&root.attrs, "http.response.content_type")
+            .or_else(|| attr_str(&root.attrs, "http.response.header.content-type"))
+            .or_else(|| {
+                group
+                    .iter()
+                    .find_map(|s| attr_str(&s.attrs, "http.response.content_type"))
+            });
+        let segment = infer_segment(
+            explicit_seg,
+            has_err,
+            &tx_name,
+            &op,
+            content_type,
+            metrics.view_us,
         );
 
         let event_id = uuid::Uuid::new_v4().simple().to_string();
@@ -661,6 +704,7 @@ fn build_transactions_and_events(spans: Vec<NormSpan>) -> Result<OtlpDecoded, De
             "tags": {
                 "service.name": root.service_name,
                 "ingest.protocol": "otlp",
+                "oxiscope.segment": segment,
             },
             "contexts": {
                 "trace": {
@@ -677,6 +721,7 @@ fn build_transactions_and_events(spans: Vec<NormSpan>) -> Result<OtlpDecoded, De
             event_id,
             trace_id: Some(trace_id),
             transaction_name: tx_name,
+            segment,
             environment: root.environment,
             release_name: root.release,
             platform: root.platform,
@@ -1726,5 +1771,44 @@ mod tests {
         );
         assert!(decode_otlp_logs(b"{bad", "", "application/json").is_err());
         assert!(decode_otlp_logs(b"\xff\xff\xff", "", "application/x-protobuf").is_err());
+    }
+
+    #[test]
+    fn promotes_otlp_graphql_operations_and_infers_segments() {
+        let json_trace = serde_json::json!({
+            "resourceSpans": [{
+                "resource": {
+                    "attributes": [
+                        {"key": "service.name", "value": {"stringValue": "nextjs-web"}},
+                        {"key": "telemetry.sdk.language", "value": {"stringValue": "nodejs"}}
+                    ]
+                },
+                "scopeSpans": [{
+                    "spans": [
+                        {
+                            "traceId": "11112222333344445555666677778888",
+                            "spanId": "1111111111111111",
+                            "name": "POST /graphql",
+                            "kind": "SPAN_KIND_SERVER",
+                            "startTimeUnixNano": "1764974880000000000",
+                            "endTimeUnixNano": "1764974880050000000",
+                            "attributes": [
+                                {"key": "http.request.method", "value": {"stringValue": "POST"}},
+                                {"key": "url.path", "value": {"stringValue": "/graphql"}},
+                                {"key": "graphql.operation.name", "value": {"stringValue": "GetCatalog"}}
+                            ]
+                        }
+                    ]
+                }]
+            }]
+        });
+        let decoded =
+            decode_otlp_traces(json_trace.to_string().as_bytes(), "", "application/json").unwrap();
+        assert_eq!(decoded.transactions.len(), 1);
+        assert_eq!(
+            decoded.transactions[0].transaction_name,
+            "graphql:GetCatalog"
+        );
+        assert_eq!(decoded.transactions[0].segment, "json");
     }
 }

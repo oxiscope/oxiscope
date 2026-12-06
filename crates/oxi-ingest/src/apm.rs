@@ -201,6 +201,7 @@ pub struct ExtractedTransaction {
     pub event_id: String,
     pub trace_id: Option<String>,
     pub transaction_name: String,
+    pub segment: String,
     pub environment: String,
     pub release_name: Option<String>,
     pub platform: String,
@@ -576,14 +577,30 @@ pub fn extract_transaction(
         .unwrap_or(200);
     let is_error = !matches!(status.as_str(), "" | "ok" | "cancelled") || http_status >= 500;
 
-    let transaction_name = raw
+    let raw_tx_name = raw
         .transaction
         .as_deref()
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or("<unlabeled>")
-        .chars()
-        .take(240)
-        .collect();
+        .unwrap_or("<unlabeled>");
+    let (base_tx_name, inline_seg) = split_sk_segment(raw_tx_name);
+    let gql_ctx = raw.contexts.as_ref().and_then(|c| c.graphql.as_ref());
+    let promoted_name = promote_graphql_transaction_name(
+        &base_tx_name,
+        &op,
+        gql_ctx.and_then(|g| g.operation_name.as_deref()),
+        gql_ctx.and_then(|g| g.document.as_deref()),
+        raw.spans.iter().map(|s| {
+            let d = s.data.as_ref();
+            (
+                s.op.as_deref().unwrap_or(""),
+                s.description.as_deref(),
+                d.and_then(|x| x.graphql_operation_name.as_deref()),
+                d.and_then(|x| x.graphql_document.as_deref()),
+            )
+        }),
+    );
+    let transaction_name: String = promoted_name.chars().take(240).collect();
+
     let environment = raw
         .environment
         .as_deref()
@@ -633,6 +650,33 @@ pub fn extract_transaction(
     });
     let metrics = compute_span_metrics(span_inputs, tx_start, tx_end, duration_us);
 
+    let tag_seg = raw
+        .tags
+        .get("oxiscope.segment")
+        .or_else(|| raw.tags.get("segment"))
+        .and_then(Value::as_str);
+    let response_ct = raw
+        .contexts
+        .as_ref()
+        .and_then(|c| c.response.as_ref())
+        .and_then(|r| r.headers.as_ref())
+        .and_then(extract_content_type_from_headers)
+        .or_else(|| {
+            raw.spans.iter().find_map(|s| {
+                s.data
+                    .as_ref()
+                    .and_then(|d| d.http_response_content_type.as_deref())
+            })
+        });
+    let segment = infer_segment(
+        inline_seg.as_deref().or(tag_seg),
+        is_error,
+        &transaction_name,
+        &op,
+        response_ct,
+        metrics.view_us,
+    );
+
     let measurement_allocs = raw
         .measurements
         .as_ref()
@@ -643,10 +687,27 @@ pub fn extract_transaction(
     let allocations = measurement_allocs.max(metrics.span_allocations);
     let span_count = raw.spans.len().min(u32::MAX as usize) as u32;
 
+    let raw_payload = if transaction_name != raw_tx_name {
+        if let Ok(mut doc) = serde_json::from_slice::<Value>(payload) {
+            if let Some(obj) = doc.as_object_mut() {
+                obj.insert(
+                    "transaction".into(),
+                    Value::String(transaction_name.clone()),
+                );
+            }
+            doc.to_string().into_bytes()
+        } else {
+            payload.to_vec()
+        }
+    } else {
+        payload.to_vec()
+    };
+
     Ok(ExtractedTransaction {
         event_id,
         trace_id,
         transaction_name,
+        segment,
         environment,
         release_name,
         platform,
@@ -664,7 +725,7 @@ pub fn extract_transaction(
         allocations,
         has_n_plus_one: metrics.has_n_plus_one,
         sql_groups: metrics.sql_groups,
-        raw_payload: payload.to_vec(),
+        raw_payload,
     })
 }
 
@@ -805,7 +866,7 @@ pub fn extract_span_v2_transactions(
             .filter(|s| !s.is_empty())
             .unwrap_or("default")
             .to_owned();
-        let transaction_name: String = span_v2_attr_str(&root.attributes, "sentry.segment.name")
+        let raw_tx_name = span_v2_attr_str(&root.attributes, "sentry.segment.name")
             .or(root.name.as_deref())
             .or_else(|| {
                 spans
@@ -818,10 +879,27 @@ pub fn extract_span_v2_transactions(
                     .and_then(Value::as_str)
             })
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or("<unlabeled>")
-            .chars()
-            .take(240)
-            .collect();
+            .unwrap_or("<unlabeled>");
+        let (base_tx_name, inline_seg) = split_sk_segment(raw_tx_name);
+        let promoted_name = promote_graphql_transaction_name(
+            &base_tx_name,
+            &root_op,
+            span_v2_attr_str(&root.attributes, "graphql.operation.name"),
+            span_v2_attr_str(&root.attributes, "graphql.document"),
+            spans.iter().map(|s| {
+                let s_op =
+                    s.op.as_deref()
+                        .or_else(|| span_v2_attr_str(&s.attributes, "sentry.op"))
+                        .unwrap_or("");
+                (
+                    s_op,
+                    s.name.as_deref(),
+                    span_v2_attr_str(&s.attributes, "graphql.operation.name"),
+                    span_v2_attr_str(&s.attributes, "graphql.document"),
+                )
+            }),
+        );
+        let transaction_name: String = promoted_name.chars().take(240).collect();
         let environment: String = span_v2_attr_str(&root.attributes, "sentry.environment")
             .or_else(|| {
                 header_trace
@@ -1015,10 +1093,31 @@ pub fn extract_span_v2_transactions(
             "spans": sentry_spans,
         });
 
+        let explicit_seg = inline_seg.as_deref().or_else(|| {
+            span_v2_attr_str(&root.attributes, "oxiscope.segment")
+                .or_else(|| span_v2_attr_str(&root.attributes, "segment"))
+        });
+        let content_type = span_v2_attr_str(&root.attributes, "http.response.content_type")
+            .or_else(|| span_v2_attr_str(&root.attributes, "http.response.header.content-type"))
+            .or_else(|| {
+                spans
+                    .iter()
+                    .find_map(|s| span_v2_attr_str(&s.attributes, "http.response.content_type"))
+            });
+        let segment = infer_segment(
+            explicit_seg,
+            is_error,
+            &transaction_name,
+            &root_op,
+            content_type,
+            metrics.view_us,
+        );
+
         out.push(ExtractedTransaction {
             event_id,
             trace_id,
             transaction_name,
+            segment,
             environment,
             release_name,
             platform,
@@ -1682,6 +1781,243 @@ pub fn sql_fingerprint(normalized: &str) -> String {
     hex.as_str()[..16].to_owned()
 }
 
+fn sanitize_segment(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+        .take(24)
+        .collect();
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+/// Split an optional Skylight-style inline `<sk-segment>VALUE</sk-segment>` suffix.
+pub fn split_sk_segment(raw_name: &str) -> (String, Option<String>) {
+    const OPEN: &str = "<sk-segment>";
+    const CLOSE: &str = "</sk-segment>";
+    let trimmed = raw_name.trim();
+    if let Some(start) = trimmed.find(OPEN)
+        && let Some(rel_end) = trimmed[start + OPEN.len()..].find(CLOSE)
+    {
+        let seg_raw = &trimmed[start + OPEN.len()..start + OPEN.len() + rel_end];
+        let mut base = String::with_capacity(trimmed.len());
+        base.push_str(&trimmed[..start]);
+        base.push_str(&trimmed[start + OPEN.len() + rel_end + CLOSE.len()..]);
+        let clean_base = base.trim();
+        return (
+            if clean_base.is_empty() {
+                "<unlabeled>".to_owned()
+            } else {
+                clean_base.to_owned()
+            },
+            sanitize_segment(seg_raw),
+        );
+    }
+    (trimmed.to_owned(), None)
+}
+
+pub fn normalize_graphql_op_candidate(raw: &str) -> Option<String> {
+    let mut s = raw.trim();
+    for prefix in [
+        "graphql.execute_query:",
+        "execute_query.graphql:",
+        "graphql.query:",
+        "graphql.mutation:",
+        "graphql.subscription:",
+        "query ",
+        "mutation ",
+        "subscription ",
+    ] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.trim_start();
+            break;
+        }
+    }
+    let token_end = s
+        .find(|c: char| c.is_whitespace() || matches!(c, '(' | '{' | '@'))
+        .unwrap_or(s.len());
+    let tok = s[..token_end].trim();
+    if tok.is_empty()
+        || matches!(
+            tok.to_ascii_lowercase().as_str(),
+            "anonymous" | "<anonymous>" | "[anonymous]"
+        )
+    {
+        return Some("[anonymous]".to_owned());
+    }
+    if tok
+        .chars()
+        .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-'))
+    {
+        return Some(tok.chars().take(120).collect());
+    }
+    None
+}
+
+pub fn parse_graphql_document_operation(doc: &str) -> Option<String> {
+    let mut rest = doc.trim_start();
+    while rest.starts_with('#') {
+        match rest.find('\n') {
+            Some(nl) => rest = rest[nl + 1..].trim_start(),
+            None => return None,
+        }
+    }
+    if rest.is_empty() {
+        return None;
+    }
+    if rest.starts_with('{') {
+        return Some("[anonymous]".to_owned());
+    }
+    for kw in ["query", "mutation", "subscription"] {
+        if let Some(after) = rest.strip_prefix(kw) {
+            let next = after.chars().next()?;
+            if next == '{' || next == '(' || next == '@' {
+                return Some("[anonymous]".to_owned());
+            }
+            if next.is_whitespace() {
+                let after_ws = after.trim_start();
+                if after_ws.starts_with('{') || after_ws.starts_with('(') {
+                    return Some("[anonymous]".to_owned());
+                }
+                return normalize_graphql_op_candidate(after_ws);
+            }
+        }
+    }
+    None
+}
+
+pub fn promote_graphql_transaction_name<'a>(
+    base_name: &str,
+    root_op: &str,
+    explicit_op_name: Option<&str>,
+    explicit_doc: Option<&str>,
+    spans: impl Iterator<Item = (&'a str, Option<&'a str>, Option<&'a str>, Option<&'a str>)>,
+) -> String {
+    if base_name.starts_with("graphql:") {
+        return base_name.to_owned();
+    }
+    let mut resolved = explicit_op_name.and_then(normalize_graphql_op_candidate);
+    let mut doc_candidate = explicit_doc.and_then(parse_graphql_document_operation);
+    let mut saw_gql_span = false;
+
+    for (span_op, span_desc, span_gql_name, span_gql_doc) in spans {
+        if span_op.starts_with("graphql") || span_op.contains("graphql") {
+            saw_gql_span = true;
+        }
+        if resolved.is_none()
+            && let Some(n) = span_gql_name.and_then(normalize_graphql_op_candidate)
+        {
+            resolved = Some(n);
+        }
+        if resolved.is_none()
+            && matches!(
+                span_op,
+                "graphql.execute_query"
+                    | "execute_query.graphql"
+                    | "graphql.query"
+                    | "graphql.mutation"
+                    | "graphql.subscription"
+                    | "graphql.operation"
+            )
+            && let Some(desc) = span_desc
+            && let Some(n) = normalize_graphql_op_candidate(desc)
+        {
+            resolved = Some(n);
+        }
+        if doc_candidate.is_none()
+            && let Some(doc) = span_gql_doc.and_then(parse_graphql_document_operation)
+        {
+            doc_candidate = Some(doc);
+        }
+    }
+
+    let op_name = resolved.or(doc_candidate);
+    let lower_base = base_name.to_ascii_lowercase();
+    let is_gql_tx = base_name == "<unlabeled>"
+        || lower_base.contains("graphql")
+        || root_op.starts_with("graphql")
+        || saw_gql_span;
+    if is_gql_tx {
+        if let Some(name) = op_name {
+            return format!("graphql:{name}");
+        }
+        if saw_gql_span {
+            return "graphql:[anonymous]".to_owned();
+        }
+    }
+    base_name.to_owned()
+}
+
+pub fn infer_segment(
+    explicit_seg: Option<&str>,
+    is_error: bool,
+    tx_name: &str,
+    op: &str,
+    content_type: Option<&str>,
+    view_us: u64,
+) -> String {
+    if let Some(seg) = explicit_seg.and_then(sanitize_segment) {
+        return seg;
+    }
+    if is_error {
+        return "error".to_owned();
+    }
+    if let Some(ct) = content_type {
+        let low = ct.to_ascii_lowercase();
+        if low.contains("json") {
+            return "json".to_owned();
+        }
+        if low.contains("html") {
+            return "html".to_owned();
+        }
+        if low.contains("xml") {
+            return "xml".to_owned();
+        }
+        if low.contains("text/plain") {
+            return "text".to_owned();
+        }
+    }
+    if tx_name.starts_with("graphql:") {
+        return "json".to_owned();
+    }
+    if view_us > 0 && (op.starts_with("http") || op == "default") {
+        return "html".to_owned();
+    }
+    if op.starts_with("queue")
+        || op.contains("sidekiq")
+        || op.contains("active_job")
+        || op.starts_with("job")
+        || op.starts_with("messaging.process")
+    {
+        return "job".to_owned();
+    }
+    if op == "pageload" || op == "navigation" || op.starts_with("ui.") || op.starts_with("browser.")
+    {
+        return "browser".to_owned();
+    }
+    if op.starts_with("rpc.") {
+        return "rpc".to_owned();
+    }
+    if tx_name.contains("Api::") || tx_name.contains("/api/") {
+        return "json".to_owned();
+    }
+    "ok".to_owned()
+}
+
+fn extract_content_type_from_headers(headers: &Value) -> Option<&str> {
+    if let Some(map) = headers.as_object() {
+        for (k, v) in map {
+            if k.eq_ignore_ascii_case("content-type")
+                && let Some(s) = v.as_str()
+            {
+                return Some(s);
+            }
+        }
+    }
+    None
+}
+
 fn merge_intervals(mut intervals: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
     if intervals.is_empty() {
         return intervals;
@@ -1784,6 +2120,8 @@ struct RawTransaction {
     timestamp: Option<EpochMicros>,
     contexts: Option<RawContexts>,
     #[serde(default)]
+    tags: HashMap<String, Value>,
+    #[serde(default)]
     spans: Vec<RawSpan>,
     measurements: Option<HashMap<String, RawMeasurement>>,
 }
@@ -1792,6 +2130,13 @@ struct RawTransaction {
 struct RawContexts {
     trace: Option<RawTraceContext>,
     response: Option<RawResponseContext>,
+    graphql: Option<RawGraphqlContext>,
+}
+
+#[derive(Deserialize)]
+struct RawGraphqlContext {
+    operation_name: Option<String>,
+    document: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1804,6 +2149,7 @@ struct RawTraceContext {
 #[derive(Deserialize)]
 struct RawResponseContext {
     status_code: Option<u16>,
+    headers: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -1845,6 +2191,12 @@ struct RawSpanData {
     source: Option<String>,
     #[serde(rename = "ruby.allocations")]
     ruby_allocations: Option<u64>,
+    #[serde(rename = "graphql.operation.name")]
+    graphql_operation_name: Option<String>,
+    #[serde(rename = "graphql.document")]
+    graphql_document: Option<String>,
+    #[serde(rename = "http.response.content_type")]
+    http_response_content_type: Option<String>,
 }
 
 #[cfg(test)]
@@ -2118,5 +2470,69 @@ mod tests {
             extracted.sql_groups[0].source_location.as_deref(),
             Some("app/services/catalog_pricing_service.rb:12 in line_item_payload")
         );
+    }
+
+    #[test]
+    fn promotes_graphql_operations_and_infers_segments() {
+        let tx = json!({
+            "event_id": "c73646571773420fa4932148737b6799",
+            "type": "transaction",
+            "platform": "ruby",
+            "transaction": "School::GraphqlController#execute",
+            "start_timestamp": 1764974880.000,
+            "timestamp": 1764974880.060,
+            "contexts": { "trace": { "op": "http.server", "status": "ok" } },
+            "spans": [
+                {
+                    "op": "graphql.execute_query",
+                    "description": "graphql.execute_query: CreateCheckout",
+                    "start_timestamp": 1764974880.010,
+                    "timestamp": 1764974880.055
+                }
+            ]
+        });
+        let ext = extract_transaction(tx.to_string().as_bytes(), &json!({})).unwrap();
+        assert_eq!(ext.transaction_name, "graphql:CreateCheckout");
+        assert_eq!(ext.segment, "json");
+        let stored: Value = serde_json::from_slice(&ext.raw_payload).unwrap();
+        assert_eq!(stored["transaction"], "graphql:CreateCheckout");
+
+        let anon_tx = json!({
+            "event_id": "d73646571773420fa4932148737b6799",
+            "type": "transaction",
+            "platform": "ruby",
+            "transaction": "POST /graphql",
+            "start_timestamp": 1764974880.000,
+            "timestamp": 1764974880.030,
+            "contexts": { "trace": { "op": "http.server", "status": "ok" } },
+            "spans": [
+                {
+                    "op": "graphql.parse",
+                    "description": "graphql.parse",
+                    "data": { "graphql.document": "{ viewer { id } }" },
+                    "start_timestamp": 1764974880.005,
+                    "timestamp": 1764974880.010
+                }
+            ]
+        });
+        let anon_ext = extract_transaction(anon_tx.to_string().as_bytes(), &json!({})).unwrap();
+        assert_eq!(anon_ext.transaction_name, "graphql:[anonymous]");
+        assert_eq!(anon_ext.segment, "json");
+
+        let err_tx = json!({
+            "event_id": "e73646571773420fa4932148737b6799",
+            "type": "transaction",
+            "platform": "ruby",
+            "transaction": "CheckoutsController#create",
+            "start_timestamp": 1764974880.000,
+            "timestamp": 1764974880.020,
+            "contexts": { "trace": { "op": "http.server", "status": "internal_error" }, "response": { "status_code": 500 } }
+        });
+        let err_ext = extract_transaction(err_tx.to_string().as_bytes(), &json!({})).unwrap();
+        assert_eq!(err_ext.segment, "error");
+
+        let (base, seg) = split_sk_segment("OrdersController#show<sk-segment>html</sk-segment>");
+        assert_eq!(base, "OrdersController#show");
+        assert_eq!(seg.as_deref(), Some("html"));
     }
 }
