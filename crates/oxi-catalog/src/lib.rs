@@ -50,6 +50,21 @@ pub struct Store {
     directory: PathBuf,
     diagnostics_enabled: bool,
     last_write: Option<WriteDiagnostics>,
+    pub(crate) high_allocations_warn: u64,
+    pub(crate) high_allocations_critical: u64,
+}
+
+fn default_alloc_thresholds_from_env() -> (u64, u64) {
+    let warn = std::env::var("OXISCOPE_HIGH_ALLOCATIONS_WARN")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(apm::HIGH_ALLOCATIONS_WARN);
+    let crit = std::env::var("OXISCOPE_HIGH_ALLOCATIONS_CRITICAL")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(apm::HIGH_ALLOCATIONS_CRITICAL);
+    let critical = if warn > 0 { crit.max(warn) } else { crit };
+    (warn, critical)
 }
 
 /// Successful write timing; commit includes SQLite's automatic checkpoint work.
@@ -446,12 +461,82 @@ impl Store {
             )?;
             tx.commit()?;
         }
+        let (high_allocations_warn, high_allocations_critical) =
+            default_alloc_thresholds_from_env();
         Ok(Self {
             conn,
             directory: dir.to_path_buf(),
             diagnostics_enabled: false,
             last_write: None,
+            high_allocations_warn,
+            high_allocations_critical,
         })
+    }
+
+    pub fn set_allocation_thresholds(&mut self, warn: u64, critical: u64) {
+        self.high_allocations_warn = warn;
+        self.high_allocations_critical = if warn > 0 {
+            critical.max(warn)
+        } else {
+            critical
+        };
+    }
+
+    pub fn allocation_thresholds(&self) -> (u64, u64) {
+        (self.high_allocations_warn, self.high_allocations_critical)
+    }
+
+    pub fn online_backup(&self, dest: &Path) -> Result<Value> {
+        ensure!(
+            !dest.as_os_str().is_empty(),
+            "backup destination path must not be empty"
+        );
+        if let Some(parent) = dest.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let tmp_name = format!(
+            ".{}.oxiscope-tmp-{}",
+            dest.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("backup.sqlite"),
+            Uuid::new_v4()
+        );
+        let tmp_path = dest.with_file_name(tmp_name);
+        let _ = std::fs::remove_file(&tmp_path);
+        let tmp_str = tmp_path
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("backup destination path must be valid UTF-8"))?;
+        let res = (|| -> Result<Value> {
+            self.conn.execute("VACUUM INTO ?1", params![tmp_str])?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600))?;
+            }
+            {
+                let verify_conn = Connection::open_with_flags(
+                    &tmp_path,
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                )?;
+                let check: String =
+                    verify_conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+                ensure!(check == "ok", "backup integrity_check failed: {check}");
+            }
+            let bytes = std::fs::metadata(&tmp_path)?.len();
+            std::fs::rename(&tmp_path, dest)?;
+            Ok(json!({
+                "status": "ok",
+                "backup_path": dest.display().to_string(),
+                "bytes": bytes,
+                "schema_version": 8,
+            }))
+        })();
+        if res.is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+        res
     }
 
     /// Opt in to one overwritten timing sample per enqueue/drain call.
@@ -2146,6 +2231,20 @@ mod apm_tests {
             .unwrap();
         assert_ne!(diag["health_status"], "healthy");
         assert!(!diag["findings"].as_array().unwrap().is_empty());
+
+        // Test online backup snapshot and configurable allocation thresholds
+        let backup_file = dir.path().join("backups/snap.sqlite");
+        let backup_res = store.online_backup(&backup_file).unwrap();
+        assert_eq!(backup_res["status"], "ok");
+        assert!(backup_res["bytes"].as_u64().unwrap() > 0);
+        let snap_dir = tempfile::tempdir().unwrap();
+        std::fs::copy(&backup_file, snap_dir.path().join("oxiscope.sqlite")).unwrap();
+        let mut snap_store = Store::open(snap_dir.path()).unwrap();
+        assert_eq!(snap_store.projects().unwrap().len(), 2);
+        snap_store.set_allocation_thresholds(100_000, 250_000);
+        assert_eq!(snap_store.allocation_thresholds(), (100_000, 250_000));
+        snap_store.set_allocation_thresholds(0, 0);
+        assert_eq!(snap_store.allocation_thresholds(), (0, 0));
 
         let pruned = store.prune_apm(now_ms + 1, bucket_minute + 1, 100).unwrap();
         assert_eq!(pruned["deleted_traces"], 1);

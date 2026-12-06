@@ -253,15 +253,16 @@ impl Store {
                     .and_then(|d| d["release"].as_str().map(str::to_owned))
             });
 
+        let alloc_thresholds = (self.high_allocations_warn, self.high_allocations_critical);
         let mut anomalies = Vec::new();
         if cmp_mode != "insufficient_baseline" {
             collect_window_anomalies(
                 tx_filter.as_deref(),
                 &base_acc,
                 &cmp_cur_acc,
-                base_mins,
-                cur_mins,
+                (base_mins, cur_mins),
                 suspected_release.as_deref(),
+                alloc_thresholds,
                 &mut anomalies,
             );
         }
@@ -301,9 +302,9 @@ impl Store {
                     Some(tx_name),
                     &b_ep,
                     &c_ep,
-                    b_m,
-                    c_m,
+                    (b_m, c_m),
                     suspected_release.as_deref(),
+                    alloc_thresholds,
                     &mut anomalies,
                 );
 
@@ -543,9 +544,9 @@ fn collect_window_anomalies(
     tx_name: Option<&str>,
     base: &WindowAccum,
     cur: &WindowAccum,
-    base_mins: f64,
-    cur_mins: f64,
+    (base_mins, cur_mins): (f64, f64),
     suspected_release: Option<&str>,
+    (alloc_warn, alloc_critical): (u64, u64),
     out: &mut Vec<Value>,
 ) {
     let scope = tx_name.unwrap_or("project");
@@ -605,12 +606,13 @@ fn collect_window_anomalies(
     }
 
     if let Some(alloc_pct) = pct_change(base.avg_allocations() as f64, cur.avg_allocations() as f64)
-        && cur.avg_allocations() >= crate::apm::HIGH_ALLOCATIONS_WARN
+        && alloc_warn > 0
+        && cur.avg_allocations() >= alloc_warn
         && alloc_pct >= 50.0
     {
         out.push(json!({
             "kind": "allocation_regression",
-            "severity": if cur.avg_allocations() >= crate::apm::HIGH_ALLOCATIONS_CRITICAL { "critical" } else { "warning" },
+            "severity": if alloc_critical > 0 && cur.avg_allocations() >= alloc_critical { "critical" } else { "warning" },
             "scope": scope,
             "transaction": tx_name,
             "baseline_allocations": base.avg_allocations(),

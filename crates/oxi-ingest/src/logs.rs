@@ -157,16 +157,29 @@ fn epoch_f64_to_ms(v: f64) -> i64 {
 /// durations, and standalone numbers) into deterministic templates for pattern clustering.
 pub fn normalize_log_template(body: &str) -> (String, String) {
     let masked_quotes = mask_quoted_and_whitespace(body);
+    let toks: Vec<&str> = masked_quotes.split_whitespace().collect();
     let mut out = String::with_capacity(masked_quotes.len().min(MAX_PATTERN_TEMPLATE_LEN));
-    for raw_tok in masked_quotes.split_whitespace() {
+    let mut i = 0usize;
+    while i < toks.len() {
+        let norm = if i + 1 < toks.len() && is_ymd_date(toks[i]) && is_hms_time(toks[i + 1]) {
+            if i + 2 < toks.len() && is_tz_token(toks[i + 2]) {
+                i += 3;
+            } else {
+                i += 2;
+            }
+            "<TS>".to_owned()
+        } else {
+            let tok = toks[i];
+            i += 1;
+            normalize_token(tok)
+        };
         if !out.is_empty() {
             out.push(' ');
         }
-        let mut norm = normalize_token(raw_tok);
         if out.len() + norm.len() > MAX_PATTERN_TEMPLATE_LEN {
             let rem = MAX_PATTERN_TEMPLATE_LEN.saturating_sub(out.len());
-            norm = norm.chars().take(rem).collect();
-            out.push_str(&norm);
+            let clipped: String = norm.chars().take(rem).collect();
+            out.push_str(&clipped);
             break;
         }
         out.push_str(&norm);
@@ -231,8 +244,7 @@ fn mask_quoted_and_whitespace(input: &str) -> String {
 }
 
 fn normalize_token(raw: &str) -> String {
-    // Strip trailing sentence punctuation while preserving brackets/quotes inside tokens.
-    let (core, suffix) = split_trailing_punct(raw);
+    let (prefix, core, suffix) = split_surrounding_punct(raw);
     if core.is_empty() {
         return raw.to_owned();
     }
@@ -243,7 +255,8 @@ fn normalize_token(raw: &str) -> String {
             && !k.starts_with("http://")
             && !k.starts_with("https://")
         {
-            format!("{k}={}", normalize_scalar_or_path(v))
+            let (vp, vc, vs) = split_surrounding_punct(v);
+            format!("{k}={vp}{}{vs}", normalize_scalar_or_path(vc))
         } else {
             normalize_scalar_or_path(core)
         }
@@ -251,18 +264,74 @@ fn normalize_token(raw: &str) -> String {
         normalize_scalar_or_path(core)
     };
 
-    format!("{replaced}{suffix}")
+    format!("{prefix}{replaced}{suffix}")
 }
 
-fn split_trailing_punct(s: &str) -> (&str, &str) {
+fn split_surrounding_punct(s: &str) -> (&str, &str, &str) {
     let bytes = s.as_bytes();
     let mut end = bytes.len();
     while end > 0 && matches!(bytes[end - 1], b',' | b';' | b'.' | b')' | b']') {
-        // Do not strip '.' from IPs or numbers; those still end in a digit anyway,
-        // whereas trailing '.' after text/token gets restored via suffix.
         end -= 1;
     }
-    (&s[..end], &s[end..])
+    let mut start = 0usize;
+    if !s.starts_with("'<STR>'") {
+        while start < end && matches!(bytes[start], b'(' | b'[') {
+            start += 1;
+        }
+    }
+    (&s[..start], &s[start..end], &s[end..])
+}
+
+fn is_ymd_date(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 10
+        && b[0..4].iter().all(u8::is_ascii_digit)
+        && b[4] == b'-'
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[7] == b'-'
+        && b[8..10].iter().all(u8::is_ascii_digit)
+}
+
+fn is_hms_time(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() < 8
+        || !b[0..2].iter().all(u8::is_ascii_digit)
+        || b[2] != b':'
+        || !b[3..5].iter().all(u8::is_ascii_digit)
+        || b[5] != b':'
+        || !b[6..8].iter().all(u8::is_ascii_digit)
+    {
+        return false;
+    }
+    let rest = &s[8..];
+    if rest.is_empty() {
+        return true;
+    }
+    let rest = if let Some(frac) = rest.strip_prefix('.') {
+        let digits = frac.bytes().take_while(u8::is_ascii_digit).count();
+        if digits == 0 {
+            return false;
+        }
+        &frac[digits..]
+    } else {
+        rest
+    };
+    rest.is_empty() || is_tz_token(rest)
+}
+
+fn is_tz_token(s: &str) -> bool {
+    if matches!(s, "UTC" | "GMT" | "Z") {
+        return true;
+    }
+    let b = s.as_bytes();
+    if !b.first().is_some_and(|c| matches!(c, b'+' | b'-')) {
+        return false;
+    }
+    (b.len() == 5 && b[1..5].iter().all(u8::is_ascii_digit))
+        || (b.len() == 6
+            && b[3] == b':'
+            && b[1..3].iter().all(u8::is_ascii_digit)
+            && b[4..6].iter().all(u8::is_ascii_digit))
 }
 
 fn normalize_scalar_or_path(tok: &str) -> String {
@@ -767,5 +836,19 @@ mod tests {
             Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
         );
         assert!(p2.timestamp_ms > 1_700_000_000_000);
+    }
+
+    #[test]
+    fn normalizes_parenthesized_durations_and_spaced_rails_timestamps() {
+        let (_, tpl_req) = normalize_log_template("POST /graphql -> 200 (20.42ms) status=[500]");
+        assert_eq!(tpl_req, "POST /graphql -> <NUM> (<DUR>) status=[<NUM>]");
+
+        let (fp_a, tpl_a) =
+            normalize_log_template("Started POST \"/graphql\" for at 2026-12-06 17:06:02 -0600");
+        let (fp_b, tpl_b) =
+            normalize_log_template("Started POST \"/graphql\" for at 2026-12-06 17:06:59.125 UTC");
+        assert_eq!(tpl_a, "Started POST '<STR>' for at <TS>");
+        assert_eq!(tpl_a, tpl_b);
+        assert_eq!(fp_a, fp_b);
     }
 }

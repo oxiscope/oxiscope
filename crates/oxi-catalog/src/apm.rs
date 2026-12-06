@@ -374,7 +374,7 @@ impl Store {
                 ])?;
                 if r.count > 0 && r.transaction_name != "<other>" {
                     let avg_allocs = r.sum_allocations / r.count;
-                    if avg_allocs >= HIGH_ALLOCATIONS_WARN {
+                    if self.high_allocations_warn > 0 && avg_allocs >= self.high_allocations_warn {
                         let perf_id = blake3::hash(
                             format!("perf-alloc-v1:{}:{}", r.project_id, r.transaction_name)
                                 .as_bytes(),
@@ -382,7 +382,9 @@ impl Store {
                         .to_hex()
                         .to_string();
                         let perf_title = format!("High Memory Allocations: {}", r.transaction_name);
-                        let level = if avg_allocs >= HIGH_ALLOCATIONS_CRITICAL {
+                        let level = if self.high_allocations_critical > 0
+                            && avg_allocs >= self.high_allocations_critical
+                        {
                             "error"
                         } else {
                             "warning"
@@ -916,7 +918,8 @@ impl Store {
                 let error_rate = round4(agg.error_count as f64 / cnt);
                 let n_plus_one_rate = round4(agg.n_plus_one_count as f64 / cnt);
                 let avg_allocations = (agg.sum_allocations as f64 / cnt).round() as u64;
-                let high_allocations = avg_allocations >= HIGH_ALLOCATIONS_WARN;
+                let high_allocations =
+                    self.high_allocations_warn > 0 && avg_allocations >= self.high_allocations_warn;
                 let segments = seg_map.remove(&tx_name).unwrap_or_default();
                 let sort_key = match q.sort.as_str() {
                     "rpm" | "count" => agg.count as f64,
@@ -1308,7 +1311,7 @@ impl Store {
             "user_misery": user_misery,
             "apdex": apdex,
             "avg_allocations": avg_allocations,
-            "high_allocations": avg_allocations >= HIGH_ALLOCATIONS_WARN,
+            "high_allocations": self.high_allocations_warn > 0 && avg_allocations >= self.high_allocations_warn,
             "segments": segments,
             "breakdown_ms": {
                 "db": round2((sum_db_us as f64 / cnt) / 1000.0),

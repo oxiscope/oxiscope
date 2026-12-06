@@ -127,7 +127,14 @@ impl Store {
                 "issues": [],
             }));
         };
-        render_aggregate_json(&built, base_transaction, segment, q.until_ms, opts)
+        render_aggregate_json(
+            &built,
+            base_transaction,
+            segment,
+            q.until_ms,
+            opts,
+            self.high_allocations_warn,
+        )
     }
 
     pub fn apm_endpoint_trace_node(&self, q: &TraceNodeDetailQuery) -> Result<Option<Value>> {
@@ -814,6 +821,7 @@ fn render_aggregate_json(
     segment: Option<&str>,
     pinned_until_ms: i64,
     opts: &AggregateTraceOptions,
+    high_alloc_warn: u64,
 ) -> Result<Value> {
     let max_depth = opts.depth.clamp(1, 6);
     let root_node = match opts.node_id {
@@ -855,11 +863,12 @@ fn render_aggregate_json(
         reveal_hidden_direct_kids,
         n_traces,
         root_avg_us,
+        high_alloc_warn,
         &mut tree_text,
     );
 
     let mut issues = Vec::new();
-    collect_issues(&built.root, n_traces, &mut issues);
+    collect_issues(&built.root, n_traces, high_alloc_warn, &mut issues);
     if !issues.is_empty() {
         let _ = writeln!(tree_text, "\nIssues:");
         for iss in &issues {
@@ -929,6 +938,7 @@ fn render_tree_lines(
     reveal_hidden_here: bool,
     n_traces: f64,
     root_avg_us: f64,
+    high_alloc_warn: u64,
     out: &mut String,
 ) {
     let indent = "  ".repeat(depth);
@@ -948,8 +958,10 @@ fn render_tree_lines(
         ""
     };
     let avg_allocs = (node.sum_allocations as f64 / n_traces).round() as u64;
-    let alloc_tag = if (depth == 0 && avg_allocs >= crate::apm::HIGH_ALLOCATIONS_WARN)
-        || (depth > 0 && avg_allocs >= 2_500)
+    let child_alloc_warn = (high_alloc_warn / 4).max(1);
+    let alloc_tag = if high_alloc_warn > 0
+        && ((depth == 0 && avg_allocs >= high_alloc_warn)
+            || (depth > 0 && avg_allocs >= child_alloc_warn))
     {
         format!(" [alloc! ~{avg_allocs}]")
     } else {
@@ -997,6 +1009,7 @@ fn render_tree_lines(
             false,
             n_traces,
             root_avg_us,
+            high_alloc_warn,
             out,
         );
     }
@@ -1072,7 +1085,7 @@ fn collect_nodes_json(
     }
 }
 
-fn collect_issues(node: &AggNode, n_traces: f64, out: &mut Vec<Value>) {
+fn collect_issues(node: &AggNode, n_traces: f64, high_alloc_warn: u64, out: &mut Vec<Value>) {
     let avg_allocations = (node.sum_allocations as f64 / n_traces).round() as u64;
     if node.n_plus_one_occurrences > 0 {
         let occ = node.occurrence_count.max(1) as f64;
@@ -1090,8 +1103,10 @@ fn collect_issues(node: &AggNode, n_traces: f64, out: &mut Vec<Value>) {
             "call_stack": node.call_stack,
         }));
     }
-    if (node.node_id == 0 && avg_allocations >= crate::apm::HIGH_ALLOCATIONS_WARN)
-        || (node.node_id > 0 && avg_allocations >= 2_500)
+    let child_alloc_warn = (high_alloc_warn / 4).max(1);
+    if high_alloc_warn > 0
+        && ((node.node_id == 0 && avg_allocations >= high_alloc_warn)
+            || (node.node_id > 0 && avg_allocations >= child_alloc_warn))
     {
         out.push(json!({
             "node_id": node.node_id,
@@ -1105,7 +1120,7 @@ fn collect_issues(node: &AggNode, n_traces: f64, out: &mut Vec<Value>) {
         }));
     }
     for c in &node.children {
-        collect_issues(c, n_traces, out);
+        collect_issues(c, n_traces, high_alloc_warn, out);
     }
 }
 

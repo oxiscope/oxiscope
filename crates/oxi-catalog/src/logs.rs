@@ -804,7 +804,9 @@ impl Store {
                 }
                 if ep["high_allocations"].as_bool().unwrap_or(false) {
                     let allocs = ep["avg_allocations"].as_u64().unwrap_or(0);
-                    let sev = if allocs >= crate::apm::HIGH_ALLOCATIONS_CRITICAL {
+                    let sev = if self.high_allocations_critical > 0
+                        && allocs >= self.high_allocations_critical
+                    {
                         critical_hits += 1;
                         "critical"
                     } else {
