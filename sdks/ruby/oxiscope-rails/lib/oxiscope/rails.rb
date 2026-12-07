@@ -94,6 +94,7 @@ module Oxiscope
 
     ::Oxiscope.register_internal_root(File.expand_path("..", __dir__))
     ::Oxiscope.on_request_start { Oxiscope::Rails.inject_rails_event_trace_context! }
+    ::Oxiscope.on_configure { Oxiscope::Rails.sync_middleware_subscriber! }
 
     class << self
       def config
@@ -153,6 +154,19 @@ module Oxiscope
         end
         @middleware_subscription = subscribe_notification("process_middleware.action_dispatch", sub)
         true
+      end
+
+      def sync_middleware_subscriber!
+        if config.enabled && config.capture_middleware
+          install_middleware_subscriber!
+        else
+          if @middleware_subscription && defined?(::ActiveSupport::Notifications)
+            ::ActiveSupport::Notifications.unsubscribe(@middleware_subscription)
+            @subscriptions&.delete(@middleware_subscription)
+          end
+          @middleware_subscription = nil
+          false
+        end
       end
 
       def reset!
@@ -561,16 +575,19 @@ module Oxiscope
 
     if defined?(::Rails::Railtie)
       class Railtie < ::Rails::Railtie
-        initializer "oxiscope_rails.middleware", after: :load_config_initializers, before: :build_middleware_stack do |app|
+        initializer "oxiscope_rails.middleware", before: :build_middleware_stack do |app|
           if ::Oxiscope.enabled?
-            ::Oxiscope.configure { |c| c.app_root ||= app.root.to_s }
+            app_root = app.root.to_s
+            ::Oxiscope.config.app_root ||= app_root unless app_root.empty?
             app.config.middleware.use ::Oxiscope::RackMiddleware
-            Oxiscope::Rails.install_middleware_subscriber! if ::Oxiscope.config.capture_middleware
+            Oxiscope::Rails.sync_middleware_subscriber!
           end
         end
 
-        initializer "oxiscope_rails.defer_install", after: :finisher_hook do |app|
-          Oxiscope::Rails.install!(app_root: app.root.to_s) if ::Oxiscope.enabled?
+        initializer "oxiscope_rails.defer_install" do |app|
+          app.config.after_initialize do |initialized_app|
+            Oxiscope::Rails.install!(app_root: initialized_app.root.to_s) if ::Oxiscope.enabled?
+          end
         end
       end
     end

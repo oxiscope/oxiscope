@@ -274,6 +274,7 @@ module Oxiscope
 
   @internal_roots = ["#{__dir__}/"].freeze
   @request_start_hooks = []
+  @configure_hooks = []
 
   class << self
     def config
@@ -282,6 +283,8 @@ module Oxiscope
 
     def configure
       yield(config)
+      @configure_hooks.each(&:call)
+      config
     end
 
     def enabled?
@@ -339,6 +342,12 @@ module Oxiscope
       return unless block
 
       @request_start_hooks << block
+    end
+
+    def on_configure(&block)
+      return unless block
+
+      @configure_hooks << block
     end
 
     def notify_request_start!

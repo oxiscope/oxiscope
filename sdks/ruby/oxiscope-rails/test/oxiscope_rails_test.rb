@@ -580,4 +580,141 @@ class OxiscopeRailsTest < Minitest::Test
     assert_operator partial_span.data["oxiscope.allocations"], :>=, 60
     assert_operator partial_span.data["oxiscope.allocations"], :<, 150
   end
+
+  def test_railtie_initializers_preserve_engine_autoload_paths_tsort_order
+    require "tsort"
+    install_fake_notifications!
+
+    init_struct = Struct.new(:name, :before, :after, :block)
+    collection_cls = Class.new do
+      include TSort
+
+      def initialize
+        @collection = []
+        @order = Hash.new { |h, k| h[k] = [] }
+        @resolve = Hash.new { |h, k| h[k] = [] }
+      end
+
+      def <<(init)
+        @collection << init
+        @order[init.before] << init.name if init.before
+        @order[init.name] << init.after if init.after
+        @resolve[init.name] << init
+        self
+      end
+
+      def has?(name)
+        @resolve.key?(name)
+      end
+
+      def last
+        @collection.last
+      end
+
+      def to_a
+        @collection
+      end
+
+      def tsort_each_node(&block)
+        @collection.each(&block)
+      end
+
+      def tsort_each_child(init, &block)
+        @order[init.name].each do |dep|
+          @resolve[dep].each(&block)
+        end
+      end
+    end
+
+    railtie_base = Class.new do
+      def self.initializers
+        @initializers ||= []
+      end
+
+      def self.initializer(name, opts = {}, &blk)
+        opts = opts.dup
+        opts[:after] ||= initializers.last&.first unless initializers.any? { |n, *| n == opts[:before] }
+        initializers << [name, opts, blk]
+      end
+    end
+    rails_stub = Module.new
+    rails_stub.const_set(:Railtie, railtie_base)
+    Object.const_set(:Rails, rails_stub)
+
+    prev_verbose = $VERBOSE
+    $VERBOSE = nil
+    load File.expand_path("../lib/oxiscope/rails.rb", __dir__)
+    $VERBOSE = prev_verbose
+
+    oxiscope_inits = Oxiscope::Rails::Railtie.initializers
+    mw_decl = oxiscope_inits.find { |n, *| n == "oxiscope_rails.middleware" }
+    defer_decl = oxiscope_inits.find { |n, *| n == "oxiscope_rails.defer_install" }
+    assert mw_decl
+    assert defer_decl
+    assert_equal :build_middleware_stack, mw_decl[1][:before]
+    assert_nil mw_decl[1][:after]
+    assert_nil defer_decl[1][:before]
+
+    autoload_paths = []
+    middlewares = []
+    middlewares.define_singleton_method(:use) { |klass| middlewares << klass }
+    after_init_cbs = []
+    cfg = Struct.new(:middleware).new(middlewares)
+    cfg.define_singleton_method(:after_initialize) { |&blk| after_init_cbs << blk }
+    app = Struct.new(:config, :root).new(cfg, "/srv/app")
+
+    late_middleware = Class.new
+    late_railtie = Class.new(railtie_base) do
+      initializer "late_railtie.set_autoload_paths" do |_app|
+        autoload_paths.concat(["/srv/app/spec/components/previews"])
+      end
+
+      initializer "late_railtie.add_middleware" do |a|
+        a.config.middleware.use(late_middleware)
+      end
+    end
+
+    executed = []
+    mw_listening_at_build = nil
+    col = collection_cls.new
+
+    [
+      Oxiscope::Rails::Railtie.initializers,
+      late_railtie.initializers,
+      [
+        [:load_config_initializers, {}, ->(_a) { Oxiscope.configure { |c| c.capture_middleware = true } }],
+        [:setup_main_autoloader, { after: :load_config_initializers }, ->(_a) { autoload_paths.freeze }],
+        [:build_middleware_stack, { after: :setup_main_autoloader }, ->(_a) {
+          mw_listening_at_build = FakeNotifications.notifier.listening?("process_middleware.action_dispatch")
+          middlewares.freeze
+        }],
+        [:finisher_hook, { after: :build_middleware_stack }, ->(a) { after_init_cbs.each { |cb| cb.call(a) } }]
+      ]
+    ].each do |group|
+      group.each do |name, opts, blk|
+        col << init_struct.new(name, opts[:before], opts[:after], blk)
+      end
+    end
+
+    col.tsort_each do |init|
+      executed << init.name
+      init.block.call(app)
+    end
+
+    assert autoload_paths.frozen?
+    assert_equal ["/srv/app/spec/components/previews"], autoload_paths
+    assert middlewares.frozen?
+    assert_includes middlewares, Oxiscope::RackMiddleware
+    assert_includes middlewares, late_middleware
+    assert_equal true, mw_listening_at_build
+    assert Oxiscope::Rails.installed?
+    assert_operator executed.index("late_railtie.set_autoload_paths"), :<, executed.index(:load_config_initializers)
+    assert_operator executed.index("late_railtie.add_middleware"), :<, executed.index(:load_config_initializers)
+  ensure
+    $VERBOSE = prev_verbose unless prev_verbose.nil?
+    Object.send(:remove_const, :Rails) if defined?(::Rails)
+    if Oxiscope::Rails.const_defined?(:Railtie, false)
+      Oxiscope::Rails.send(:remove_const, :Railtie)
+    end
+  end
 end
