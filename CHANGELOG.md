@@ -4,6 +4,24 @@ All notable changes to Oxiscope are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and releases adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-07
+
+### Added
+
+- **Opt-in Rails view, ORM instantiation, and middleware spans (`#18`)**:
+  - Added five opt-in `ActiveSupport::Notifications` subscriber groups in `oxiscope-rails` (all **off by default**) with per-group duration thresholds (`OXISCOPE_CAPTURE_PARTIALS`, `OXISCOPE_CAPTURE_COLLECTIONS`, `OXISCOPE_CAPTURE_LAYOUTS`, `OXISCOPE_CAPTURE_INSTANTIATION`, `OXISCOPE_CAPTURE_MIDDLEWARE` and corresponding `OXISCOPE_*_THRESHOLD_MS` settings in `Oxiscope::Configuration`).
+  - Emits canonical spans (`template.render_partial`, `template.render_collection` with `count`/`cache_hits`, `template.render_layout`, `db.orm.instantiate` with `record_count`/`class_name`, and `middleware.rack`) using deferred span creation (unsampled requests and threshold-skipped events never allocate spans or consume `SpanRecorder` capacity), exclusive per-span allocation accounting, and parent reparenting for nested Rails trees (`middleware -> controller -> layout -> template -> collection -> partial -> [SQL, instantiate]`).
+  - Subscribes to `process_middleware.action_dispatch` before `:build_middleware_stack` in `Oxiscope::Rails::Railtie` when `capture_middleware` is enabled, filtering pass-through middleware layers by exclusive own duration.
+  - Added `OtelSpanProcessor` view/instantiation category tagging without SQL stack walks on ORM instantiation spans, plus universal ingest dialect mapping (`infer_otel_child_op` returning `db.orm.instantiate` for non-SQL `db` spans).
+
+## [0.3.0] - 2026-12-07
+
+### Added
+
+- **Sample-rate weighted rollups (`#12`)**: Extracted client sampling probabilities (`1 / sample_rate`) from Sentry DSC trace headers/attributes and OTLP W3C `tracestate` (`ot=th:...`/`p:...`) and `sampling.probability`, scaling 1m rollups, `LatencyHistogram` buckets, `estimated_count`, `effective_sample_rate`, `sampled_rpm`, and `impact_score` (`PRAGMA user_version = 9`).
+- **Unbiased aggregate trace trees (`#20`)**: Persisted Horvitz–Thompson `sample_weight` on sampled trace exemplars with cumulative-weight latency slicing (`full`/`fastest`/`slowest`), per-endpoint baseline fairness, `population_count`, `population_estimated_count`, `weighted_trace_count`, and `sample_reasons` reporting.
+- **Unified endpoint naming across OTLP and Sentry (`#21`)**: Extracted dual `(handler_name, route_name)` attributes (`Oxiscope::RackMiddleware` route/controller enrichment + server-side conventions), added per-project `endpoint_naming` (`handler` default | `route`), `PATCH /api/v1/projects/{id}`, CLI `project-update` / `--endpoint-naming`, MCP `endpoint_naming`, and alias resolution.
+
 ## [0.2.0] - 2026-12-06
 
 ### Added

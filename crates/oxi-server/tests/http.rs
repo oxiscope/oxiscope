@@ -3468,3 +3468,204 @@ async fn unified_endpoint_naming_converges_sentry_and_otlp_and_switches_via_patc
     assert_eq!(route_json["count"], 2);
     assert_eq!(route_json["profile_count"], 1);
 }
+
+#[tokio::test]
+async fn rails_opt_in_view_orm_and_middleware_spans_collapse_without_polluting_sql() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = oxi_server::router(oxi_server::App::new(Store::open(dir.path()).unwrap()).unwrap());
+    let keys = Store::open(dir.path()).unwrap().credentials().unwrap();
+    let base_s = (std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64())
+        - 1.0;
+    let trace_id = "c0c0c0c0c0c040c080c0000000000001";
+    let root_span_id = "1000000000000001";
+
+    let sentry_tx = json!({
+        "event_id": "d0d0d0d0d0d040d080d0000000000001",
+        "type": "transaction",
+        "platform": "ruby",
+        "transaction": "OrdersController#show",
+        "start_timestamp": base_s,
+        "timestamp": base_s + 0.100, // 100ms total
+        "contexts": {
+            "trace": {
+                "trace_id": trace_id,
+                "span_id": root_span_id,
+                "op": "http.server",
+                "status": "ok"
+            }
+        },
+        "spans": [
+            {
+                "trace_id": trace_id,
+                "span_id": "2000000000000001",
+                "parent_span_id": root_span_id,
+                "op": "middleware.rack",
+                "description": "Rack::Runtime",
+                "start_timestamp": base_s + 0.001,
+                "timestamp": base_s + 0.099,
+                "data": { "oxiscope.category": "mw" }
+            },
+            {
+                "trace_id": trace_id,
+                "span_id": "2000000000000002",
+                "parent_span_id": "2000000000000001",
+                "op": "middleware.rack",
+                "description": "Rack::Attack",
+                "start_timestamp": base_s + 0.005,
+                "timestamp": base_s + 0.097,
+                "data": { "oxiscope.category": "mw" }
+            },
+            {
+                "trace_id": trace_id,
+                "span_id": "3000000000000001",
+                "parent_span_id": "2000000000000002",
+                "op": "view.process_action.action_controller",
+                "description": "OrdersController#show",
+                "start_timestamp": base_s + 0.010,
+                "timestamp": base_s + 0.095
+            },
+            {
+                "trace_id": trace_id,
+                "span_id": "4000000000000001",
+                "parent_span_id": "3000000000000001",
+                "op": "template.render_layout",
+                "description": "app/views/layouts/application.html.erb",
+                "start_timestamp": base_s + 0.015,
+                "timestamp": base_s + 0.090,
+                "data": { "oxiscope.category": "view" }
+            },
+            {
+                "trace_id": trace_id,
+                "span_id": "5000000000000001",
+                "parent_span_id": "4000000000000001",
+                "op": "template.render_template.action_view",
+                "description": "app/views/orders/show.html.erb",
+                "start_timestamp": base_s + 0.020,
+                "timestamp": base_s + 0.085
+            },
+            {
+                "trace_id": trace_id,
+                "span_id": "6000000000000001",
+                "parent_span_id": "5000000000000001",
+                "op": "template.render_collection",
+                "description": "app/views/orders/_item.html.erb",
+                "start_timestamp": base_s + 0.025,
+                "timestamp": base_s + 0.080,
+                "data": { "oxiscope.category": "view", "count": 25, "cache_hits": 10 }
+            },
+            {
+                "trace_id": trace_id,
+                "span_id": "7000000000000001",
+                "parent_span_id": "6000000000000001",
+                "op": "template.render_partial",
+                "description": "app/views/orders/_summary.html.erb",
+                "start_timestamp": base_s + 0.030,
+                "timestamp": base_s + 0.060,
+                "data": { "oxiscope.category": "view" }
+            },
+            {
+                "trace_id": trace_id,
+                "span_id": "8000000000000001",
+                "parent_span_id": "6000000000000001",
+                "op": "db.sql.active_record",
+                "description": "SELECT \"orders\".* FROM \"orders\" WHERE \"orders\".\"id\" = ?",
+                "start_timestamp": base_s + 0.060,
+                "timestamp": base_s + 0.070,
+                "data": { "oxiscope.category": "db" }
+            },
+            {
+                "trace_id": trace_id,
+                "span_id": "9000000000000001",
+                "parent_span_id": "6000000000000001",
+                "op": "db.orm.instantiate",
+                "description": "Order",
+                "start_timestamp": base_s + 0.070,
+                "timestamp": base_s + 0.078,
+                "data": { "oxiscope.category": "db", "record_count": 25, "class_name": "Order" }
+            }
+        ]
+    });
+    let env_body = format!("{{}}\n{{\"type\":\"transaction\"}}\n{sentry_tx}\n");
+    assert_eq!(
+        app.clone()
+            .oneshot(
+                Request::post(format!("/api/1/envelope/?sentry_key={}", keys.ingest_key))
+                    .body(Body::from(env_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let _ = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/apm/flush")
+                .header("authorization", format!("Bearer {}", keys.api_token))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let det = app
+        .clone()
+        .oneshot(
+            Request::get(
+                "/api/v1/apm/endpoints/detail?project_id=1&transaction=OrdersController%23show&depth=6",
+            )
+            .header("authorization", format!("Bearer {}", keys.api_token))
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(det.status(), StatusCode::OK);
+    let det_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(det.into_body(), 1_048_576)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+
+    // db = 10ms SQL + 8ms ORM instantiate = 18ms; view = 75ms layout - 18ms db = 57ms (no double counting).
+    let db_ms = det_json["breakdown_ms"]["db"].as_f64().unwrap();
+    let view_ms = det_json["breakdown_ms"]["view"].as_f64().unwrap();
+    assert!((db_ms - 18.0).abs() < 0.1, "db_ms={db_ms}");
+    assert!((view_ms - 57.0).abs() < 0.1, "view_ms={view_ms}");
+
+    // sql_queries must include only executable SQL, never db.orm.instantiate.
+    let sqls = det_json["sql_queries"].as_array().unwrap();
+    assert_eq!(sqls.len(), 1);
+    assert_eq!(
+        sqls[0]["sample_sql"],
+        "SELECT \"orders\".* FROM \"orders\" WHERE \"orders\".\"id\" = ?"
+    );
+
+    let tree_text = det_json["aggregate_trace"]["tree_text"].as_str().unwrap();
+    assert!(
+        tree_text.contains("2 middleware layers"),
+        "tree_text={tree_text}"
+    );
+
+    let nodes = det_json["aggregate_trace"]["nodes"].as_array().unwrap();
+    let coll_node = nodes
+        .iter()
+        .find(|n| n["op"] == "template.render_collection")
+        .expect("missing collection node");
+    let inst_node = nodes
+        .iter()
+        .find(|n| n["op"] == "db.orm.instantiate")
+        .expect("missing instantiation node");
+    assert_eq!(coll_node["category"], "view");
+    assert!((coll_node["avg_duration_ms"].as_f64().unwrap() - 55.0).abs() < 0.2);
+    // collection (55ms) - partial (30ms) - sql (10ms) - inst (8ms) = 7ms self time.
+    assert!((coll_node["avg_self_ms"].as_f64().unwrap() - 7.0).abs() < 0.2);
+    assert_eq!(inst_node["category"], "db");
+    assert_eq!(inst_node["label"], "Order");
+    assert_eq!(inst_node["parent_id"], coll_node["node_id"]);
+}

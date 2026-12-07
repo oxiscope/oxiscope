@@ -310,4 +310,67 @@ class OxiscopeTest < Minitest::Test
     assert_equal 1, Oxiscope::SentrySplitTransport.stats[:dropped]
     assert_equal 2, Oxiscope::SentrySplitTransport.stats[:sent]
   end
+
+  def test_opt_in_capture_flags_thresholds_and_otel_tags
+    cfg = Oxiscope.config
+    refute cfg.capture_partials
+    refute cfg.capture_collections
+    refute cfg.capture_layouts
+    refute cfg.capture_instantiation
+    refute cfg.capture_middleware
+    assert_equal 0.0, cfg.partial_threshold_ms
+    assert_equal 0.0, cfg.collection_threshold_ms
+    assert_equal 0.0, cfg.layout_threshold_ms
+    assert_equal 0.0, cfg.instantiation_threshold_ms
+    assert_equal 0.0, cfg.middleware_threshold_ms
+
+    env_keys = %w[
+      OXISCOPE_CAPTURE_PARTIALS
+      OXISCOPE_CAPTURE_COLLECTIONS
+      OXISCOPE_CAPTURE_LAYOUTS
+      OXISCOPE_CAPTURE_INSTANTIATION
+      OXISCOPE_CAPTURE_MIDDLEWARE
+      OXISCOPE_PARTIAL_THRESHOLD_MS
+      OXISCOPE_COLLECTION_THRESHOLD_MS
+      OXISCOPE_LAYOUT_THRESHOLD_MS
+      OXISCOPE_INSTANTIATION_THRESHOLD_MS
+      OXISCOPE_MIDDLEWARE_THRESHOLD_MS
+    ]
+    saved = env_keys.to_h { |k| [k, ENV[k]] }
+    ENV["OXISCOPE_CAPTURE_PARTIALS"] = "true"
+    ENV["OXISCOPE_CAPTURE_COLLECTIONS"] = "1"
+    ENV["OXISCOPE_CAPTURE_LAYOUTS"] = "yes"
+    ENV["OXISCOPE_CAPTURE_INSTANTIATION"] = "on"
+    ENV["OXISCOPE_CAPTURE_MIDDLEWARE"] = "true"
+    ENV["OXISCOPE_PARTIAL_THRESHOLD_MS"] = "1.5"
+    ENV["OXISCOPE_COLLECTION_THRESHOLD_MS"] = "2.25"
+    ENV["OXISCOPE_LAYOUT_THRESHOLD_MS"] = "0.5"
+    ENV["OXISCOPE_INSTANTIATION_THRESHOLD_MS"] = "3.0"
+    ENV["OXISCOPE_MIDDLEWARE_THRESHOLD_MS"] = "-4.0"
+
+    Oxiscope.reset!
+    cfg = Oxiscope.config
+    assert cfg.capture_partials
+    assert cfg.capture_collections
+    assert cfg.capture_layouts
+    assert cfg.capture_instantiation
+    assert cfg.capture_middleware
+    assert_equal 1.5, cfg.partial_threshold_ms
+    assert_equal 2.25, cfg.collection_threshold_ms
+    assert_equal 0.5, cfg.layout_threshold_ms
+    assert_equal 3.0, cfg.instantiation_threshold_ms
+    assert_equal 0.0, cfg.middleware_threshold_ms
+
+    proc = Oxiscope::OtelSpanProcessor.new
+    orm_span = FakeOtelSpan.new(name: "User instantiation")
+    proc.on_start(orm_span, nil)
+    assert_equal "db", orm_span.attributes["oxiscope.category"]
+    refute orm_span.attributes.key?("code.stacktrace")
+
+    view_span = FakeOtelSpan.new(name: "render_partial.action_view")
+    proc.on_start(view_span, nil)
+    assert_equal "view", view_span.attributes["oxiscope.category"]
+  ensure
+    saved&.each { |k, v| ENV[k] = v }
+  end
 end

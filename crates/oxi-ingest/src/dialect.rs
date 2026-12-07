@@ -232,6 +232,7 @@ pub fn infer_otel_child_op(
             CanonicalCategory::Http => return "http.client".to_owned(),
             CanonicalCategory::View => return "template.render".to_owned(),
             CanonicalCategory::Db if has_db_attr => return db_op(),
+            CanonicalCategory::Db => return "db.orm.instantiate".to_owned(),
             _ => {}
         }
     }
@@ -441,8 +442,24 @@ mod tests {
             CanonicalCategory::Mw
         );
         assert_eq!(
+            classify_span_category(None, "template.render_partial", "_item.html.erb", None),
+            CanonicalCategory::View
+        );
+        assert_eq!(
+            classify_span_category(None, "template.render_collection", "_row.html.erb", None),
+            CanonicalCategory::View
+        );
+        assert_eq!(
+            classify_span_category(None, "template.render_layout", "application.html.erb", None),
+            CanonicalCategory::View
+        );
+        assert_eq!(
             classify_span_category(None, "db.orm.instantiate", "User", None),
             CanonicalCategory::Db
+        );
+        assert_eq!(
+            infer_otel_child_op(None, Some("db"), false, None, false, false, "User"),
+            "db.orm.instantiate"
         );
         assert_eq!(
             classify_span_category(None, "instantiation.active_record", "Order", None),

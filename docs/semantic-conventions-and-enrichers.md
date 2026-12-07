@@ -14,7 +14,7 @@ Instead of building closed proprietary language agents (which lock monitoring pl
 
 | Signal | Canonical Attribute / Convention | Accepted Aliases Normalized at Ingest | Notes |
 | :--- | :--- | :--- | :--- |
-| **Span Category** | `oxiscope.category` (`mw` \| `db` \| `cache` \| `http` \| `view` \| `app`) | `op` prefixes (`middleware.*`, `db*`, `cache*`, `http.client`, `template*`, `rsc.*`) + `Rack::` / `ActionDispatch::` / `nextjs.` / `instantiation.active_record` | Controls breakdown buckets (`db_us`, `cache_us`, `http_us`, `view_us`, `app_us`) and automatic middleware collapsing (`mw`) in aggregate traces |
+| **Span Category** | `oxiscope.category` (`mw` \| `db` \| `cache` \| `http` \| `view` \| `app`) | `op` prefixes (`middleware.*`, `db*`, `cache*`, `http.client`, `template.render_partial`, `template.render_collection`, `template.render_layout`, `db.orm.instantiate`, `rsc.*`) + `Rack::` / `ActionDispatch::` / `nextjs.` / `instantiation.active_record` | Controls breakdown buckets (`db_us`, `cache_us`, `http_us`, `view_us`, `app_us`) and automatic middleware collapsing (`mw`) in aggregate traces |
 | **SQL Query Text** | `db.query.text` (OTel SemConv) or `db.statement` | Span `description` when `db.sql*` / `db.query` / `db.prisma` / relational `db.system` | Normalized into fingerprints for N+1 detection and SQL rollups (`instantiation.active_record` / `db.orm.*` excluded from SQL text normalization) |
 | **Multi-Frame SQL / IO Stack** | `code.stacktrace` (newline-separated `file:line in func`) or `call_stack` array | `code.filepath` + `code.lineno` + `code.function` single-frame fallback | First frame populates `source_location`; full stack is preserved in SQL rollups and aggregate trace nodes |
 | **Runtime Allocations** | `oxiscope.allocations` (span attr, tag, `trace.data`, or `measurements["oxiscope.allocations"]`) | `code.allocations`, `process.runtime.gc.allocations`, `memory.allocated_objects`, `ruby.allocations`, `ruby_allocations` | Extracted uniformly across Sentry v1 envelopes, Sentry Span v2, and OTLP `/v1/traces` |
@@ -27,7 +27,7 @@ Instead of building closed proprietary language agents (which lock monitoring pl
 
 ### Ruby / Rails: `sdks/ruby/oxiscope-rails` (`oxiscope-rails`)
 - Zero mandatory runtime gem dependencies; works alongside **`sentry-ruby` / `sentry-rails`** and/or **`opentelemetry-sdk`**.
-- Registers `Oxiscope::Rails::RackMiddleware` (captures `GC.stat(:total_allocated_objects)` delta -> `oxiscope.allocations` and `http.response.content_type` even when exceptions occur) and `ActiveSupport::Notifications` SQL / ORM listeners (`code.stacktrace`, `call_stack`, `oxiscope.category`).
+- Registers `Oxiscope::Rails::RackMiddleware` (captures `oxiscope.allocations`, `oxiscope.gc_time_ms`, `http.response.content_type`, `http.route`, and `oxiscope.handler` even when exceptions occur) and `ActiveSupport::Notifications` SQL call-stack enrichment plus five opt-in span subscribers (`template.render_partial`, `template.render_collection`, `template.render_layout`, `db.orm.instantiate`, and `middleware.rack` via `OXISCOPE_CAPTURE_*` and `OXISCOPE_*_THRESHOLD_MS`).
 - Provides `Oxiscope::Rails::OtelSpanProcessor` for pure OpenTelemetry setups, plus `Oxiscope::Rails.trace_middleware` and `Oxiscope::Rails.trace_graphql`.
 
 ### Node.js / Next.js / Edge: `sdks/js/oxiscope-otel` (`@oxiscope/otel`)

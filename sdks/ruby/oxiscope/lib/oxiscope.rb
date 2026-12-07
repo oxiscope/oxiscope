@@ -37,24 +37,40 @@ module Oxiscope
                   :capture_sql_stacktrace,
                   :capture_allocations,
                   :capture_instantiation,
+                  :capture_partials,
+                  :capture_collections,
+                  :capture_layouts,
+                  :capture_middleware,
                   :sql_stacktrace_threshold_ms,
+                  :instantiation_threshold_ms,
+                  :partial_threshold_ms,
+                  :collection_threshold_ms,
+                  :layout_threshold_ms,
+                  :middleware_threshold_ms,
                   :dsn,
                   :upstream_traces_sample_rate,
                   :mirror_errors,
                   :native_allocations
 
     def initialize
-      raw_enabled = ENV["OXISCOPE_ENABLED"].to_s.strip.downcase
-      @enabled = raw_enabled.empty? || !DISABLED_VALUES.include?(raw_enabled)
+      @enabled = env_bool("OXISCOPE_ENABLED", default: true)
       @app_root = nil
       @max_stack_frames = 8
       @ignored_path_prefixes = %w[vendor/ .bundle/ bin/ internal: <internal:]
       @ignored_files = %w[verify_e2e.rb seed_poc_demo.rb]
       @capture_sql_stacktrace = true
       @capture_allocations = true
-      @capture_instantiation = true
-      raw_threshold = ENV["OXISCOPE_SQL_STACKTRACE_THRESHOLD_MS"].to_s.strip
-      @sql_stacktrace_threshold_ms = raw_threshold.empty? ? 0.0 : raw_threshold.to_f
+      @capture_instantiation = env_bool("OXISCOPE_CAPTURE_INSTANTIATION", default: false)
+      @capture_partials = env_bool("OXISCOPE_CAPTURE_PARTIALS", default: false)
+      @capture_collections = env_bool("OXISCOPE_CAPTURE_COLLECTIONS", default: false)
+      @capture_layouts = env_bool("OXISCOPE_CAPTURE_LAYOUTS", default: false)
+      @capture_middleware = env_bool("OXISCOPE_CAPTURE_MIDDLEWARE", default: false)
+      @sql_stacktrace_threshold_ms = env_float("OXISCOPE_SQL_STACKTRACE_THRESHOLD_MS", default: 0.0)
+      @instantiation_threshold_ms = env_float("OXISCOPE_INSTANTIATION_THRESHOLD_MS", default: 0.0)
+      @partial_threshold_ms = env_float("OXISCOPE_PARTIAL_THRESHOLD_MS", default: 0.0)
+      @collection_threshold_ms = env_float("OXISCOPE_COLLECTION_THRESHOLD_MS", default: 0.0)
+      @layout_threshold_ms = env_float("OXISCOPE_LAYOUT_THRESHOLD_MS", default: 0.0)
+      @middleware_threshold_ms = env_float("OXISCOPE_MIDDLEWARE_THRESHOLD_MS", default: 0.0)
 
       raw_dsn = ENV["OXISCOPE_DSN"].to_s.strip
       @dsn = raw_dsn.empty? ? nil : raw_dsn
@@ -67,11 +83,27 @@ module Oxiscope
           raw_upstream_rate.to_f.clamp(0.0, 1.0)
         end
 
-      raw_mirror = ENV["OXISCOPE_MIRROR_ERRORS"].to_s.strip.downcase
-      @mirror_errors = TRUE_VALUES.include?(raw_mirror)
+      @mirror_errors = env_bool("OXISCOPE_MIRROR_ERRORS", default: false)
+      @native_allocations = env_bool("OXISCOPE_NATIVE_ALLOCATIONS", default: true)
+    end
 
-      raw_native = ENV["OXISCOPE_NATIVE_ALLOCATIONS"].to_s.strip.downcase
-      @native_allocations = raw_native.empty? || !DISABLED_VALUES.include?(raw_native)
+    private
+
+    def env_bool(key, default:)
+      raw = ENV[key].to_s.strip.downcase
+      return default if raw.empty?
+      return false if DISABLED_VALUES.include?(raw)
+      return true if TRUE_VALUES.include?(raw)
+
+      default
+    end
+
+    def env_float(key, default: 0.0)
+      raw = ENV[key].to_s.strip
+      return default if raw.empty?
+
+      val = raw.to_f
+      val >= 0.0 ? val : 0.0
     end
   end
 
@@ -209,12 +241,16 @@ module Oxiscope
       name = span.respond_to?(:name) ? span.name.to_s : ""
       attrs = span.respond_to?(:attributes) && span.attributes.is_a?(Hash) ? span.attributes : {}
       db_span = attrs.key?("db.system") || attrs.key?("db.system.name") || attrs.key?("db.statement") || attrs.key?("db.query.text")
+      orm_instantiation = name == "instantiation.active_record" || name.end_with?(" instantiation")
+      view_span = name.start_with?("render_")
       http_client = span.respond_to?(:kind) && span.kind.to_s == "client" && (attrs.key?("http.request.method") || attrs.key?("url.full"))
 
-      if db_span
+      if db_span || orm_instantiation
         span.set_attribute("oxiscope.category", "db")
       elsif http_client
         span.set_attribute("oxiscope.category", "http")
+      elsif view_span
+        span.set_attribute("oxiscope.category", "view")
       elsif name.start_with?("Rack::") || name.include?("::Middleware") || name.downcase.include?("middleware")
         span.set_attribute("oxiscope.category", "mw")
       end

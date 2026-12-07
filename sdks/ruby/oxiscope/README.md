@@ -8,9 +8,9 @@ Rather than replacing your existing tracing SDK with a proprietary agent, `oxisc
 - Exact per-thread CRuby object allocation deltas via optional C extension (`RUBY_INTERNAL_EVENT_NEWOBJ`, falling back cleanly to `GC.stat(:total_allocated_objects)` with `oxiscope.allocations_approximate: true`) plus `GC.stat(:time)` (`oxiscope.gc_time_ms`)
 - Optional `Oxiscope::SentrySplitTransport` for parallel evaluation (routes APM `transaction`/`profile`/`span` envelopes best-effort to Oxiscope while leaving primary Sentry error delivery untouched)
 - Response content-type inference (`http.response.content_type`) for `<segment>` rollups
-- Canonical category markers (`oxiscope.category`: `mw`, `db`, `http`), Sidekiq middleware, and GraphQL operation helpers
+- Canonical category markers (`oxiscope.category`: `mw`, `db`, `http`, `view`), Sidekiq middleware, and GraphQL operation helpers
 
-For Rails (`Railtie`, `ActiveSupport::Notifications` SQL/instantiation hooks, and `Rails.event` trace correlation), use the companion [`oxiscope-rails`](https://rubygems.org/gems/oxiscope-rails) gem.
+For Rails (`Railtie`, `ActiveSupport::Notifications` SQL/view/instantiation/middleware hooks, and `Rails.event` trace correlation), use the companion [`oxiscope-rails`](https://rubygems.org/gems/oxiscope-rails) gem.
 
 ## Usage with `opentelemetry-sdk`
 
