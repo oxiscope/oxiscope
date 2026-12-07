@@ -1,7 +1,7 @@
 {
   "name": "Oxiscope",
   "id": "dev.oxiscope.studio",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "build": 1,
   "nsh": ">=0.8",
   "schemes": ["oxiscope"],

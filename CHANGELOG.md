@@ -4,6 +4,15 @@ All notable changes to Oxiscope are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and releases adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.1] - 2026-12-07
+
+### Added
+
+- **Transaction-aware upstream split sampling & `Oxiscope.split_traces_sampler` (`#30`)**:
+  - `Oxiscope.config.upstream_traces_sample_rate` (`oxiscope` Ruby) and `upstreamTracesSampleRate` (`createSentrySplitTransport` in `@oxiscope/otel`) now accept 2-argument callables `(headers, transaction)` while preserving 1-argument callables and numeric caps, wrapping Ruby `headers` and `transaction` payloads in a lazy String/Symbol-indifferent `Hash` view so per-op (`contexts.trace.op == "queue.process"`), per-route, and proportional-share rules preserve the primary Sentry stream unchanged.
+  - Added `Oxiscope.split_traces_sampler(primary:, oxiscope:)` returning a `sentry-ruby` `traces_sampler` `Proc` that samples at `max(primary, oxiscope)` (falling back to `primary` when Oxiscope is disabled or `OXISCOPE_DSN` is unset) and forwards/rewrites each leg independently of parent frozen head baggage.
+  - Formatted `< 0.0001` rewritten `trace.sample_rate` values in plain decimal notation and documented flat cap vs. proportional share behavior across SDK and deployment guides.
+
 ## [0.5.0] - 2026-12-07
 
 ### Added
