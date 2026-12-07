@@ -1,4 +1,4 @@
-FROM debian:bookworm-slim AS ui
+FROM ubuntu:24.04 AS ui
 ARG TARGETARCH
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && rm -rf /var/lib/apt/lists/*
 RUN set -eu; \
