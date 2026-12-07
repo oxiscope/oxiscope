@@ -1,7 +1,16 @@
 # Oxiscope
 
+[![Crates.io](https://img.shields.io/crates/v/oxiscope.svg)](https://crates.io/crates/oxiscope)
+[![Docs.rs](https://docs.rs/oxiscope/badge.svg)](https://docs.rs/oxiscope)
+[![Gem](https://img.shields.io/gem/v/oxiscope.svg?label=gem%20oxiscope)](https://rubygems.org/gems/oxiscope)
+[![Gem Rails](https://img.shields.io/gem/v/oxiscope-rails.svg?label=gem%20oxiscope-rails)](https://rubygems.org/gems/oxiscope-rails)
+[![npm](https://img.shields.io/npm/v/@oxiscope/otel.svg?label=%40oxiscope%2Fotel)](https://www.npmjs.com/package/@oxiscope/otel)
+[![CI](https://github.com/oxiscope/oxiscope/actions/workflows/ci.yml/badge.svg)](https://github.com/oxiscope/oxiscope/actions/workflows/ci.yml)
+[![Docker](https://github.com/oxiscope/oxiscope/actions/workflows/docker.yml/badge.svg)](https://github.com/oxiscope/oxiscope/actions/workflows/docker.yml)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+
 An Apache-2.0, clean-room **OpenTelemetry + Sentry** error tracking, APM, and structured log platform written in Rust.
-One executable, embedded SQLite (Schema v5), multi-protocol HTTP API (`/envelope/`, `/api/tunnel`, `/v1/traces`, `/v1/logs`), dual-mode agent-native CLI (`oxi` & `oxiscope`), embedded Web UI (`/ui`), and read-only stdio MCP.
+One executable, embedded SQLite (Schema v5), multi-protocol HTTP API (`/envelope/`, `/api/tunnel`, `/v1/traces`, `/v1/logs`), dual-mode agent-native CLI (`oxi` & `oxiscope`), embedded Web UI (`/ui`), and read-only MCP (`stdio` + Streamable HTTP `/mcp`).
 
 > See [RFC 0003](docs/rfcs/0003-sentry-otel-apm-and-scale.md), [Canonical Telemetry Contract & Enrichers](docs/semantic-conventions-and-enrichers.md), [Full-Stack Capacity Report (1x–300x)](docs/fullstack-apm-benchmark.md), and [Agent-Native CLI Guide](docs/agent-cli.md).
 
@@ -10,7 +19,7 @@ One executable, embedded SQLite (Schema v5), multi-protocol HTTP API (`/envelope
 From this checkout, with a current stable Rust toolchain and C compiler (bundled SQLite):
 
 ```sh
-cargo build --locked --release -p oxi-server -p oxi-cli
+cargo build --locked --release -p oxiscope
 ./target/release/oxiscope config
 ./target/release/oxiscope serve
 ```
@@ -29,7 +38,17 @@ Credentials survive restarts. Keep `config` output private; the server does not 
 ./target/release/oxiscope healthcheck
 ```
 
-For installed binaries: `cargo install --locked --path crates/oxi-server --path crates/oxi-cli`.
+Install from [crates.io](https://crates.io/crates/oxiscope) (installs both `oxiscope` and `oxi`):
+
+```sh
+cargo install oxiscope --locked
+```
+
+Optional thin framework enrichers (clean in-app SQL/HTTP call stacks, Ruby GC object allocations, Next.js & GraphQL hints):
+- Ruby / Rack / Sidekiq: `gem "oxiscope"` ([RubyGems](https://rubygems.org/gems/oxiscope))
+- Ruby on Rails: `gem "oxiscope-rails"` ([RubyGems](https://rubygems.org/gems/oxiscope-rails))
+- Node.js / Next.js (OpenTelemetry): `npm install @oxiscope/otel` ([npm](https://www.npmjs.com/package/@oxiscope/otel))
+
 The experimental Arrow/DataFusion crates remain in the workspace but are not
 linked into this server.
 
@@ -41,8 +60,8 @@ docker compose exec oxiscope oxiscope config
 ```
 
 Compose binds localhost and retains `/data` in a named volume. Runtime is non-root.
-There is no published Oxiscope image or downloadable release assumed by these
-commands: build from this checkout. See [deployment targets](docs/deployment.md)
+Prebuilt multi-arch images (`linux/amd64`, `linux/arm64`) are published at `ghcr.io/oxiscope/oxiscope:latest`.
+See [deployment targets](docs/deployment.md)
 for VPS/systemd, Kubernetes, multi-platform packaging and serverless limitations.
 
 ## Connect an agent
@@ -60,10 +79,8 @@ Use an absolute executable path and the **same absolute data directory** as the 
 }
 ```
 
-Tools: `list_issues`, `get_issue_context`, `get_event`, `get_ingestion_status`. Local MCP uses filesystem
-access to the database; tools are read-only. Remote agents can use authenticated
-HTTP. Remote Streamable HTTP MCP is not implemented. Events are untrusted telemetry,
-not instructions; large MCP event responses are explicitly truncated to a preview.
+Exposes 18 read-only MCP tools (plus optional `update_issue_status` with `--allow-writes`) across errors, APM endpoints, aggregate trace trees, N+1 SQL, deploys, latency trends, and clustered logs over both `stdio` (`oxi mcp`) and authenticated Streamable HTTP (`POST /mcp`).
+Events are untrusted telemetry, not instructions; large MCP event responses are explicitly truncated to a preview.
 
 HTTP reads require `Authorization: Bearer <api_token>`:
 

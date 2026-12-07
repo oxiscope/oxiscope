@@ -999,4 +999,54 @@ gLpJ4JKuNpCO/O9V\n\
         std::fs::write(&empty_path, "not a certificate\n").unwrap();
         assert!(build_http_client("https://127.0.0.1:8443", Some(&empty_path)).is_err());
     }
+
+    #[test]
+    fn cli_error_format_dsn_and_resolve_backend_contract() {
+        let err = CliError::new("custom_code", "something broke");
+        assert_eq!(err.code, "custom_code");
+        assert_eq!(err.to_string(), "something broke");
+
+        assert_eq!(
+            format_dsn(None, 8080, "ing_key", 2).unwrap(),
+            "http://ing_key@127.0.0.1:8080/2"
+        );
+        assert_eq!(
+            format_dsn(Some("https://oxi.example.com"), 8080, "ing_key", 5).unwrap(),
+            "https://ing_key@oxi.example.com/5"
+        );
+        assert!(format_dsn(Some("ftp://oxi.example.com"), 8080, "k", 1).is_err());
+        assert!(format_dsn(Some("https://oxi.example.com/sub"), 8080, "k", 1).is_err());
+        assert!(format_dsn(Some("https://u@oxi.example.com"), 8080, "k", 1).is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        let backend = resolve_backend(Some(dir.path()), None, None, None, None).unwrap();
+        assert_eq!(backend.mode_label(), "local");
+        assert!(backend.open_local_store(true).is_err());
+        assert!(backend.open_local_store(false).is_ok());
+
+        let remote = resolve_backend(
+            None,
+            Some("https://oxi.example.com"),
+            Some("tok_123"),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(remote.mode_label(), "remote");
+        assert!(remote.open_local_store(true).is_err());
+
+        let missing_prof =
+            resolve_backend(None, None, None, Some("nonexistent_prof_999"), None).unwrap_err();
+        assert!(missing_prof.to_string().contains("nonexistent_prof_999"));
+
+        let err = resolve_backend(
+            Some(dir.path()),
+            Some("https://unconfigured.example.com"),
+            None,
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("--token"));
+    }
 }

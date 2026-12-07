@@ -518,3 +518,279 @@ fn render_markdown(value: &Value, view: RenderView) -> String {
     }
     out.trim_end().to_owned()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renders_json_jsonl_and_truncates_safely() {
+        let items: Vec<Value> = (0..12)
+            .map(|i| json!({"id": i, "message": format!("錯誤訊息-{i}")}))
+            .collect();
+        let payload = json!({ "items": items });
+
+        let pretty = render_output(
+            &payload,
+            RenderView::Pretty,
+            OutputFormat::Json,
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(pretty.contains('\n'));
+
+        let full = render_output(
+            &payload,
+            RenderView::Generic,
+            OutputFormat::Json,
+            Some(60),
+            true,
+        )
+        .unwrap();
+        let parsed_full: Value = serde_json::from_str(&full).unwrap();
+        assert_eq!(parsed_full["items"].as_array().unwrap().len(), 12);
+
+        let sliced = render_output(
+            &payload,
+            RenderView::Generic,
+            OutputFormat::Json,
+            Some(220),
+            false,
+        )
+        .unwrap();
+        assert!(sliced.len() <= 220);
+        let parsed_sliced: Value = serde_json::from_str(&sliced).unwrap();
+        assert_eq!(parsed_sliced["truncated"], true);
+        assert!(parsed_sliced["items"].as_array().unwrap().len() < 12);
+
+        let preview = render_output(
+            &json!({ "blob": "錯誤訊息".repeat(60) }),
+            RenderView::Generic,
+            OutputFormat::Json,
+            Some(120),
+            false,
+        )
+        .unwrap();
+        let parsed_preview: Value = serde_json::from_str(&preview).unwrap();
+        assert_eq!(parsed_preview["truncated"], true);
+        assert!(parsed_preview["preview"].is_string());
+
+        let jsonl = render_output(
+            &payload,
+            RenderView::Generic,
+            OutputFormat::Jsonl,
+            Some(140),
+            false,
+        )
+        .unwrap();
+        assert!(jsonl.len() <= 140);
+        assert!(!jsonl.is_empty());
+
+        let single_too_large = render_output(
+            &json!({"single": "x".repeat(200)}),
+            RenderView::Generic,
+            OutputFormat::Jsonl,
+            Some(50),
+            false,
+        )
+        .unwrap();
+        assert!(single_too_large.is_empty());
+    }
+
+    #[test]
+    fn renders_all_markdown_views_and_utf8_truncation() {
+        let empty_diag = render_output(
+            &json!({"health_status": "healthy", "summary": "ok", "findings": []}),
+            RenderView::Diagnose,
+            OutputFormat::Md,
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(empty_diag.contains("No active anomalies detected"));
+
+        let diag = render_output(
+            &json!({
+                "health_status": "degraded",
+                "summary": "High N+1 rate",
+                "findings": [{
+                    "severity": "critical",
+                    "signal": "apm",
+                    "title": "N+1 SQL",
+                    "detail": "12x queries",
+                    "command": "oxi endpoints"
+                }],
+                "recommended_commands": ["oxi diagnose"]
+            }),
+            RenderView::Diagnose,
+            OutputFormat::Md,
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(diag.contains("[critical/apm]"));
+        assert!(diag.contains("### Next Commands"));
+
+        let logs = render_output(
+            &json!({"items": [
+                {"level": "error", "service": "web", "timestamp_ms": 100, "body": "boom", "trace_id": "abcdef1234567890"},
+                {"level": "info", "service": "worker", "timestamp_ms": 101, "body": "ok"}
+            ]}),
+            RenderView::Logs,
+            OutputFormat::Md,
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(logs.contains("trace=abcdef123456"));
+
+        let patterns = render_output(
+            &json!({"items": [
+                {"level": "error", "service": "web", "count": 5, "delta_pct": 12.5, "is_new": true, "pattern_template": "err <ID>", "sample_trace_id": "1234567890abcdef"},
+                {"level": "info", "service": "web", "count": 2, "is_new": false, "pattern_template": "ok"}
+            ]}),
+            RenderView::LogPatterns,
+            OutputFormat::Md,
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(patterns.contains("+12.5%"));
+
+        let stats = render_output(
+            &json!({"total_logs": 100, "error_logs": 5, "warn_logs": 10, "error_rate": 0.05}),
+            RenderView::LogStats,
+            OutputFormat::Md,
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(stats.contains("error_rate=5.00%"));
+
+        let ctx = render_output(
+            &json!({
+                "issue": {"id": "iss_1", "title": "RuntimeError", "category": "error", "status": "unresolved", "count": 3, "culprit": "App#index"},
+                "in_app_frames": [{"filename": "app.rb", "lineno": 42, "function": "index"}],
+                "correlated_logs": [{"level": "error", "body": "failed"}]
+            }),
+            RenderView::IssueContext,
+            OutputFormat::Md,
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(ctx.contains("Top In-App Frames"));
+        assert!(ctx.contains("Correlated Logs"));
+
+        let endpoints = render_output(
+            &json!({"items": [{"transaction": "GET /", "platform": "ruby", "rpm": 12.0, "p95_ms": 40.0, "apdex": 0.99, "user_misery": 0.01, "impact_score": 1.2}]}),
+            RenderView::Endpoints,
+            OutputFormat::Md,
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(endpoints.contains("`GET /`"));
+
+        let ep_detail = render_output(
+            &json!({
+                "transaction": "GET /",
+                "count": 10,
+                "p50_ms": 12.0,
+                "p95_ms": 40.0,
+                "segments": [{"segment": "json", "count": 10, "p95_ms": 40.0}],
+                "aggregate_trace": {"tree_text": "root 10ms"}
+            }),
+            RenderView::EndpointDetail,
+            OutputFormat::Md,
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(ep_detail.contains("Aggregate Trace"));
+
+        let node = render_output(
+            &json!({"summary_text": "SELECT 1"}),
+            RenderView::TraceNode,
+            OutputFormat::Md,
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(node.contains("SELECT 1"));
+
+        let issues = render_output(
+            &json!({"items": [{"category": "error", "title": "Boom", "count": 2, "status": "unresolved", "id": "i1"}]}),
+            RenderView::Issues,
+            OutputFormat::Md,
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(issues.contains("**Boom**"));
+
+        let trace = render_output(
+            &json!({
+                "trace_id": "t1",
+                "transaction": "Orders#show",
+                "duration_ms": 55.0,
+                "span_count": 3,
+                "has_n_plus_one": true,
+                "linked_errors": [],
+                "correlated_logs": [],
+                "event_sequence": [{"depth": 1, "count": 4, "is_n_plus_one": true, "op": "db.sql", "description": "SELECT *", "duration_ms": 20.0}],
+                "profile": {"top_functions": [{"function": "render", "self_pct": 50.0, "self_ms": 25.0, "total_pct": 80.0, "filename": "view.rb"}]}
+            }),
+            RenderView::Trace,
+            OutputFormat::Md,
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(trace.contains("[N+1]"));
+        assert!(trace.contains("Top Profiled Functions"));
+
+        let deploys = render_output(
+            &json!({"items": [{"release": "app@1.0", "environment": "production", "source": "api", "git_sha": "abcdef123456", "tx_count": 100, "crash_free_rate": 0.995}]}),
+            RenderView::Deploys,
+            OutputFormat::Md,
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(deploys.contains("99.50%"));
+
+        let trends = render_output(
+            &json!({
+                "transaction": "Orders#show",
+                "bucket_minutes": 5,
+                "comparison": {
+                    "mode": "before_after_deploy",
+                    "baseline": {"p95_ms": 20.0, "rpm": 10.0, "avg_allocations": 1000},
+                    "current": {"p95_ms": 60.0, "rpm": 20.0, "avg_allocations": 5000},
+                    "p95_change_pct": 200.0,
+                    "rpm_change_pct": 100.0
+                },
+                "anomalies": [{"severity": "warning", "kind": "high_allocations", "scope": "Orders#show", "detail": "spike"}]
+            }),
+            RenderView::Trends,
+            OutputFormat::Md,
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(trends.contains("before_after_deploy"));
+        assert!(trends.contains("Anomalies"));
+
+        let generic = render_output(
+            &json!({"中文鍵": "測試內容".repeat(10)}),
+            RenderView::Queue,
+            OutputFormat::Md,
+            Some(25),
+            false,
+        )
+        .unwrap();
+        assert!(generic.contains("re-run with --full"));
+    }
+}

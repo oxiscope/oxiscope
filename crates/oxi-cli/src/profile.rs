@@ -157,3 +157,47 @@ pub fn redact_token(token: &str) -> String {
     let tail: String = chars[chars.len() - 4..].iter().collect();
     format!("{head}...{tail}")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profile_store_defaults_persistence_and_helpers() {
+        let store = ProfileStore::default();
+        assert_eq!(store.schema_version, 1);
+        assert_eq!(store.active, "default");
+
+        let from_empty: ProfileStore = serde_json::from_str("{}").unwrap();
+        assert_eq!(from_empty.schema_version, 1);
+        assert_eq!(from_empty.active, "default");
+
+        let prof: Profile =
+            serde_json::from_str(r#"{"url":"https://oxi.example.com","token":"secret"}"#).unwrap();
+        assert_eq!(prof.default_project, 1);
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("profiles.json");
+        let mut to_save = ProfileStore::default();
+        to_save.profiles.insert("prod".into(), prof);
+        write_private_json(&file, &to_save).unwrap();
+        let raw = fs::read(&file).unwrap();
+        let reloaded: ProfileStore = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(reloaded.profiles["prod"].url, "https://oxi.example.com");
+
+        assert_eq!(
+            normalize_server_url(" https://oxi.example.com/ ").unwrap(),
+            "https://oxi.example.com"
+        );
+        assert!(normalize_server_url("ftp://oxi.example.com").is_err());
+        assert!(normalize_server_url("not a url").is_err());
+
+        assert!(validate_profile_name("prod-1_east").is_ok());
+        assert!(validate_profile_name("").is_err());
+        assert!(validate_profile_name(&"a".repeat(65)).is_err());
+        assert!(validate_profile_name("bad/name").is_err());
+
+        assert_eq!(redact_token("short123"), "***");
+        assert_eq!(redact_token("abcdefghijklmnop"), "abcd...mnop");
+    }
+}

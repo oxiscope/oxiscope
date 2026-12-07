@@ -22,7 +22,6 @@ edition = "2024"
 rust-version = "1.89"
 license = "Apache-2.0"
 repository = "https://github.com/oxiscope/oxiscope"
-homepage = "https://github.com/oxiscope/oxiscope"
 keywords = ["observability", "opentelemetry", "apm", "tracing", "mcp"]
 categories = ["development-tools::profiling", "development-tools::debugging", "command-line-utilities", "web-programming::http-server"]
 
