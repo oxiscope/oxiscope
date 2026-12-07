@@ -169,21 +169,22 @@ impl App {
     /// longer present (renamed slugs, rotated keys, deleted projects). Existing
     /// `Arc<DashMap>`s are updated in place because background workers hold clones.
     /// Callers other than startup must hold `project_reload_lock`. Returns `true`
-    /// when a project id that was not cached before got inserted.
+    /// when a project id, slug, or ingest key was added or changed.
     fn sync_projects_cache(&self, projects: &[oxi_catalog::apm::Project]) -> bool {
-        let mut added = false;
+        let mut changed = false;
         for p in projects {
             self.project_naming.insert(
                 p.id,
                 oxi_ingest::EndpointNaming::parse(&p.endpoint_naming).unwrap_or_default(),
             );
             let entry = (p.id, p.ingest_key.clone());
-            added |= self
+            changed |= self
                 .projects
                 .insert(p.id.to_string(), entry.clone())
-                .is_none();
-            self.projects.insert(p.slug.clone(), entry);
-            self.ingest_keys.insert(p.ingest_key.clone(), p.id);
+                .as_ref()
+                != Some(&entry);
+            changed |= self.projects.insert(p.slug.clone(), entry).is_none();
+            changed |= self.ingest_keys.insert(p.ingest_key.clone(), p.id) != Some(p.id);
         }
         let ids: HashSet<i64> = projects.iter().map(|p| p.id).collect();
         let refs: HashSet<String> = projects
@@ -196,7 +197,7 @@ impl App {
         self.projects
             .retain(|project_ref, _| refs.contains(project_ref));
         self.project_naming.retain(|id, _| ids.contains(id));
-        added
+        changed
     }
 
     fn lookup_hash(&self, kind: u8, lookup: &str) -> u64 {
@@ -287,16 +288,67 @@ impl App {
         }
     }
 
-    /// Resolves a project id or slug to `(project_id, ingest_key)`, reloading the
-    /// project table from SQLite on a miss (projects can be created out-of-band).
-    async fn resolve_project(&self, project_ref: &str) -> Result<Option<(i64, String)>, ApiError> {
+    /// Resolves a project id or slug to `((project_id, ingest_key), freshly_reloaded)`,
+    /// reloading the project table from SQLite on a miss (projects can be created
+    /// out-of-band).
+    async fn resolve_project_entry(
+        &self,
+        project_ref: &str,
+    ) -> Result<Option<((i64, String), bool)>, ApiError> {
         if let Some(hit) = self.projects.get(project_ref).map(|r| r.value().clone()) {
-            return Ok(Some(hit));
+            return Ok(Some((hit, false)));
         }
-        self.refresh_projects_if_allowed(PROJECT_LOOKUP_REF, project_ref)
+        let reloaded = self
+            .refresh_projects_if_allowed(PROJECT_LOOKUP_REF, project_ref)
             .await?;
         // Re-read even when this call skipped: a concurrent reload may have inserted it.
-        Ok(self.projects.get(project_ref).map(|r| r.value().clone()))
+        Ok(self
+            .projects
+            .get(project_ref)
+            .map(|r| (r.value().clone(), reloaded)))
+    }
+
+    /// Resolves a project id or slug to `(project_id, ingest_key)`, reloading the
+    /// project table from SQLite on a miss (projects can be created out-of-band).
+    #[cfg_attr(not(test), allow(dead_code))]
+    async fn resolve_project(&self, project_ref: &str) -> Result<Option<(i64, String)>, ApiError> {
+        Ok(self
+            .resolve_project_entry(project_ref)
+            .await?
+            .map(|(hit, _)| hit))
+    }
+
+    /// Verifies supplied ingest keys against a cached project entry, refreshing once
+    /// from SQLite (rate-limited via `PROJECT_LOOKUP_KEY`) if a key mismatches and
+    /// this request did not already trigger a reload.
+    async fn verify_project_keys(
+        &self,
+        project_ref: &str,
+        mut project_id: i64,
+        mut expected_key: String,
+        freshly_reloaded: bool,
+        supplied: &[String],
+        invalid_msg: &'static str,
+    ) -> Result<i64, ApiError> {
+        if supplied.is_empty() || supplied.iter().any(String::is_empty) {
+            return Err(ApiError(StatusCode::UNAUTHORIZED, invalid_msg));
+        }
+        if supplied.iter().all(|k| secret_equal(k, &expected_key)) {
+            return Ok(project_id);
+        }
+        let candidate = &supplied[0];
+        if !freshly_reloaded && supplied.iter().all(|k| secret_equal(k, candidate)) {
+            self.refresh_projects_if_allowed(PROJECT_LOOKUP_KEY, candidate)
+                .await?;
+            let Some(refreshed) = self.projects.get(project_ref).map(|r| r.value().clone()) else {
+                return Err(ApiError(StatusCode::NOT_FOUND, "unknown project"));
+            };
+            (project_id, expected_key) = refreshed;
+            if supplied.iter().all(|k| secret_equal(k, &expected_key)) {
+                return Ok(project_id);
+            }
+        }
+        Err(ApiError(StatusCode::UNAUTHORIZED, invalid_msg))
     }
 
     /// Cache-only ingest key lookup that also checks, in constant time, that the key
@@ -740,13 +792,12 @@ fn parse_sentry_auth_header(raw: &str) -> Result<String, ApiError> {
         .ok_or(ApiError(StatusCode::UNAUTHORIZED, "missing Sentry key"))
 }
 
-fn authorize_ingest(
+fn extract_sentry_ingest_keys(
     project: &str,
     query: &HashMap<String, String>,
     headers: &HeaderMap,
     envelope_dsn: Option<&Value>,
-    expected_key: &str,
-) -> Result<(), ApiError> {
+) -> Result<Vec<String>, ApiError> {
     let mut supplied = Vec::new();
     if let Some(key) = query.get("sentry_key") {
         supplied.push(key.clone());
@@ -773,10 +824,7 @@ fn authorize_ingest(
         }
         supplied.push(dsn.username().to_owned());
     }
-    if supplied.is_empty() || supplied.iter().any(|k| !secret_equal(k, expected_key)) {
-        return Err(ApiError(StatusCode::UNAUTHORIZED, "invalid Sentry key"));
-    }
-    Ok(())
+    Ok(supplied)
 }
 
 fn rate_limited_transactions_response() -> Response {
@@ -916,26 +964,37 @@ async fn envelope(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let (project_id, expected_key) = match app.resolve_project(&project).await {
-        Ok(Some(found)) => found,
-        Ok(None) => return ApiError(StatusCode::NOT_FOUND, "unknown project").into_response(),
-        Err(err) => return err.into_response(),
-    };
+    let ((project_id, expected_key), freshly_reloaded) =
+        match app.resolve_project_entry(&project).await {
+            Ok(Some(found)) => found,
+            Ok(None) => return ApiError(StatusCode::NOT_FOUND, "unknown project").into_response(),
+            Err(err) => return err.into_response(),
+        };
 
     let decoded = match decode_envelope_body(&app, &headers, body).await {
         Ok(d) => d,
         Err(err) => return err.into_response(),
     };
 
-    if let Err(err) = authorize_ingest(
-        &project,
-        &query,
-        &headers,
-        decoded.header.get("dsn"),
-        &expected_key,
-    ) {
-        return err.into_response();
-    }
+    let supplied =
+        match extract_sentry_ingest_keys(&project, &query, &headers, decoded.header.get("dsn")) {
+            Ok(keys) => keys,
+            Err(err) => return err.into_response(),
+        };
+    let project_id = match app
+        .verify_project_keys(
+            &project,
+            project_id,
+            expected_key,
+            freshly_reloaded,
+            &supplied,
+            "invalid Sentry key",
+        )
+        .await
+    {
+        Ok(pid) => pid,
+        Err(err) => return err.into_response(),
+    };
 
     process_decoded_envelope(&app, project_id, decoded).await
 }
@@ -952,14 +1011,27 @@ async fn tunnel(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Resp
         return ApiError(StatusCode::UNAUTHORIZED, "invalid envelope DSN").into_response();
     };
     let project = dsn.path().trim_matches('/').to_owned();
-    let (project_id, expected_key) = match app.resolve_project(&project).await {
-        Ok(Some(found)) => found,
-        Ok(None) => return ApiError(StatusCode::NOT_FOUND, "unknown project").into_response(),
+    let ((project_id, expected_key), freshly_reloaded) =
+        match app.resolve_project_entry(&project).await {
+            Ok(Some(found)) => found,
+            Ok(None) => return ApiError(StatusCode::NOT_FOUND, "unknown project").into_response(),
+            Err(err) => return err.into_response(),
+        };
+    let supplied = [dsn.username().to_owned()];
+    let project_id = match app
+        .verify_project_keys(
+            &project,
+            project_id,
+            expected_key,
+            freshly_reloaded,
+            &supplied,
+            "invalid Sentry key",
+        )
+        .await
+    {
+        Ok(pid) => pid,
         Err(err) => return err.into_response(),
     };
-    if dsn.username().is_empty() || !secret_equal(dsn.username(), &expected_key) {
-        return ApiError(StatusCode::UNAUTHORIZED, "invalid Sentry key").into_response();
-    }
     process_decoded_envelope(&app, project_id, decoded).await
 }
 
@@ -1047,14 +1119,19 @@ async fn resolve_otlp_project(
     let supplied_key = extract_otlp_key(query, headers)
         .ok_or(ApiError(StatusCode::UNAUTHORIZED, "missing ingest key"))?;
     if let Some(proj_ref) = project {
-        let (pid, expected_key) = app
-            .resolve_project(&proj_ref)
-            .await?
-            .ok_or(ApiError(StatusCode::NOT_FOUND, "unknown project"))?;
-        if !secret_equal(&supplied_key, &expected_key) {
-            return Err(ApiError(StatusCode::UNAUTHORIZED, "invalid ingest key"));
-        }
-        Ok(pid)
+        let ((pid, expected_key), freshly_reloaded) =
+            app.resolve_project_entry(&proj_ref)
+                .await?
+                .ok_or(ApiError(StatusCode::NOT_FOUND, "unknown project"))?;
+        app.verify_project_keys(
+            &proj_ref,
+            pid,
+            expected_key,
+            freshly_reloaded,
+            &[supplied_key],
+            "invalid ingest key",
+        )
+        .await
     } else {
         // `resolve_ingest_key` verifies the key against the project in constant time.
         app.resolve_ingest_key(&supplied_key)
@@ -1198,11 +1275,21 @@ async fn store_endpoint(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Json<Value>, ApiError> {
-    let (project_id, expected_key) = app
-        .resolve_project(&project)
+    let ((project_id, expected_key), freshly_reloaded) = app
+        .resolve_project_entry(&project)
         .await?
         .ok_or(ApiError(StatusCode::NOT_FOUND, "unknown project"))?;
-    authorize_ingest(&project, &query, &headers, None, &expected_key)?;
+    let supplied = extract_sentry_ingest_keys(&project, &query, &headers, None)?;
+    let project_id = app
+        .verify_project_keys(
+            &project,
+            project_id,
+            expected_key,
+            freshly_reloaded,
+            &supplied,
+            "invalid Sentry key",
+        )
+        .await?;
 
     let encoding = headers
         .get(header::CONTENT_ENCODING)
@@ -1383,6 +1470,7 @@ async fn create_project(
     );
     app.ingest_keys
         .insert(project.ingest_key.clone(), project.id);
+    app.refresh_guard().neg_keys.clear();
     drop(reload);
     let dsn = req.base_url.and_then(|base| {
         let mut url = url::Url::parse(&base).ok()?;
@@ -1430,6 +1518,11 @@ async fn update_project(
     let parsed_naming =
         oxi_ingest::EndpointNaming::parse(&updated.endpoint_naming).unwrap_or_default();
     app.project_naming.insert(updated.id, parsed_naming);
+    let entry = (updated.id, updated.ingest_key.clone());
+    app.projects.insert(updated.id.to_string(), entry.clone());
+    app.projects.insert(updated.slug.clone(), entry);
+    app.ingest_keys
+        .insert(updated.ingest_key.clone(), updated.id);
     Ok(Json(json!({ "project": updated })))
 }
 
@@ -2669,5 +2762,104 @@ mod tests {
         assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
         // A cache hit never needs the database to resolve the project.
         assert!(app.resolve_project("1").await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn out_of_band_key_rotation_refreshes_on_project_addressed_ingest_routes() {
+        type BuildRouteReq = fn(&str) -> Request<Body>;
+        let routes: [(&str, BuildRouteReq); 4] = [
+            ("envelope", |key| {
+                Request::post(format!("/api/2/envelope/?sentry_key={key}"))
+                    .body(Body::from(sample_envelope(None)))
+                    .unwrap()
+            }),
+            ("tunnel", |key| {
+                let dsn = format!("http://{key}@127.0.0.1/2");
+                Request::post("/api/tunnel")
+                    .body(Body::from(sample_envelope(Some(&dsn))))
+                    .unwrap()
+            }),
+            ("store", |key| {
+                Request::post("/api/2/store/")
+                    .header("x-sentry-auth", format!("Sentry sentry_version=7, sentry_key={key}"))
+                    .body(Body::from(
+                        json!({"event_id": "dddddddddddddddddddddddddddddddd", "message": "rotated"})
+                            .to_string(),
+                    ))
+                    .unwrap()
+            }),
+            ("otlp project traces", |key| {
+                Request::post("/api/2/otlp/v1/traces")
+                    .header("content-type", "application/json")
+                    .header("x-oxiscope-key", key)
+                    .body(Body::from(sample_otlp_traces()))
+                    .unwrap()
+            }),
+        ];
+
+        for (name, build_req) in routes {
+            let (dir, app, project) = app_with_out_of_band_project(None);
+            let old_key = project.ingest_key.clone();
+            assert_eq!(post_envelope(&app, "2", &old_key).await, StatusCode::OK);
+
+            let new_key =
+                "rotatedprojkey0000000000000000000000000000000000000000000000000000".to_owned();
+            rusqlite::Connection::open(dir.path().join("oxiscope.sqlite"))
+                .unwrap()
+                .execute(
+                    "UPDATE projects SET ingest_key = ?1 WHERE id = 2",
+                    [&new_key],
+                )
+                .unwrap();
+
+            let res_new = router(app.clone())
+                .oneshot(build_req(&new_key))
+                .await
+                .unwrap();
+            assert_eq!(res_new.status(), StatusCode::OK, "{name} new key first hit");
+
+            let res_old = router(app.clone())
+                .oneshot(build_req(&old_key))
+                .await
+                .unwrap();
+            assert_eq!(
+                res_old.status(),
+                StatusCode::UNAUTHORIZED,
+                "{name} old key evicted"
+            );
+        }
+
+        // Deleting a cached project out-of-band yields 404 after mismatch reload.
+        let (dir, app, project) = app_with_out_of_band_project(None);
+        assert_eq!(
+            post_envelope(&app, "2", &project.ingest_key).await,
+            StatusCode::OK
+        );
+        rusqlite::Connection::open(dir.path().join("oxiscope.sqlite"))
+            .unwrap()
+            .execute("DELETE FROM projects WHERE id = 2", [])
+            .unwrap();
+        expire_refresh_window(&app);
+        assert_eq!(
+            post_envelope(&app, "2", "deleted-project-mismatch").await,
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    #[tokio::test]
+    async fn wrong_key_flood_on_cached_project_is_rate_capped() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = App::new(Store::open(dir.path()).unwrap()).unwrap();
+        let default_key = app.projects.get("1").unwrap().1.clone();
+        let flood = MAX_NEGATIVE_PROJECT_KEYS + 50;
+        for i in 0..flood {
+            assert_eq!(
+                post_envelope(&app, "1", &format!("bad-{i}")).await,
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        assert_eq!(reloads(&app), MAX_RELOADS_PER_SEC);
+        assert_eq!(post_envelope(&app, "1", &default_key).await, StatusCode::OK);
+        assert_eq!(reloads(&app), MAX_RELOADS_PER_SEC);
     }
 }

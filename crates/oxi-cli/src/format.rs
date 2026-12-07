@@ -261,11 +261,19 @@ fn render_markdown(value: &Value, view: RenderView) -> String {
         }
         RenderView::IssueContext => {
             let issue = &value["issue"];
+            let title = sanitize_inline(
+                issue["title"].as_str().unwrap_or(""),
+                ISSUE_CONTEXT_MAX_INLINE_CHARS,
+            );
+            let culprit = issue["culprit"]
+                .as_str()
+                .map(|s| sanitize_inline(s, ISSUE_CONTEXT_MAX_INLINE_CHARS))
+                .unwrap_or_else(|| "-".to_owned());
             let _ = writeln!(
                 out,
                 "## Issue `{}` — {}",
                 issue["id"].as_str().unwrap_or(""),
-                issue["title"].as_str().unwrap_or("")
+                title
             );
             let _ = writeln!(
                 out,
@@ -273,7 +281,7 @@ fn render_markdown(value: &Value, view: RenderView) -> String {
                 issue["category"].as_str().unwrap_or(""),
                 issue["status"].as_str().unwrap_or(""),
                 issue["count"].as_i64().unwrap_or(0),
-                issue["culprit"].as_str().unwrap_or("-")
+                culprit
             );
             let event = &value["event"];
             write_issue_metadata(&mut out, value, issue, event);
@@ -556,6 +564,55 @@ fn render_markdown(value: &Value, view: RenderView) -> String {
 }
 
 const ISSUE_CONTEXT_MAX_TAGS: usize = 20;
+const ISSUE_CONTEXT_MAX_INLINE_CHARS: usize = 256;
+const ISSUE_CONTEXT_MAX_DETAIL_CHARS: usize = 512;
+const ISSUE_CONTEXT_MAX_MESSAGE_CHARS: usize = 1024;
+
+/// Flattens control whitespace and backticks so untrusted scalars stay single-line
+/// without breaking Markdown headings or inline code spans.
+fn sanitize_inline(s: &str, max_chars: usize) -> String {
+    if !s.contains(['\r', '\n', '\t', '`']) && s.chars().count() <= max_chars {
+        return s.to_owned();
+    }
+    let trimmed = s.trim_matches(['\r', '\n', '\t']);
+    let mut out = String::with_capacity(trimmed.len().min(max_chars));
+    let mut count = 0usize;
+    let mut truncated = false;
+    let mut in_ctrl_ws = false;
+    for ch in trimmed.chars() {
+        let mapped = if matches!(ch, '\r' | '\n' | '\t') {
+            if in_ctrl_ws {
+                continue;
+            }
+            in_ctrl_ws = true;
+            ' '
+        } else {
+            in_ctrl_ws = false;
+            if ch == '`' { '\'' } else { ch }
+        };
+        if count == max_chars {
+            truncated = true;
+            break;
+        }
+        out.push(mapped);
+        count += 1;
+    }
+    if truncated {
+        out.push('…');
+    }
+    out
+}
+
+/// Truncates potentially multi-line text at `max_chars` Unicode scalars.
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
+    }
+}
 
 /// Renders a JSON scalar as plain text; containers and null become `None`.
 fn scalar_text(v: &Value) -> Option<String> {
@@ -567,27 +624,52 @@ fn scalar_text(v: &Value) -> Option<String> {
     }
 }
 
-/// Like [`scalar_text`] but treats empty strings as absent.
-fn non_empty_text(v: &Value) -> Option<String> {
-    scalar_text(v).filter(|s| !s.is_empty())
+/// Renders a scalar sanitized onto one line, treating empty strings as absent.
+fn inline_text(v: &Value, max_chars: usize) -> Option<String> {
+    scalar_text(v)
+        .map(|s| sanitize_inline(&s, max_chars))
+        .filter(|s| !s.is_empty())
 }
 
 fn write_issue_metadata(out: &mut String, value: &Value, issue: &Value, event: &Value) {
-    let pick = |key: &str| non_empty_text(&issue[key]).or_else(|| non_empty_text(&event[key]));
+    let pick = |key: &str| {
+        inline_text(&issue[key], ISSUE_CONTEXT_MAX_INLINE_CHARS)
+            .or_else(|| inline_text(&event[key], ISSUE_CONTEXT_MAX_INLINE_CHARS))
+    };
     let fields = [
-        ("project", non_empty_text(&issue["project_id"]), false),
+        (
+            "project",
+            inline_text(&issue["project_id"], ISSUE_CONTEXT_MAX_INLINE_CHARS),
+            false,
+        ),
         ("level", pick("level"), false),
         ("platform", pick("platform"), false),
-        ("env", non_empty_text(&event["environment"]), false),
-        ("release", non_empty_text(&event["release"]), false),
-        ("server", non_empty_text(&event["server_name"]), false),
+        (
+            "env",
+            inline_text(&event["environment"], ISSUE_CONTEXT_MAX_INLINE_CHARS),
+            false,
+        ),
+        (
+            "release",
+            inline_text(&event["release"], ISSUE_CONTEXT_MAX_INLINE_CHARS),
+            false,
+        ),
+        (
+            "server",
+            inline_text(&event["server_name"], ISSUE_CONTEXT_MAX_INLINE_CHARS),
+            false,
+        ),
         (
             "event",
-            non_empty_text(&issue["latest_event_id"])
-                .or_else(|| non_empty_text(&event["event_id"])),
+            inline_text(&issue["latest_event_id"], ISSUE_CONTEXT_MAX_INLINE_CHARS)
+                .or_else(|| inline_text(&event["event_id"], ISSUE_CONTEXT_MAX_INLINE_CHARS)),
             true,
         ),
-        ("trace", non_empty_text(&value["trace_id"]), true),
+        (
+            "trace",
+            inline_text(&value["trace_id"], ISSUE_CONTEXT_MAX_INLINE_CHARS),
+            true,
+        ),
     ];
     let parts: Vec<String> = fields
         .into_iter()
@@ -623,8 +705,8 @@ fn write_issue_event_details(out: &mut String, event: &Value) {
         };
         let _ = writeln!(out, "tags: {}{suffix}", shown.join(", "));
     }
-    if let Some(url) = non_empty_text(&event["request"]["url"]) {
-        match non_empty_text(&event["request"]["method"]) {
+    if let Some(url) = inline_text(&event["request"]["url"], ISSUE_CONTEXT_MAX_DETAIL_CHARS) {
+        match inline_text(&event["request"]["method"], ISSUE_CONTEXT_MAX_INLINE_CHARS) {
             Some(method) => {
                 let _ = writeln!(out, "request: {method} {url}");
             }
@@ -649,17 +731,22 @@ fn write_issue_event_details(out: &mut String, event: &Value) {
 /// Collects `(key, value)` tag pairs from either a JSON object or Sentry's
 /// `[[key, value], ...]` array form, skipping malformed entries.
 fn event_tags(tags: &Value) -> Vec<(String, String)> {
+    let pair = |k: &str, v: &Value| {
+        let key = sanitize_inline(k, ISSUE_CONTEXT_MAX_INLINE_CHARS);
+        if key.is_empty() {
+            return None;
+        }
+        let val = scalar_text(v)
+            .map(|s| sanitize_inline(&s, ISSUE_CONTEXT_MAX_INLINE_CHARS))
+            .unwrap_or_default();
+        Some((key, val))
+    };
     match tags {
-        Value::Object(map) => map
-            .iter()
-            .map(|(k, v)| (k.clone(), scalar_text(v).unwrap_or_default()))
-            .collect(),
+        Value::Object(map) => map.iter().filter_map(|(k, v)| pair(k, v)).collect(),
         Value::Array(items) => items
             .iter()
-            .filter_map(|pair| match pair.as_array().map(Vec::as_slice) {
-                Some([Value::String(k), v]) => {
-                    Some((k.clone(), scalar_text(v).unwrap_or_default()))
-                }
+            .filter_map(|entry| match entry.as_array().map(Vec::as_slice) {
+                Some([Value::String(k), v]) => pair(k, v),
                 _ => None,
             })
             .collect(),
@@ -672,23 +759,35 @@ fn event_tags(tags: &Value) -> Vec<(String, String)> {
 /// are never dumped; a context with no scalar fields is omitted.
 fn summarize_context(name: &str, ctx: &Value) -> Option<String> {
     let obj = ctx.as_object()?;
-    if let Some(label) = non_empty_text(&ctx["name"]) {
-        return Some(match non_empty_text(&ctx["version"]) {
-            Some(version) => format!("{name}={label} {version}"),
-            None => format!("{name}={label}"),
-        });
+    let ctx_name = sanitize_inline(name, ISSUE_CONTEXT_MAX_INLINE_CHARS);
+    if ctx_name.is_empty() {
+        return None;
     }
-    let mut fields: Vec<(&String, String)> = obj
+    if let Some(label) = inline_text(&ctx["name"], ISSUE_CONTEXT_MAX_INLINE_CHARS) {
+        return Some(
+            match inline_text(&ctx["version"], ISSUE_CONTEXT_MAX_INLINE_CHARS) {
+                Some(version) => format!("{ctx_name}={label} {version}"),
+                None => format!("{ctx_name}={label}"),
+            },
+        );
+    }
+    let mut fields: Vec<(String, String)> = obj
         .iter()
         .filter(|(k, _)| *k != "type")
-        .filter_map(|(k, v)| non_empty_text(v).map(|t| (k, t)))
+        .filter_map(|(k, v)| {
+            let fk = sanitize_inline(k, ISSUE_CONTEXT_MAX_INLINE_CHARS);
+            if fk.is_empty() {
+                return None;
+            }
+            inline_text(v, ISSUE_CONTEXT_MAX_INLINE_CHARS).map(|t| (fk, t))
+        })
         .collect();
     if fields.is_empty() {
         return None;
     }
     fields.sort();
     let joined: Vec<String> = fields.iter().map(|(k, v)| format!("{k}={v}")).collect();
-    Some(format!("{name}({})", joined.join(" ")))
+    Some(format!("{ctx_name}({})", joined.join(" ")))
 }
 
 /// Emits `### Exception` from `event.exception.values`, falling back to a
@@ -702,7 +801,10 @@ fn write_issue_problem(out: &mut String, issue: &Value, event: &Value) {
             values
                 .iter()
                 .filter_map(|exc| {
-                    match (non_empty_text(&exc["type"]), non_empty_text(&exc["value"])) {
+                    match (
+                        inline_text(&exc["type"], ISSUE_CONTEXT_MAX_INLINE_CHARS),
+                        inline_text(&exc["value"], ISSUE_CONTEXT_MAX_DETAIL_CHARS),
+                    ) {
                         (Some(t), Some(v)) => Some(format!("- **{t}**: {v}")),
                         (Some(t), None) => Some(format!("- **{t}**")),
                         (None, Some(v)) => Some(format!("- {v}")),
@@ -727,7 +829,8 @@ fn write_issue_problem(out: &mut String, issue: &Value, event: &Value) {
     if let Some(msg) = message
         && msg.trim() != issue["title"].as_str().unwrap_or("").trim()
     {
-        let _ = writeln!(out, "\n### Message\n{msg}");
+        let truncated = truncate_chars(msg, ISSUE_CONTEXT_MAX_MESSAGE_CHARS);
+        let _ = writeln!(out, "\n### Message\n{truncated}");
     }
 }
 
@@ -1360,5 +1463,106 @@ project=3 trace=`abcd`\n\
             md.contains(&format!("### Next Commands\n- `oxi issue resolve {id}`")),
             "{md}"
         );
+    }
+
+    #[test]
+    fn issue_context_md_sanitizes_multiline_and_oversized_event_fields() {
+        let long_tag = "t".repeat(ISSUE_CONTEXT_MAX_INLINE_CHARS + 40);
+        let long_url = format!(
+            "https://web-api.example.com/search?q={}",
+            "x".repeat(ISSUE_CONTEXT_MAX_DETAIL_CHARS + 40)
+        );
+        let long_msg = "m".repeat(ISSUE_CONTEXT_MAX_MESSAGE_CHARS + 50);
+
+        let exc_md = issue_ctx_md(&json!({
+            "issue": {
+                "id": "iss_san",
+                "title": "Line1\r\n### Fake Title",
+                "category": "error",
+                "status": "unresolved",
+                "count": 1,
+                "culprit": "Ctrl#act\n### Fake Culprit"
+            },
+            "event": {
+                "release": "app@1.0\r\n### Fake Heading`backtick`",
+                "tags": {
+                    "note": "line1\r\n### Fake Tag\tline2",
+                    "long": long_tag
+                },
+                "request": {
+                    "method": "GET\nPOST",
+                    "url": long_url
+                },
+                "contexts": {
+                    "os": {"name": "Linux\n6.8", "version": "1\t`2`"},
+                    "custom": {"detail": "a\r\nb"}
+                },
+                "exception": {
+                    "values": [{"type": "Err\n### Fake", "value": "boom\r\n### Injected"}]
+                }
+            },
+            "in_app_frames": [{"filename": "app/main.rb", "lineno": 10, "function": "run"}],
+            "next_commands": ["oxi issue resolve iss_san"]
+        }));
+        assert!(!exc_md.contains("\n### Fake"), "{exc_md}");
+        assert!(!exc_md.contains("\n### Injected"), "{exc_md}");
+        assert!(
+            !exc_md
+                .lines()
+                .any(|l| l.starts_with("### Fake") || l.starts_with("### Injected")),
+            "{exc_md}"
+        );
+        assert!(
+            exc_md.contains("## Issue `iss_san` — Line1 ### Fake Title\n"),
+            "{exc_md}"
+        );
+        assert!(
+            exc_md.contains("culprit=Ctrl#act ### Fake Culprit\n"),
+            "{exc_md}"
+        );
+        assert!(
+            exc_md.contains("release=app@1.0 ### Fake Heading'backtick'\n"),
+            "{exc_md}"
+        );
+        assert!(exc_md.contains("note=line1 ### Fake Tag line2"), "{exc_md}");
+        assert!(
+            exc_md.contains(&format!(
+                "long={}…",
+                "t".repeat(ISSUE_CONTEXT_MAX_INLINE_CHARS)
+            )),
+            "{exc_md}"
+        );
+        assert!(
+            exc_md
+                .lines()
+                .any(|l| l.starts_with("request: GET POST https://") && l.ends_with('…')),
+            "{exc_md}"
+        );
+        assert!(
+            exc_md.contains("contexts: custom(detail=a b), os=Linux 6.8 1 '2'\n"),
+            "{exc_md}"
+        );
+        assert!(
+            exc_md.contains("- **Err ### Fake**: boom ### Injected\n"),
+            "{exc_md}"
+        );
+        assert!(exc_md.contains("### Top In-App Frames"), "{exc_md}");
+        assert!(exc_md.contains("### Next Commands"), "{exc_md}");
+
+        let msg_md = issue_ctx_md(&json!({
+            "issue": {"id": "iss_msg", "title": "Short title", "category": "error", "status": "unresolved", "count": 1},
+            "event": {"message": long_msg},
+            "in_app_frames": [{"filename": "app/main.rb", "lineno": 10, "function": "run"}],
+            "next_commands": ["oxi issue resolve iss_msg"]
+        }));
+        assert!(
+            msg_md.contains(&format!(
+                "### Message\n{}…\n",
+                "m".repeat(ISSUE_CONTEXT_MAX_MESSAGE_CHARS)
+            )),
+            "{msg_md}"
+        );
+        assert!(msg_md.contains("### Top In-App Frames"), "{msg_md}");
+        assert!(msg_md.contains("### Next Commands"), "{msg_md}");
     }
 }
