@@ -4,6 +4,25 @@ All notable changes to Oxiscope are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and releases adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-07
+
+### Added
+
+- **Full Oxiscope Studio Web UI in container images & release archives (`#28`)**:
+  - Upgraded `apps/oxiscope-app` with an interactive **Aggregate Trace** panel (`Full` / `Fastest 10%` / `Slowest 10%` weighted slices, subtree expansion, and `/api/v1/apm/endpoints/trace-node` in-app call-stack & sample inspector) alongside the Stack Flamegraph.
+  - Added multi-arch `nsh` Web UI packaging in `Dockerfile` (`OXISCOPE_UI_DIR=/usr/share/oxiscope/ui`) and bundled `ui/` into all prebuilt GitHub Release tarballs with automatic sibling `./ui/` discovery next to the `oxiscope` binary.
+  - Exposed `ui_mode` (`bundle` | `embedded`), `ui_version`, and `ui_info` on `GET /api/v1/capabilities`, negotiated precompressed `.br` / `.gz` assets on `/ui/*`, and marked the compiled-in `ui.html` with an explicit `Embedded Fallback UI` banner.
+- **Host-authenticated mountable dashboard proxies (`#29`)**:
+  - Added `Oxiscope::Web` (aliased as `Oxiscope::Rails::Web`) in `oxiscope` / `oxiscope-rails` (`url` with `OXISCOPE_DSN` origin fallback, `api_token`, `web_allow_writes`) and `createOxiscopeFetchHandler` / `createOxiscopeWebHandler` in `@oxiscope/otel` so Rails, Rack, Sinatra, Hanami, Next.js App Router, Express, and Fastify applications can mount the Oxiscope UI behind their own authentication while keeping `oxiscope serve` on a private network.
+  - Added `#nsh-params` (`apiBase`, `uiBase`, `proxyAuth`, `allowWrites`, `project`) support to both Oxiscope Studio and `ui.html`, enforcing a read-only `GET /api/v1/*` allow-list by default, `ingest_key` redaction, `/mcp` and ingest route blocking, a production unmounted `/` guard, same-origin JSON CSRF checks when writes are enabled, and `503` upstream-unreachable isolation.
+- **Issue context Markdown debugging fields (`#26`)**:
+  - Enriched `oxi issue context <id> --format md` with compact metadata (`project`, `level`, `platform`, `env`, `release`, `server`, `event`, `trace`), sorted tags (capped at 20), `request`, `contexts`, `### Exception` / `### Message`, `### Linked Trace`, and `### Next Commands`, with single-line control-whitespace/backtick sanitization and per-field length bounds.
+
+### Fixed
+
+- **Dynamic SQLite project & rotated-key cache refresh on ingest (`#27`)**: `oxiscope serve` now reloads the SQLite `projects` table on unknown project/key cache misses and on cached-project key mismatches across all 10 ingest routes without lock overhead on cache hits, protected by single-flight coalescing, a 4 reloads/sec rate cap, and a 256-entry hashed negative cache.
+- **Exclusive parent span allocation accounting in `oxiscope-rails`**: Excluded `NotificationSubscriber#finish` internal handler observer allocations (such as `extract_in_app_stack`) from enclosing parent view/partial spans.
+
 ## [0.4.1] - 2026-12-07
 
 ### Fixed

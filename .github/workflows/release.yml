@@ -160,10 +160,11 @@ jobs:
           set -euo pipefail
           curl -fsSL "https://github.com/longbridge/nsh/releases/download/v0.8.0/nsh-linux-x86_64.tar.gz" -o /tmp/nsh.tar.gz
           echo "fe6790b05448eae72c31638d998022c11053e5eeca8d01f3a846088e8d266f8c  /tmp/nsh.tar.gz" | sha256sum -c -
-          mkdir -p /opt/nsh
-          tar -xzf /tmp/nsh.tar.gz --strip-components=1 -C /opt/nsh
-          /opt/nsh/bin/nsh component add web
-          /opt/nsh/bin/nsh package --target web -o /tmp/ui-out apps/oxiscope-app
+          rm -rf /tmp/nsh /tmp/ui-out
+          mkdir -p /tmp/nsh
+          tar -xzf /tmp/nsh.tar.gz --strip-components=1 -C /tmp/nsh
+          /tmp/nsh/bin/nsh component add web
+          /tmp/nsh/bin/nsh package --target web -o /tmp/ui-out apps/oxiscope-app
           node -e '
             const v = require("./apps/oxiscope-app/nsh.json").version;
             require("fs").writeFileSync("/tmp/ui-out/Oxiscope/version.json", JSON.stringify({ version: v }) + "\n");
