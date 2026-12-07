@@ -646,7 +646,7 @@ pub fn extract_transaction(
             cached: data.and_then(|d| d.cached).unwrap_or(false),
             sql_override: data
                 .and_then(|d| d.db_query_text.as_deref().or(d.db_statement.as_deref())),
-            db_system: data.and_then(|d| d.db_system.as_deref()),
+            db_system: data.and_then(|d| d.db_system.as_deref().or(d.db_system_name.as_deref())),
             source_location,
             call_stack,
             allocations: data.map(RawSpanData::allocations).unwrap_or(0),
@@ -1056,7 +1056,8 @@ pub fn extract_span_v2_transactions(
                         .unwrap_or(false),
                     sql_override: span_v2_attr_str(&s.attributes, "db.query.text")
                         .or_else(|| span_v2_attr_str(&s.attributes, "db.statement")),
-                    db_system: span_v2_attr_str(&s.attributes, "db.system"),
+                    db_system: span_v2_attr_str(&s.attributes, "db.system")
+                        .or_else(|| span_v2_attr_str(&s.attributes, "db.system.name")),
                     source_location: child_sources[i]
                         .clone()
                         .or_else(|| child_stacks[i].first().cloned()),
@@ -2142,6 +2143,8 @@ struct RawSpanData {
     db_statement: Option<String>,
     #[serde(rename = "db.system")]
     db_system: Option<String>,
+    #[serde(rename = "db.system.name")]
+    db_system_name: Option<String>,
     source: Option<String>,
     #[serde(rename = "oxiscope.allocations")]
     oxiscope_allocations: Option<Value>,

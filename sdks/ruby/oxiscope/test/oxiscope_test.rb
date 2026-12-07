@@ -98,4 +98,53 @@ class OxiscopeTest < Minitest::Test
     assert_equal 0, proc.force_flush
     assert_equal 0, proc.shutdown
   end
+
+  def test_enabled_toggle_and_unsampled_fast_paths
+    Oxiscope.configure do |c|
+      c.app_root = File.expand_path("..", __dir__)
+      c.ignored_files = []
+    end
+
+    stack_calls = 0
+    orig_extract = Oxiscope.method(:extract_in_app_stack)
+    Oxiscope.define_singleton_method(:extract_in_app_stack) do |**kw|
+      stack_calls += 1
+      orig_extract.call(**kw)
+    end
+
+    proc = Oxiscope::OtelSpanProcessor.new
+    non_rec = FakeOtelSpan.new(name: "SELECT 1", kind: :client, attributes: { "db.system.name" => "postgresql" }, recording: false)
+    proc.on_start(non_rec, nil)
+    assert_equal 0, stack_calls
+    refute non_rec.attributes.key?("oxiscope.category")
+
+    rec_v2 = FakeOtelSpan.new(name: "SELECT 2", kind: :client, attributes: { "db.system.name" => "postgresql" }, recording: true)
+    proc.on_start(rec_v2, nil)
+    assert_equal 1, stack_calls
+    assert_equal "db", rec_v2.attributes["oxiscope.category"]
+
+    unsampled_tx = FakeSentryTx.new({}, {}, "0000")
+    unsampled_tx.define_singleton_method(:sampled) { false }
+    scope = Struct.new(:tx).new(unsampled_tx)
+    scope.define_singleton_method(:get_transaction) { self.tx }
+    sentry_mod = Module.new
+    sentry_mod.define_singleton_method(:get_current_scope) { scope }
+    Object.const_set(:Sentry, sentry_mod)
+    refute Oxiscope.recording_trace?
+
+    Oxiscope.configure { |c| c.enabled = false }
+    refute Oxiscope.enabled?
+    assert_equal false, Oxiscope.install!
+    rec_disabled = FakeOtelSpan.new(name: "SELECT 3", kind: :client, attributes: { "db.system" => "postgresql" }, recording: true)
+    proc.on_start(rec_disabled, nil)
+    assert_equal 1, stack_calls
+
+    old_env = ENV["OXISCOPE_ENABLED"]
+    ENV["OXISCOPE_ENABLED"] = "0"
+    Oxiscope.reset!
+    refute Oxiscope.enabled?
+  ensure
+    ENV["OXISCOPE_ENABLED"] = old_env
+    Oxiscope.define_singleton_method(:extract_in_app_stack, orig_extract) if orig_extract
+  end
 end

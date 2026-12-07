@@ -86,7 +86,30 @@ const DIALECT_API_TX_TOKENS: &[&str] = &["Api::"];
 
 const SQL_OP_EXACT: &[&str] = &["db", "db.query", "db.prisma"];
 const SQL_OP_PREFIXES: &[&str] = &["db.sql", "db.sqlalchemy", "db.gorm"];
-const NON_SQL_DB_SYSTEMS: &[&str] = &["redis", "memcached", "mongodb", "dynamodb", "cassandra"];
+pub const NON_SQL_DB_SYSTEMS: &[&str] = &[
+    "redis",
+    "valkey",
+    "dragonfly",
+    "memcached",
+    "mongodb",
+    "dynamodb",
+    "cassandra",
+    "scylladb",
+    "elasticsearch",
+    "opensearch",
+    "cosmosdb",
+    "firestore",
+    "hbase",
+    "neo4j",
+    "qdrant",
+    "milvus",
+    "pinecone",
+];
+
+pub fn is_non_sql_db_system(sys: &str) -> bool {
+    let sys_low = sys.trim().to_ascii_lowercase();
+    !sys_low.is_empty() && NON_SQL_DB_SYSTEMS.contains(&sys_low.as_str())
+}
 
 /// Classify a span into its canonical Oxiscope category using explicit metadata,
 /// canonical `op` / OTel attributes, and lastly the SDK/framework dialect table.
@@ -150,12 +173,16 @@ pub fn classify_span_category(
 }
 
 /// Determine whether a span represents an executable SQL query suitable for
-/// SQL normalization and N+1 attribution (excluding ORM instantiation / cache hits).
+/// SQL normalization and N+1 attribution (excluding ORM instantiation / cache hits / NoSQL datastores).
 pub fn is_sql_query_span(op: &str, db_system: Option<&str>) -> bool {
+    if db_system.is_some_and(is_non_sql_db_system) {
+        return false;
+    }
     let op_low = op.trim().to_ascii_lowercase();
     if op_low.starts_with("cache")
         || op_low.starts_with("db.orm.")
         || op_low == "instantiation.active_record"
+        || op_low.strip_prefix("db.").is_some_and(is_non_sql_db_system)
     {
         return false;
     }
@@ -164,10 +191,7 @@ pub fn is_sql_query_span(op: &str, db_system: Option<&str>) -> bool {
     {
         return true;
     }
-    db_system.is_some_and(|sys| {
-        let sys_low = sys.trim().to_ascii_lowercase();
-        !sys_low.is_empty() && !NON_SQL_DB_SYSTEMS.contains(&sys_low.as_str())
-    })
+    db_system.is_some_and(|sys| !sys.trim().is_empty())
 }
 
 /// Infer canonical child `op` from OTel span attributes and name.
@@ -175,6 +199,7 @@ pub fn infer_otel_child_op(
     explicit_sentry_op: Option<&str>,
     explicit_category: Option<&str>,
     has_db_attr: bool,
+    db_system: Option<&str>,
     has_cache_attr: bool,
     is_http_client: bool,
     span_name: &str,
@@ -182,18 +207,26 @@ pub fn infer_otel_child_op(
     if let Some(op) = explicit_sentry_op.filter(|s| !s.trim().is_empty()) {
         return op.to_owned();
     }
+    let db_op = || -> String {
+        if let Some(sys) = db_system.map(str::trim).filter(|s| !s.is_empty())
+            && is_non_sql_db_system(sys)
+        {
+            return format!("db.{}", sys.to_ascii_lowercase());
+        }
+        "db.sql".to_owned()
+    };
     if let Some(cat) = explicit_category.and_then(CanonicalCategory::from_explicit) {
         match cat {
             CanonicalCategory::Mw => return "middleware".to_owned(),
             CanonicalCategory::Cache => return "cache.get".to_owned(),
             CanonicalCategory::Http => return "http.client".to_owned(),
             CanonicalCategory::View => return "template.render".to_owned(),
-            CanonicalCategory::Db if has_db_attr => return "db.sql".to_owned(),
+            CanonicalCategory::Db if has_db_attr => return db_op(),
             _ => {}
         }
     }
     if has_db_attr {
-        return "db.sql".to_owned();
+        return db_op();
     }
     let lower = span_name.trim().to_ascii_lowercase();
     if has_cache_attr || lower.starts_with("cache") {
@@ -433,15 +466,38 @@ mod tests {
         assert!(is_api_tx_hint("Api::OrdersController#index"));
 
         assert_eq!(
-            infer_otel_child_op(None, Some("mw"), false, false, false, "AuthFilter"),
+            infer_otel_child_op(None, Some("mw"), false, None, false, false, "AuthFilter"),
             "middleware"
         );
         assert_eq!(
-            infer_otel_child_op(None, None, true, false, false, "SELECT orders"),
+            infer_otel_child_op(
+                None,
+                None,
+                true,
+                Some("postgresql"),
+                false,
+                false,
+                "SELECT orders"
+            ),
             "db.sql"
         );
         assert_eq!(
-            infer_otel_child_op(None, None, false, false, false, "rsc.render ProductCard"),
+            infer_otel_child_op(None, None, true, Some("redis"), false, false, "GET key"),
+            "db.redis"
+        );
+        assert!(!is_sql_query_span("db.sql", Some("redis")));
+        assert!(!is_sql_query_span("db.mongodb", Some("mongodb")));
+        assert!(!is_sql_query_span("db.redis", None));
+        assert_eq!(
+            infer_otel_child_op(
+                None,
+                None,
+                false,
+                None,
+                false,
+                false,
+                "rsc.render ProductCard"
+            ),
             "template.render"
         );
     }

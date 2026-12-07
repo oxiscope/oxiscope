@@ -1,13 +1,13 @@
 PATH
   remote: ../../sdks/ruby/oxiscope-rails
   specs:
-    oxiscope-rails (0.1.0)
-      oxiscope (~> 0.1.0)
+    oxiscope-rails (0.1.1)
+      oxiscope (~> 0.1.1)
 
 PATH
   remote: ../../sdks/ruby/oxiscope
   specs:
-    oxiscope (0.1.0)
+    oxiscope (0.1.1)
 
 GEM
   remote: https://rubygems.org/
@@ -215,15 +215,16 @@ GEM
     reline (0.7.0)
       io-console (~> 0.5)
     securerandom (0.4.1)
-    sentry-rails (5.28.1)
-      railties (>= 5.0)
-      sentry-ruby (~> 5.28.1)
-    sentry-ruby (5.28.1)
+    sentry-rails (7.3.0)
+      railties (>= 5.2.0)
+      sentry-ruby (~> 7.3.0)
+    sentry-ruby (7.3.0)
       bigdecimal
       concurrent-ruby (~> 1.0, >= 1.0.2)
-    sentry-sidekiq (5.28.1)
-      sentry-ruby (~> 5.28.1)
-      sidekiq (>= 3.0)
+      logger
+    sentry-sidekiq (7.3.0)
+      sentry-ruby (~> 7.3.0)
+      sidekiq (>= 5.0)
     sidekiq (8.1.8)
       connection_pool (>= 3.0.0)
       json (>= 2.16.0)
@@ -268,9 +269,9 @@ DEPENDENCIES
   puma
   rackup
   rails (~> 8.0)
-  sentry-rails (~> 5.28.1)
-  sentry-ruby (~> 5.28.1)
-  sentry-sidekiq (~> 5.28.1)
+  sentry-rails (~> 7.2)
+  sentry-ruby (~> 7.2)
+  sentry-sidekiq (~> 7.2)
   sidekiq (~> 8.0)
   sqlite3 (~> 2.0)
   stackprof (~> 0.2.28)
@@ -323,8 +324,8 @@ CHECKSUMS
   nokogiri (1.19.7-x86_64-darwin) sha256=508e81e8c5f84aaa240dce981bf1c43faae60808726f0ce7024ee92effc5cafe
   nokogiri (1.19.7-x86_64-linux-gnu) sha256=25865ccb462f714e712fdf8906fde07849cb6704a808e3d629d75baa5af5dd3b
   nokogiri (1.19.7-x86_64-linux-musl) sha256=464d1f3dfb0d53cf54c0c6a7e23e8e91cf68ec3cafc2b27dc4a7682f2d9bf546
-  oxiscope (0.1.0)
-  oxiscope-rails (0.1.0)
+  oxiscope (0.1.1)
+  oxiscope-rails (0.1.1)
   pp (0.6.4) sha256=dfcb0fce700c41456265922884f9fe195d7fbb0674a3578e6c0f69588e82b570
   prettyprint (0.2.1) sha256=d555d57ea6d7cf001d4774b693546a6bd88bec1e778ddffb5c60b68ceec4b7d4
   prism (2.1.0-aarch64-linux-gnu) sha256=808dddc72def68e1a0463689414c97e0ba211938eddbab05387a4844aa2b3ec2
@@ -351,9 +352,9 @@ CHECKSUMS
   redis-client (0.31.0) sha256=6820cb2a21e6795a823141f50fd25e655de2b8dc8ff833b43509a27b0263fd75
   reline (0.7.0) sha256=5b012d8e55dbf9d450f12bde2cf7d15ff546ae80b3f8f3b30e570d431815583d
   securerandom (0.4.1) sha256=cc5193d414a4341b6e225f0cb4446aceca8e50d5e1888743fac16987638ea0b1
-  sentry-rails (5.28.1) sha256=43a5f884622c60fa459ba05dc8bd22fbd5f28daaced1d00dbcfc4669eaf93807
-  sentry-ruby (5.28.1) sha256=1162d474271e8b82202c984b1116db234007a084c5b73293e921468898d07e99
-  sentry-sidekiq (5.28.1) sha256=1873d6ca4ba49086baec7a8128b322ae2c26ce892563ed625b8bfc0fa1bcd968
+  sentry-rails (7.3.0) sha256=2941ecc5b8f66ede5f7ff9e23d7f714d110675c20490a1be8162f35bf81b98ff
+  sentry-ruby (7.3.0) sha256=b097f082e6609c778ca3ac28fa61ce38af998040e042660ff7196fcdcad9f1a4
+  sentry-sidekiq (7.3.0) sha256=4e891c2d8c28af5571517c62c9d73d41c79b1c9fe43eb47451dc702ef0fe75fa
   sidekiq (8.1.8) sha256=27cde03db00d3b683b75225733a37f9b6537ef8067e7b377e216e553d21f9104
   sqlite3 (2.10.2-aarch64-linux-gnu) sha256=e9aea2c2b3476fc875dd8a89313a9a2862818519c0186bfb5b56d6f57bb08d98
   sqlite3 (2.10.2-aarch64-linux-musl) sha256=4986fc40cdf21342362b72a941df28e95cfe0e644f3ad2532d948b157c39dbee

@@ -417,7 +417,9 @@ fn build_single_trace_tree(row: &StoredTraceRow, base_tx: &str) -> Result<RawTre
             .to_owned();
         let raw_desc = s["description"].as_str().unwrap_or("").trim().to_owned();
         let explicit_cat = s["data"]["oxiscope.category"].as_str();
-        let db_system = s["data"]["db.system"].as_str();
+        let db_system = s["data"]["db.system"]
+            .as_str()
+            .or_else(|| s["data"]["db.system.name"].as_str());
         let category =
             oxi_ingest::dialect::classify_span_category(explicit_cat, &op, &raw_desc, db_system)
                 .as_str();

@@ -13,7 +13,7 @@ accepted errors and credentials must survive process/container replacement.
 | Windows amd64 | Native executable | Packaging workflow supplied; not locally executed |
 | Docker / Compose | Dockerfile, persistent named volume, non-root UID 10001 | Files supplied; local Docker daemon unavailable |
 | VPS / systemd | `deploy/systemd/oxiscope.service` | Template; not deployed |
-| Kubernetes | `deploy/kubernetes/oxiscope.yaml` | Single replica + PVC + Recreate; not deployed |
+| Kubernetes | `deploy/kubernetes/oxiscope.yaml`, [`deploy/gke/README.md`](../deploy/gke/README.md) | Single replica + PVC (`ReadWriteOnce`) + `Recreate` manifests & GKE runbook |
 | Fly.io / Railway / Render with persistent disk | Same container, mount persistent storage at `/data`, one replica | Candidate, no provider deployment validated |
 | Cloud Run | Requires a durable external storage backend | Unsupported for durable POC operation |
 | Cloudflare Containers | Requires a supported persistent storage design | Not implemented or validated |
@@ -51,6 +51,12 @@ service is required. `oxiscope --help` lists commands.
 | `--host` | `OXISCOPE_HOST` | `127.0.0.1` |
 | `--port` | `PORT` | `8080` |
 | `--base-url` | `OXISCOPE_BASE_URL` | `http://127.0.0.1:<port>` for generated DSN |
+| `--trace-retention-days` | `OXISCOPE_TRACE_RETENTION_DAYS` | `7` (prunes raw `apm_traces`, `apm_profiles`, `logs`, `cron_checkins`; errors never pruned) |
+| `--rollup-retention-days` | `OXISCOPE_ROLLUP_RETENTION_DAYS` | `90` (prunes 1m APM, SQL, segment, release-health, and log rollups + deploys) |
+| `--forward-errors-dsn` | `OXISCOPE_FORWARD_ERRORS_DSN` | Unset (async mirror of accepted error events to upstream DSN) |
+| `--alert-webhook-url` | `OXISCOPE_ALERT_WEBHOOK_URL` | Unset (issue.created & issue.regression webhooks) |
+| `--high-allocations-warn` | `OXISCOPE_HIGH_ALLOCATIONS_WARN` | `10000` (`0` disables allocation findings) |
+| `--high-allocations-critical` | `OXISCOPE_HIGH_ALLOCATIONS_CRITICAL` | `50000` |
 
 Base URL is an HTTP(S) origin without a path prefix, query or credentials. It
 controls the DSN printed by `config`, not the bind address. Use your externally
@@ -79,10 +85,13 @@ filesystem is supported with `/data` writable. TLS belongs at the ingress/proxy.
 No application event payload is written to the server's normal logs.
 
 For a LAN test, explicitly change the published port binding; for public use,
-put the HTTP API behind TLS and operational request/disk quotas. The POC has
-bounded concurrent requests and body sizes, but no per-project rate quota or
-automatic disk retention. Unsupported items are counted in the ingestion response
-and discarded; SDKs may not display that response body. Disable unneeded SDK signals.
+put the HTTP API behind TLS and operational request/disk quotas. The server has
+bounded concurrent requests and body sizes and automatic time-based retention
+(`--trace-retention-days` default `7`, `--rollup-retention-days` default `90`,
+visible at `GET /api/v1/capabilities` and `oxi status`), though per-project rate
+quotas remain unimplemented. Unsupported items are counted in the ingestion
+response and discarded; SDKs may not display that response body. Disable
+unneeded SDK signals.
 
 ## systemd
 
@@ -119,11 +128,24 @@ the harness verifies process-crash recovery, not power-loss behavior. Stable
 project-scoped event IDs deduplicate retries. A timeout may happen after commit;
 resending the same event ID is safe. No SDK retry guarantee is implied.
 
-Stop the server and all CLI/MCP processes, then back up the **whole data directory**,
-including any SQLite WAL files. Restore the whole directory before restarting.
-Do not copy just a live `.sqlite` file. Backups include credentials and raw SDK
-payloads. There is no backup command, automatic retention, token rotation or PII
-scrubber yet. Future schema versions are rejected rather than opened blindly.
+For cold backups, stop the server and all CLI/MCP processes, then back up the
+**whole data directory**, including any SQLite WAL files. For live online
+snapshots while the server is running, use:
+
+```sh
+oxiscope --data-dir /data backup /path/to/snapshot.sqlite
+```
+
+`oxiscope backup` (and `oxi backup`) creates an atomic `VACUUM INTO` snapshot,
+runs `PRAGMA integrity_check`, and writes a self-contained SQLite file safely. Do
+not copy raw `oxiscope.sqlite` directly while writes continue. Backups include
+credentials and raw SDK payloads. Automatic retention runs every 60 seconds in
+the APM writer (`--trace-retention-days` default `7` for raw traces, profiles,
+structured logs, and check-ins; `--rollup-retention-days` default `90` for 1m
+rollups and deploy markers; error `issues` and `events` are not pruned). Token
+rotation, scoped tokens, and PII scrubbing are not yet implemented. Future
+schema versions (current: `schema_version: 8`) are rejected rather than opened
+blindly.
 
 Cloud Run's writable filesystem is ephemeral, so setting `max-instances=1` does
 not make SQLite durable. Putting SQLite WAL on an object-storage FUSE mount is
@@ -138,11 +160,11 @@ References reviewed 2026-10-15:
 
 ## Durable inbox and upgrade behavior
 
-Schema v2 adds a persistent inbox in the same SQLite database. Opening a v1 data
-directory migrates it automatically; an older server binary cannot open v2.
-Preserve the entire data directory when upgrading. A live SQLite WAL database
-must not be backed up by copying only `oxiscope.sqlite` while writes continue.
-A tested online backup/restore command is still future work.
+Schema v2–v8 stores live in the same SQLite database (`schema_version: 8` on
+current builds). Opening an older v1–v7 data directory migrates it
+automatically; an older server binary cannot open newer schemas. Preserve the
+entire data directory when upgrading, and use `oxiscope backup <output>` for
+online verified snapshots (`VACUUM INTO` + `PRAGMA integrity_check`).
 
 `serve --queue-max-bytes 268435456 --index-delay-ms 10` uses a 256 MiB logical
 pending payload budget and a 10 ms indexing interval. `--index-batch-bytes`

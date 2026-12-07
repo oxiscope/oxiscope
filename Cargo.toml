@@ -17,7 +17,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.89"
 license = "Apache-2.0"
@@ -57,13 +57,13 @@ chrono = "0.4"
 # internal crates
 oxi-types = { path = "crates/oxi-types" }
 oxi-wal = { path = "crates/oxi-wal" }
-oxi-catalog = { package = "oxiscope-catalog", version = "0.1.0", path = "crates/oxi-catalog" }
+oxi-catalog = { package = "oxiscope-catalog", version = "0.1.1", path = "crates/oxi-catalog" }
 oxi-store = { path = "crates/oxi-store" }
-oxi-ingest = { package = "oxiscope-ingest", version = "0.1.0", path = "crates/oxi-ingest" }
+oxi-ingest = { package = "oxiscope-ingest", version = "0.1.1", path = "crates/oxi-ingest" }
 oxi-query = { path = "crates/oxi-query" }
 oxi-cloud = { path = "crates/oxi-cloud" }
-oxi-mcp = { package = "oxiscope-mcp", version = "0.1.0", path = "crates/oxi-mcp" }
-oxi-cli = { package = "oxiscope-cli", version = "0.1.0", path = "crates/oxi-cli" }
+oxi-mcp = { package = "oxiscope-mcp", version = "0.1.1", path = "crates/oxi-mcp" }
+oxi-cli = { package = "oxiscope-cli", version = "0.1.1", path = "crates/oxi-cli" }
 
 [profile.release]
 lto = "thin"

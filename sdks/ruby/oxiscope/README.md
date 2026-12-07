@@ -27,3 +27,7 @@ end
 ```ruby
 use Oxiscope::RackMiddleware
 ```
+
+## Disabling via configuration
+
+Set `OXISCOPE_ENABLED=false` (or `0`/`no`/`off`) in the environment or `Oxiscope.configure { |c| c.enabled = false }` to make all middlewares, stack capture, and span processors inert. Unsampled requests short-circuit before walking `caller_locations`.

@@ -12,6 +12,14 @@ const DEFAULT_IGNORED_PATTERNS = [
   "/oxiscope-otel/index.",
 ];
 
+const DISABLED_VALUES = new Set(["false", "0", "no", "off"]);
+
+function isEnabledByDefault() {
+  if (typeof process === "undefined" || !process?.env) return true;
+  const raw = String(process.env.OXISCOPE_ENABLED ?? "").trim().toLowerCase();
+  return !raw || !DISABLED_VALUES.has(raw);
+}
+
 function safeDefaultAppRoot() {
   if (typeof process !== "undefined" && typeof process.cwd === "function") {
     return process.cwd();
@@ -121,6 +129,7 @@ export function inferSpanCategory({ name = "", kind = 0, attributes = {} } = {})
   const lower = String(name).trim().toLowerCase();
   const hasDb =
     attributes["db.system"] != null ||
+    attributes["db.system.name"] != null ||
     attributes["db.query.text"] != null ||
     attributes["db.statement"] != null ||
     lower.startsWith("prisma:") ||
@@ -183,6 +192,7 @@ export function annotateGraphqlSpan(span, { operationName, document } = {}) {
  */
 export class OxiscopeSpanProcessor {
   constructor(options = {}) {
+    this.enabled = options.enabled ?? isEnabledByDefault();
     this.appRoot = options.appRoot ?? safeDefaultAppRoot();
     this.maxFrames = options.maxFrames ?? 8;
     this.captureStacktrace = options.captureStacktrace ?? true;
@@ -191,7 +201,8 @@ export class OxiscopeSpanProcessor {
   }
 
   onStart(span, _parentContext) {
-    if (!span || typeof span.setAttribute !== "function") return;
+    if (!this.enabled || !span || typeof span.setAttribute !== "function") return;
+    if (typeof span.isRecording === "function" && !span.isRecording()) return;
 
     const attrs = span.attributes || {};
     if (attrs["next.route"] && !attrs["http.route"]) {

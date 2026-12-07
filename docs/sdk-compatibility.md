@@ -18,10 +18,17 @@ full fixture dependency graphs. The Rust fixture has an isolated workspace so th
 server does not inherit the SDK or its HTTP/TLS dependencies. Its explicit feature
 selection is part of the test claim, not coverage of every Rust SDK feature.
 
-Current harness checks errors only. It uses the real SDK transport, not mocked
-HTTP or handwritten envelopes. TypeScript runs via tsx; the browser fixture is
-bundled with esbuild and executed by Playwright Chromium on a second local origin.
-The Node/browser SDKs use default integrations with trace sampling disabled.
+See also the [Verified signal & SDK matrix](../README.md#verified-signal--sdk-matrix).
+
+Current automated cross-language SDK harness (`cargo xtask sdk-harness`) checks
+error transport and crash recovery across the pinned packages above using real
+HTTP transports (no mocked envelopes): TypeScript runs via tsx; the browser fixture
+is bundled with esbuild and executed by Playwright Chromium on a second local
+origin. The Node/browser fixtures disable trace sampling because APM transactions,
+OTLP (`/v1/traces`, `/v1/logs`), structured log clustering, Release Health sessions,
+deployments, and Cron Monitor check-ins are verified separately in Rust integration
+tests and `examples/rails-shop` (`sentry-ruby` 5.28.x and 7.x, noting `sentry-sidekiq`
+7.x switched its job transaction `op` from `queue.sidekiq` to `queue.process`).
 The Rust fixture enables backtraces, contexts, panic integration, reqwest and rustls.
 
 A real observed difference: JavaScript sends breadcrumbs as an array; Rust may
@@ -72,11 +79,12 @@ fixtures. React/Next.js/Bun/Deno need their own runtime/integration checks;
 `@sentry/node` passing is not proof they work. SDK package size, framework
 instrumentation cost and browser source-map quality need separate evaluation.
 
-Not yet tested: panic/unhandled-crash delivery, offline delivery/retry behavior,
-SDK rate-limit handling, attachment storage, source maps, sessions, logs, traces,
-replay, profiling, multiple projects, long soak and power loss. Non-error envelope
-items are skipped and named in `ignored_items`; accepting the envelope is not
-support for those signals. `/store/` legacy ingest is not implemented.
+The cross-language `sdk-harness` executable does not yet test panic/unhandled-crash
+coverage for additional runtimes, offline retry spooling, attachment storage,
+source maps, or long soak/power-loss behavior. In the server itself, traces, logs,
+sessions, deployments, check-ins, and multi-project routing are implemented and
+verified by the workspace test suite; `source_maps`, `replay`, and `attachments`
+are counted in `ignored_items`. `/store/` is supported alongside `/envelope/`.
 
 The MCP tests exercise deterministic tool contracts; they do not measure an LLM's
 root-cause accuracy or token usage. Those require an agent evaluation dataset.

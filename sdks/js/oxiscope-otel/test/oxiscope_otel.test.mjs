@@ -89,3 +89,41 @@ test("OxiscopeSpanProcessor enriches DB, HTTP client, and Next.js RSC spans onSt
   await proc.forceFlush();
   await proc.shutdown();
 });
+
+test("OxiscopeSpanProcessor skips disabled instances, non-recording spans, and supports db.system.name", () => {
+  const originalEnv = process.env.OXISCOPE_ENABLED;
+  try {
+    process.env.OXISCOPE_ENABLED = "false";
+    const envDisabledProc = new OxiscopeSpanProcessor({ appRoot: process.cwd() });
+    const dbSpanA = makeFakeSpan({
+      name: "SELECT 1",
+      kind: 2,
+      attributes: { "db.system.name": "postgresql" },
+    });
+    envDisabledProc.onStart(dbSpanA, null);
+    assert.equal(dbSpanA.attributes["oxiscope.category"], undefined);
+    assert.equal(dbSpanA.attributes["code.stacktrace"], undefined);
+
+    delete process.env.OXISCOPE_ENABLED;
+    const proc = new OxiscopeSpanProcessor({ appRoot: process.cwd() });
+    const nonRecording = {
+      ...makeFakeSpan({ name: "SELECT 2", kind: 2, attributes: { "db.system": "postgresql" } }),
+      isRecording: () => false,
+    };
+    proc.onStart(nonRecording, null);
+    assert.equal(nonRecording.attributes["oxiscope.category"], undefined);
+    assert.equal(nonRecording.attributes["code.stacktrace"], undefined);
+
+    const semconvV125 = makeFakeSpan({
+      name: "SELECT 3",
+      kind: 2,
+      attributes: { "db.system.name": "postgresql" },
+    });
+    proc.onStart(semconvV125, null);
+    assert.equal(semconvV125.attributes["oxiscope.category"], "db");
+    assert.ok(semconvV125.attributes["code.stacktrace"].length > 0);
+  } finally {
+    if (originalEnv === undefined) delete process.env.OXISCOPE_ENABLED;
+    else process.env.OXISCOPE_ENABLED = originalEnv;
+  }
+});

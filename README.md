@@ -10,9 +10,20 @@
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
 An Apache-2.0, clean-room **OpenTelemetry + Sentry** error tracking, APM, and structured log platform written in Rust.
-One executable, embedded SQLite (Schema v5), multi-protocol HTTP API (`/envelope/`, `/api/tunnel`, `/v1/traces`, `/v1/logs`), dual-mode agent-native CLI (`oxi` & `oxiscope`), embedded Web UI (`/ui`), and read-only MCP (`stdio` + Streamable HTTP `/mcp`).
+One executable, embedded SQLite (Schema v8), multi-protocol HTTP API (`/envelope/`, `/api/tunnel`, `/v1/traces`, `/v1/logs`), dual-mode agent-native CLI (`oxi` & `oxiscope`), embedded Web UI (`/ui`), and read-only MCP (`stdio` + Streamable HTTP `/mcp`).
 
-> See [RFC 0003](docs/rfcs/0003-sentry-otel-apm-and-scale.md), [Canonical Telemetry Contract & Enrichers](docs/semantic-conventions-and-enrichers.md), [Full-Stack Capacity Report (1x–300x)](docs/fullstack-apm-benchmark.md), and [Agent-Native CLI Guide](docs/agent-cli.md).
+> See [RFC 0003](docs/rfcs/0003-sentry-otel-apm-and-scale.md), [Canonical Telemetry Contract & Enrichers](docs/semantic-conventions-and-enrichers.md), [SDK Selection & Compatibility](docs/sdk-compatibility.md), [Full-Stack Capacity Report (1x–300x)](docs/fullstack-apm-benchmark.md), and [Agent-Native CLI Guide](docs/agent-cli.md).
+
+## Verified signal & SDK matrix
+
+| Surface / Signal | Protocol & Versions Verified | How Verified |
+| --- | --- | --- |
+| Errors, grouping, crash recovery | `@sentry/node` `11.8.0`, `@sentry/browser` `11.8.0`, `sentry` (Rust) `0.49.3` | `cargo xtask sdk-harness` |
+| Transactions, spans, N+1 SQL, GraphQL | Sentry Envelope v1 + v2 (`SpanStreaming`), OTLP/HTTP (`/v1/traces` JSON & protobuf) | `crates/oxi-server/tests/http.rs`, `oxi-ingest` tests |
+| Non-SQL datastores (Redis, MongoDB, DynamoDB, etc.) | OTLP `db.system` / `db.system.name` & Sentry `db.redis` | `dialect.rs` / `otlp.rs` / `http.rs` (kept in `db` duration, excluded from SQL N+1) |
+| Structured logs & Drain clustering | OTLP `/v1/logs` (JSON & protobuf), Sentry logs, CLI `oxi logs send` | `oxi-ingest` + `http.rs` + CLI integration tests |
+| Framework enrichers (Ruby, Rails, Node/Next.js) | `oxiscope` (`sentry-ruby` 5.x & 7.3, `opentelemetry-sdk`), `oxiscope-rails` (`Rails` 8.x), `@oxiscope/otel` | `sdks/*/test` + `examples/rails-shop` (`sentry-sidekiq` `queue.sidekiq` & `queue.process`) |
+| Retention pruning & snapshots | `--trace-retention-days` (default `7`), `--rollup-retention-days` (default `90`), `oxiscope backup` | `oxi-catalog` unit tests (`online_backup`, `prune_apm`) + `/api/v1/capabilities` |
 
 ## Run locally
 
@@ -237,7 +248,11 @@ process termination, not power failure or physical disk failure.
 Budget backlog using `(peak arrival rate - indexing rate) × burst duration ×
 average event bytes`, plus storage overhead and headroom. Durable receipt write
 throughput must still keep up with arrivals: delaying indexing cannot eliminate
-the initial persistence cost. Retention and a total disk quota remain future work.
+the initial persistence cost. Background pruning deletes raw APM traces,
+profiles, logs, and check-ins after `--trace-retention-days` (`OXISCOPE_TRACE_RETENTION_DAYS`, default `7`)
+and 1-minute rollups/deploys after `--rollup-retention-days` (`OXISCOPE_ROLLUP_RETENTION_DAYS`, default `90`),
+leaving error issues and events intact; an explicit hard byte cap on total disk
+size remains future work.
 
 The burst harness is open-loop: it counts scheduled-but-unsent client slots,
 explicit HTTP rejections and ambiguous results separately. It delays indexing,

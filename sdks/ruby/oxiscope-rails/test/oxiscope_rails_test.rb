@@ -192,4 +192,45 @@ class OxiscopeRailsTest < Minitest::Test
   ensure
     Object.send(:remove_const, :Rails) if removed_rails && defined?(::Rails)
   end
+
+  def test_sql_handler_skips_stack_walk_without_sampled_tx_and_never_mutates_otel_enclosing_span
+    stack_walks = 0
+    orig_extract = Oxiscope.method(:extract_in_app_stack)
+    Oxiscope.define_singleton_method(:extract_in_app_stack) do |**kw|
+      stack_walks += 1
+      orig_extract.call(**kw)
+    end
+
+    # Even with an active recording OTel controller span, handle_sql_notification
+    # must neither walk stacks nor corrupt the controller span category (#11, #17).
+    controller_span = FakeOtelSpan.new(name: "OrdersController#index", attributes: { "oxiscope.category" => "app" })
+    trace_mod = Module.new
+    trace_mod.define_singleton_method(:current_span) { controller_span }
+    otel_mod = Module.new
+    otel_mod.const_set(:Trace, trace_mod)
+    Object.const_set(:OpenTelemetry, otel_mod)
+
+    Oxiscope::Rails.send(:handle_sql_notification, ["sql.active_record", 0.0, 0.01, "1", { name: "Product Load", sql: "SELECT * FROM products" }])
+    assert_equal 0, stack_walks
+    assert_equal "app", controller_span.attributes["oxiscope.category"]
+    refute controller_span.attributes.key?("code.stacktrace")
+
+    # With an explicit unsampled Sentry transaction, stack walk is also skipped.
+    unsampled_tx = FakeSentryTx.new({}, {}, FakeRecorder.new([FakeSentrySpan.new("db.sql.active_record", {})]))
+    unsampled_tx.define_singleton_method(:sampled) { false }
+    scope = Struct.new(:tx).new(unsampled_tx)
+    scope.define_singleton_method(:get_transaction) { self.tx }
+    sentry_mod = Module.new
+    sentry_mod.define_singleton_method(:get_current_scope) { scope }
+    Object.const_set(:Sentry, sentry_mod)
+
+    Oxiscope::Rails.send(:handle_sql_notification, ["sql.active_record", 0.0, 0.01, "1", { name: "Product Load", sql: "SELECT * FROM products" }])
+    assert_equal 0, stack_walks
+
+    # When OXISCOPE_ENABLED is false, install! is a no-op.
+    Oxiscope::Rails.configure { |c| c.enabled = false }
+    assert_equal false, Oxiscope::Rails.install!
+  ensure
+    Oxiscope.define_singleton_method(:extract_in_app_stack, orig_extract) if orig_extract
+  end
 end

@@ -373,7 +373,7 @@ pub struct ListEndpointsArgs {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct EndpointDetailArgs {
-    /// Transaction name (e.g. `OrdersController#show`, `graphql:CreateCheckout`, or `graphql:LogIn<sk-segment>error</sk-segment>`).
+    /// Transaction name (e.g. `OrdersController#show`, `graphql:CreateCheckout`, or `graphql:LogIn<oxiscope-segment>error</oxiscope-segment>`).
     pub transaction: String,
     /// Project ID (default `1`).
     pub project_id: Option<i64>,

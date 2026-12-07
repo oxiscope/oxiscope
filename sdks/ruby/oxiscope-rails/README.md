@@ -32,3 +32,7 @@ OpenTelemetry::SDK.configure do |c|
   c.add_span_processor(Oxiscope::Rails::OtelSpanProcessor.new)
 end
 ```
+
+## Disabling & overhead guard
+
+Set `OXISCOPE_ENABLED=false` (or `Oxiscope.configure { |c| c.enabled = false }`) to skip middleware/subscriber installation completely. SQL call-stack capture only walks `caller_locations` when an active sampled `Sentry` transaction contains a matching SQL span, and `OXISCOPE_SQL_STACKTRACE_THRESHOLD_MS` sets the minimum query duration in milliseconds (default `0.0`).

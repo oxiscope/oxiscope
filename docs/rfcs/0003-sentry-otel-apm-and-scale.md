@@ -33,7 +33,7 @@ Baseline production target: **130,000,000 requests/month** (`1.3 億 req/mo`):
 - **Error Path (`event` / `/store/` / OTLP exception span events)**:
   Routed through the durable SQLite WAL `synchronous=FULL` receipt `inbox` → `issues` + `events`, guaranteeing zero-loss receipt persistence with `trace_id` indexing for APM correlation.
 - **APM & Telemetry Path (`transaction`, `span` v2, `otlp`, `session`/`sessions`, `check_in`, `client_report`)**:
-  Decoded once per request (`MAX_BODY = 4 MiB`, `MAX_DECODED = 16 MiB`, `MAX_TRANSACTION = 4 MiB`), then aggregated lock-sharded in memory via `DashMap` into **1-minute rollups** (`RollupAcc` + 256-byte **64-bucket `LatencyHistogram`**), **SQL rollups**, and **Release Health session rollups**. High-value traces (errors, N+1 queries, slow outliers ≥1600 ms / tail sample) are compressed with **Zstd** into `apm_traces`, and batches flush to SQLite on a 1s cadence (`--apm-flush-ms`, or explicitly via `POST /api/v1/apm/flush`).
+  Decoded once per request (`MAX_BODY = 4 MiB`, `MAX_DECODED = 16 MiB`, `MAX_TRANSACTION = 4 MiB`), then aggregated lock-sharded in memory via `DashMap` into **1-minute rollups** (`RollupAcc` + 256-byte **64-bucket `LatencyHistogram`**), **SQL rollups**, and **Release Health session rollups**. High-value traces (errors, N+1 queries, high allocations, profiled requests, or slow outliers `>= 250 ms` / tail sample) are compressed with **Zstd** into `apm_traces`, and batches flush to SQLite on a 1s cadence (`--apm-flush-ms`, or explicitly via `POST /api/v1/apm/flush`). Raw traces, profiles, logs, and check-ins are pruned after `--trace-retention-days` (default `7`) and 1-minute rollups/deploys after `--rollup-retention-days` (default `90`), while error issues/events are retained.
 
 ---
 
@@ -89,9 +89,9 @@ Child spans are clamped to `[tx_start_us, tx_end_us]` and merged in non-overlapp
 
 ---
 
-## 5. SQLite Schema v4
+## 5. SQLite Schema v8 (upgraded from v4)
 
-Implemented in [crates/oxi-catalog/src/lib.rs](../../crates/oxi-catalog/src/lib.rs) and [crates/oxi-catalog/src/apm.rs](../../crates/oxi-catalog/src/apm.rs):
+Implemented in [crates/oxi-catalog/src/lib.rs](../../crates/oxi-catalog/src/lib.rs) and [crates/oxi-catalog/src/apm.rs](../../crates/oxi-catalog/src/apm.rs) (`schema_version: 8` in `/api/v1/capabilities`):
 
 - `projects(id, slug, name, ingest_key, created_at)`
 - `issues(id, title, count, first_seen, last_seen, latest_event_id, project_id, category, status, level, platform, culprit, regression_count)`

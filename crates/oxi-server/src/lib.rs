@@ -263,7 +263,38 @@ pub fn router(app: App) -> Router {
         .route("/ui/{*path}", get(serve_ui_asset))
         .route("/health/live", get(|| async { Json(json!({"status":"ok"})) }))
         .route("/health/ready", get(ready))
-        .route("/api/v1/capabilities", get(|| async { Json(json!({"schema_version":8,"signals":["errors","transactions","profiles","sessions","deploys","check_ins","client_reports","logs","otlp_traces","otlp_logs"],"projects":"multi","tunnel":"/api/tunnel","otlp":"/v1/traces","otlp_logs":"/v1/logs","deploys":"/api/v1/deploys","trends":"/api/v1/apm/trends","diagnose":"/api/v1/diagnose","mcp":"stdio+streamable-http","mcp_endpoint":"/mcp","ui":"/ui","max_event_bytes":oxi_ingest::MAX_EVENT,"max_transaction_bytes":oxi_ingest::MAX_TRANSACTION,"unsupported":["source_maps","replay","attachments"],"durability":"SQLite inbox WAL synchronous=FULL for errors; sharded 1m rollups + Zstd exemplars for APM & logs","ingest_receipt":"durable_queue","queue_status":"/api/v1/queue"})) }))
+        .route(
+            "/api/v1/capabilities",
+            get(|State(app): State<App>| async move {
+                Json(json!({
+                    "schema_version": 8,
+                    "signals": ["errors","transactions","profiles","sessions","deploys","check_ins","client_reports","logs","otlp_traces","otlp_logs"],
+                    "projects": "multi",
+                    "tunnel": "/api/tunnel",
+                    "otlp": "/v1/traces",
+                    "otlp_logs": "/v1/logs",
+                    "deploys": "/api/v1/deploys",
+                    "trends": "/api/v1/apm/trends",
+                    "diagnose": "/api/v1/diagnose",
+                    "mcp": "stdio+streamable-http",
+                    "mcp_endpoint": "/mcp",
+                    "ui": "/ui",
+                    "max_event_bytes": oxi_ingest::MAX_EVENT,
+                    "max_transaction_bytes": oxi_ingest::MAX_TRANSACTION,
+                    "trace_retention_days": app.apm_config.trace_retention_days,
+                    "rollup_retention_days": app.apm_config.rollup_retention_days,
+                    "retention": {
+                        "trace_retention_days": app.apm_config.trace_retention_days,
+                        "rollup_retention_days": app.apm_config.rollup_retention_days,
+                        "errors_pruned": false
+                    },
+                    "unsupported": ["source_maps","replay","attachments"],
+                    "durability": "SQLite inbox WAL synchronous=FULL for errors; sharded 1m rollups + Zstd exemplars for APM & logs",
+                    "ingest_receipt": "durable_queue",
+                    "queue_status": "/api/v1/queue"
+                }))
+            }),
+        )
         .layer(DefaultBodyLimit::max(oxi_ingest::MAX_BODY))
         .layer(TimeoutLayer::with_status_code(StatusCode::REQUEST_TIMEOUT, Duration::from_secs(15)))
         .layer(middleware::from_fn_with_state(app.clone(), capacity))

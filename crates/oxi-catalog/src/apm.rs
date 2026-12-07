@@ -2037,7 +2037,10 @@ pub fn build_event_sequence(payload: &Value) -> Vec<Value> {
             .unwrap_or("span")
             .to_owned();
         let raw_desc = s["description"].as_str().unwrap_or("").to_owned();
-        let is_sql = oxi_ingest::dialect::is_sql_query_span(&op, s["data"]["db.system"].as_str());
+        let db_system = s["data"]["db.system"]
+            .as_str()
+            .or_else(|| s["data"]["db.system.name"].as_str());
+        let is_sql = oxi_ingest::dialect::is_sql_query_span(&op, db_system);
         let group_desc = if is_sql {
             oxi_ingest::apm::normalize_sql(&raw_desc)
         } else {

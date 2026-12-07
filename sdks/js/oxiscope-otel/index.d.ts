@@ -12,6 +12,7 @@ export interface ParsedStackFrame {
 }
 
 export interface OxiscopeProcessorOptions {
+  enabled?: boolean;
   appRoot?: string;
   maxFrames?: number;
   captureStacktrace?: boolean;

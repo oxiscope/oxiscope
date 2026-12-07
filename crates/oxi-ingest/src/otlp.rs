@@ -646,7 +646,7 @@ fn build_transactions_and_events(spans: Vec<NormSpan>) -> Result<OtlpDecoded, De
                         .unwrap_or(false),
                     sql_override: attr_str(&s.attrs, "db.query.text")
                         .or_else(|| attr_str(&s.attrs, "db.statement")),
-                    db_system: attr_str(&s.attrs, "db.system"),
+                    db_system: db_system_attr(&s.attrs),
                     source_location: child_sources[i].clone(),
                     call_stack: child_stacks[i].clone(),
                     allocations: dialect::extract_allocations_from_hashmap(&s.attrs).unwrap_or(0),
@@ -832,8 +832,13 @@ fn sentry_op_for_span(span: &NormSpan) -> String {
     }
 }
 
+fn db_system_attr(attrs: &HashMap<String, Value>) -> Option<&str> {
+    attr_str(attrs, "db.system").or_else(|| attr_str(attrs, "db.system.name"))
+}
+
 fn child_op_for_span(span: &NormSpan) -> String {
-    let has_db_attr = attr_str(&span.attrs, "db.system").is_some()
+    let db_system = db_system_attr(&span.attrs);
+    let has_db_attr = db_system.is_some()
         || attr_str(&span.attrs, "db.query.text").is_some()
         || attr_str(&span.attrs, "db.statement").is_some();
     let has_cache_attr = attr_str(&span.attrs, "cache.operation").is_some();
@@ -845,6 +850,7 @@ fn child_op_for_span(span: &NormSpan) -> String {
         attr_str(&span.attrs, "sentry.op"),
         attr_str(&span.attrs, dialect::ATTR_CATEGORY),
         has_db_attr,
+        db_system,
         has_cache_attr,
         is_http_client,
         &span.name,
@@ -1801,5 +1807,75 @@ mod tests {
         );
         assert_eq!(decoded.transactions[0].segment, "json");
         assert_eq!(decoded.transactions[0].allocations, 2400);
+    }
+
+    #[test]
+    fn non_sql_datastores_are_excluded_from_sql_n_plus_one() {
+        let mut redis_spans = Vec::new();
+        for idx in 0..8 {
+            redis_spans.push(serde_json::json!({
+                "traceId": "99990000111122223333444455556666",
+                "spanId": format!("22222222222222{:02}", idx + 1),
+                "parentSpanId": "1111111111111111",
+                "name": "GET session",
+                "kind": 3,
+                "startTimeUnixNano": (1_764_974_880_000_000_000u64 + idx * 1_000_000).to_string(),
+                "endTimeUnixNano": (1_764_974_880_000_500_000u64 + idx * 1_000_000).to_string(),
+                "attributes": [
+                    {"key": "db.system", "value": {"stringValue": "redis"}},
+                    {"key": "db.statement", "value": {"stringValue": "GET session:42"}}
+                ]
+            }));
+        }
+        redis_spans.push(serde_json::json!({
+            "traceId": "99990000111122223333444455556666",
+            "spanId": "3333333333333301",
+            "parentSpanId": "1111111111111111",
+            "name": "find users",
+            "kind": 3,
+            "startTimeUnixNano": "1764974880020000000",
+            "endTimeUnixNano": "1764974880022000000",
+            "attributes": [
+                {"key": "db.system.name", "value": {"stringValue": "mongodb"}},
+                {"key": "db.query.text", "value": {"stringValue": "{\"find\":\"users\"}"}}
+            ]
+        }));
+        redis_spans.insert(
+            0,
+            serde_json::json!({
+                "traceId": "99990000111122223333444455556666",
+                "spanId": "1111111111111111",
+                "name": "GET /api/session",
+                "kind": 2,
+                "startTimeUnixNano": "1764974880000000000",
+                "endTimeUnixNano": "1764974880030000000",
+                "attributes": [
+                    {"key": "http.request.method", "value": {"stringValue": "GET"}},
+                    {"key": "http.route", "value": {"stringValue": "/api/session"}}
+                ]
+            }),
+        );
+        let payload = serde_json::json!({
+            "resourceSpans": [{
+                "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "api"}}]},
+                "scopeSpans": [{"spans": redis_spans}]
+            }]
+        });
+        let decoded =
+            decode_otlp_traces(payload.to_string().as_bytes(), "", "application/json").unwrap();
+        assert_eq!(decoded.transactions.len(), 1);
+        let tx = &decoded.transactions[0];
+        assert!(tx.db_us > 0);
+        assert!(!tx.has_n_plus_one);
+        assert!(tx.sql_groups.is_empty());
+        let stored: Value = serde_json::from_slice(&tx.raw_payload).unwrap();
+        let ops: Vec<&str> = stored["spans"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|s| s["op"].as_str())
+            .collect();
+        assert!(ops.contains(&"db.redis"));
+        assert!(ops.contains(&"db.mongodb"));
     }
 }

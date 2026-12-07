@@ -4,7 +4,10 @@ require_relative "oxiscope/version"
 
 module Oxiscope
   class Configuration
-    attr_accessor :app_root,
+    DISABLED_VALUES = %w[false 0 no off].freeze
+
+    attr_accessor :enabled,
+                  :app_root,
                   :max_stack_frames,
                   :ignored_path_prefixes,
                   :ignored_files,
@@ -14,6 +17,8 @@ module Oxiscope
                   :sql_stacktrace_threshold_ms
 
     def initialize
+      raw_enabled = ENV["OXISCOPE_ENABLED"].to_s.strip.downcase
+      @enabled = raw_enabled.empty? || !DISABLED_VALUES.include?(raw_enabled)
       @app_root = nil
       @max_stack_frames = 8
       @ignored_path_prefixes = %w[vendor/ .bundle/ bin/ internal: <internal:]
@@ -21,7 +26,8 @@ module Oxiscope
       @capture_sql_stacktrace = true
       @capture_allocations = true
       @capture_instantiation = true
-      @sql_stacktrace_threshold_ms = 0.0
+      raw_threshold = ENV["OXISCOPE_SQL_STACKTRACE_THRESHOLD_MS"].to_s.strip
+      @sql_stacktrace_threshold_ms = raw_threshold.empty? ? 0.0 : raw_threshold.to_f
     end
   end
 
@@ -33,8 +39,10 @@ module Oxiscope
     end
 
     def call(env)
+      return @app.call(env) unless Oxiscope.enabled?
+
       Oxiscope.notify_request_start!
-      capture_allocs = Oxiscope.config.capture_allocations
+      capture_allocs = Oxiscope.config.capture_allocations && Oxiscope.recording_trace?
       alloc_start = capture_allocs ? ::GC.stat(:total_allocated_objects) : 0
       response_headers = nil
       status, response_headers, body = @app.call(env)
@@ -67,8 +75,10 @@ module Oxiscope
   # propagating active trace context hooks.
   class SidekiqMiddleware
     def call(_worker, _job, _queue)
+      return yield unless Oxiscope.enabled?
+
       Oxiscope.notify_request_start!
-      capture_allocs = Oxiscope.config.capture_allocations
+      capture_allocs = Oxiscope.config.capture_allocations && Oxiscope.recording_trace?
       alloc_start = capture_allocs ? ::GC.stat(:total_allocated_objects) : 0
       yield
     ensure
@@ -83,11 +93,12 @@ module Oxiscope
   # Enriches mutable Span objects on start (before `on_finish` freezes them into SpanData).
   class OtelSpanProcessor
     def on_start(span, _parent_context = nil)
-      return unless span
+      return unless span && Oxiscope.enabled?
+      return if span.respond_to?(:recording?) && !span.recording?
 
       name = span.respond_to?(:name) ? span.name.to_s : ""
       attrs = span.respond_to?(:attributes) && span.attributes.is_a?(Hash) ? span.attributes : {}
-      db_span = attrs.key?("db.system") || attrs.key?("db.statement") || attrs.key?("db.query.text")
+      db_span = attrs.key?("db.system") || attrs.key?("db.system.name") || attrs.key?("db.statement") || attrs.key?("db.query.text")
       http_client = span.respond_to?(:kind) && span.kind.to_s == "client" && (attrs.key?("http.request.method") || attrs.key?("url.full"))
 
       if db_span
@@ -127,6 +138,31 @@ module Oxiscope
       yield(config)
     end
 
+    def enabled?
+      config.enabled == true
+    end
+
+    def sentry_recording_transaction
+      return nil unless enabled? && defined?(::Sentry) && ::Sentry.respond_to?(:get_current_scope)
+
+      tx = ::Sentry.get_current_scope&.get_transaction
+      return nil unless tx
+      return nil if tx.respond_to?(:sampled) && tx.sampled == false
+
+      tx
+    end
+
+    def otel_recording_span
+      return nil unless enabled? && defined?(::OpenTelemetry::Trace)
+
+      sp = ::OpenTelemetry::Trace.current_span
+      sp if sp&.respond_to?(:recording?) && sp.recording?
+    end
+
+    def recording_trace?
+      !sentry_recording_transaction.nil? || !otel_recording_span.nil?
+    end
+
     def register_internal_root(path)
       return if path.nil? || path.to_s.empty?
 
@@ -142,26 +178,27 @@ module Oxiscope
     end
 
     def notify_request_start!
+      return unless enabled?
+
       @request_start_hooks.each(&:call)
     end
 
     def active_trace_id
-      if defined?(::Sentry)
-        tx = ::Sentry.get_current_scope&.get_transaction
+      return nil unless enabled?
+
+      if (tx = sentry_recording_transaction)
         return tx.trace_id if tx.respond_to?(:trace_id) && tx.trace_id && !tx.trace_id.to_s.empty?
       end
-      if defined?(::OpenTelemetry::Trace)
-        sp = ::OpenTelemetry::Trace.current_span
+      if (sp = otel_recording_span)
         ctx = sp.respond_to?(:context) ? sp.context : nil
-        if ctx.respond_to?(:hex_trace_id) && sp.respond_to?(:recording?) && sp.recording?
-          return ctx.hex_trace_id
-        end
+        return ctx.hex_trace_id if ctx.respond_to?(:hex_trace_id)
       end
       nil
     end
 
     def install!(app_root: nil)
       config.app_root = app_root if app_root && !app_root.to_s.empty?
+      return false unless enabled?
       return false if @installed
 
       if defined?(::Sidekiq) && ::Sidekiq.respond_to?(:configure_server)
@@ -219,30 +256,28 @@ module Oxiscope
     end
 
     def annotate_request_telemetry(allocations:, content_type: nil)
-      if defined?(::Sentry)
-        tx = ::Sentry.get_current_scope&.get_transaction
-        if tx
-          tx.set_measurement("oxiscope.allocations", allocations, "none") if tx.respond_to?(:set_measurement)
-          tx.set_data("oxiscope.allocations", allocations) if tx.respond_to?(:set_data)
-          if content_type && tx.respond_to?(:set_data)
-            tx.set_data("http.response.content_type", content_type)
-          end
+      return unless enabled?
+
+      if (tx = sentry_recording_transaction)
+        tx.set_measurement("oxiscope.allocations", allocations, "none") if tx.respond_to?(:set_measurement)
+        tx.set_data("oxiscope.allocations", allocations) if tx.respond_to?(:set_data)
+        if content_type && tx.respond_to?(:set_data)
+          tx.set_data("http.response.content_type", content_type)
         end
       end
 
-      if defined?(::OpenTelemetry::Trace)
-        span = ::OpenTelemetry::Trace.current_span
-        if span&.respond_to?(:recording?) && span.recording?
-          span.set_attribute("oxiscope.allocations", allocations)
-          span.set_attribute("http.response.content_type", content_type) if content_type
-        end
+      if (span = otel_recording_span)
+        span.set_attribute("oxiscope.allocations", allocations)
+        span.set_attribute("http.response.content_type", content_type) if content_type
       end
     end
 
     # Emit a canonical middleware span that Oxiscope's aggregate tree collapses cleanly.
     def trace_middleware(name, &block)
+      return block.call unless enabled?
+
       run = lambda do
-        if defined?(::Sentry) && ::Sentry.get_current_scope&.get_transaction
+        if sentry_recording_transaction
           ::Sentry.with_child_span(op: "middleware.rack", description: name.to_s) do |sp|
             sp&.set_data("oxiscope.category", "mw")
             block.call
@@ -252,7 +287,7 @@ module Oxiscope
         end
       end
 
-      if defined?(::OpenTelemetry::Trace)
+      if defined?(::OpenTelemetry::Trace) && otel_recording_span
         tracer = ::OpenTelemetry.tracer_provider.tracer("oxiscope", VERSION)
         tracer.in_span(name.to_s, attributes: { "oxiscope.category" => "mw" }) { run.call }
       else
@@ -262,8 +297,10 @@ module Oxiscope
 
     # Attach canonical GraphQL attributes so Oxiscope promotes transactions to `graphql:<Operation>`.
     def trace_graphql(operation_name: nil, document: nil, &block)
+      return block.call unless enabled?
+
       op_label = operation_name.to_s.empty? ? "[anonymous]" : operation_name.to_s
-      if defined?(::Sentry) && ::Sentry.get_current_scope&.get_transaction
+      if sentry_recording_transaction
         ::Sentry.with_child_span(op: "graphql.execute_query", description: "graphql.execute_query: #{op_label}") do |sp|
           if sp
             sp.set_data("graphql.operation.name", operation_name.to_s) unless operation_name.to_s.empty?

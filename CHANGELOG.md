@@ -4,6 +4,18 @@ All notable changes to Oxiscope are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and releases adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-12-06
+
+### Fixed
+
+- **Zero-overhead SDK fast-path & toggle (`#11`, `#17`)**: Added `OXISCOPE_ENABLED` / `enabled` configuration across `oxiscope`, `oxiscope-rails`, and `@oxiscope/otel`; skipped SQL call-stack walking whenever no active sampled trace/recording span matches; removed the broken OpenTelemetry fallback in `oxiscope-rails` that annotated enclosing spans instead of query spans.
+- **OTLP non-SQL datastore classification (`#16`)**: Excluded non-SQL datastores (`redis`, `valkey`, `mongodb`, `dynamodb`, `memcached`, `cassandra`, `elasticsearch`, etc.) via `db.system` / `db.system.name` from SQL normalization and SQL N+1 detection while keeping their latency attributed in the `db` bucket.
+
+### Added
+
+- **Configurable retention (`#23`)**: Added `--trace-retention-days` (`OXISCOPE_TRACE_RETENTION_DAYS`, default `7`) and `--rollup-retention-days` (`OXISCOPE_ROLLUP_RETENTION_DAYS`, default `90`) CLI/env options on `oxiscope serve` and exposed effective values on `GET /api/v1/capabilities`.
+- **Documentation & example refresh (`#22`)**: Updated `docs/deployment.md`, `docs/sdk-compatibility.md`, RFC 0003, `README.md`, and `examples/rails-shop` (`sentry-ruby` 7.x compatibility).
+
 ## [0.1.0] - 2026-12-06
 
 ### Added

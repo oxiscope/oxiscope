@@ -2330,3 +2330,141 @@ async fn signed_webhook_matches_error_ingress_hmac_contract_and_custom_allocatio
 
     hook_task.abort();
 }
+
+#[tokio::test]
+async fn capabilities_report_retention_and_otlp_non_sql_skips_n_plus_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let keys = store.credentials().unwrap();
+    let app = oxi_server::router(
+        oxi_server::App::with_configs(
+            store,
+            oxi_server::IngestConfig::default(),
+            oxi_server::ApmConfig {
+                trace_retention_days: 14,
+                rollup_retention_days: 180,
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
+
+    let caps_res = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/capabilities")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(caps_res.status(), StatusCode::OK);
+    let caps: Value = serde_json::from_slice(
+        &axum::body::to_bytes(caps_res.into_body(), 1_048_576)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(caps["trace_retention_days"], 14);
+    assert_eq!(caps["rollup_retention_days"], 180);
+    assert_eq!(caps["retention"]["trace_retention_days"], 14);
+    assert_eq!(caps["retention"]["rollup_retention_days"], 180);
+    assert_eq!(caps["retention"]["errors_pruned"], false);
+
+    let now_ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as u64;
+    let mut spans = vec![serde_json::json!({
+        "traceId": "aaabbbcccdddeeefff00011122233344",
+        "spanId": "1000000000000001",
+        "name": "GET /api/cache-heavy",
+        "kind": 2,
+        "startTimeUnixNano": now_ns.to_string(),
+        "endTimeUnixNano": (now_ns + 50_000_000).to_string(),
+        "attributes": [
+            {"key": "http.request.method", "value": {"stringValue": "GET"}},
+            {"key": "http.route", "value": {"stringValue": "/api/cache-heavy"}}
+        ]
+    })];
+    for idx in 0..8 {
+        spans.push(serde_json::json!({
+            "traceId": "aaabbbcccdddeeefff00011122233344",
+            "spanId": format!("20000000000000{:02}", idx + 1),
+            "parentSpanId": "1000000000000001",
+            "name": "GET",
+            "kind": 3,
+            "startTimeUnixNano": (now_ns + (idx as u64 + 1) * 1_000_000).to_string(),
+            "endTimeUnixNano": (now_ns + (idx as u64 + 1) * 1_000_000 + 800_000).to_string(),
+            "attributes": [
+                {"key": "db.system", "value": {"stringValue": "redis"}},
+                {"key": "db.statement", "value": {"stringValue": "GET key:123"}}
+            ]
+        }));
+    }
+    let otlp_body = serde_json::json!({
+        "resourceSpans": [{
+            "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "api"}}]},
+            "scopeSpans": [{"spans": spans}]
+        }]
+    });
+    let ingest_res = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/traces")
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {}", keys.ingest_key))
+                .body(Body::from(otlp_body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ingest_res.status(), StatusCode::OK);
+
+    let _ = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/apm/flush")
+                .header("authorization", format!("Bearer {}", keys.api_token))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let n1_res = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/apm/n-plus-one?project_id=1")
+                .header("authorization", format!("Bearer {}", keys.api_token))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let n1_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(n1_res.into_body(), 1_048_576)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(n1_json["items"].as_array().unwrap().is_empty());
+
+    let perf_res = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/issues?project_id=1&category=performance")
+                .header("authorization", format!("Bearer {}", keys.api_token))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let perf_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(perf_res.into_body(), 1_048_576)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(perf_json["items"].as_array().unwrap().is_empty());
+}

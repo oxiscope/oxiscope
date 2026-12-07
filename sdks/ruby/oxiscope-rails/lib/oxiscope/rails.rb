@@ -24,6 +24,7 @@ module Oxiscope
 
       def install!(app_root: nil)
         ::Oxiscope.install!(app_root: app_root)
+        return false unless config.enabled
         return false if @installed
 
         if defined?(::ActiveSupport::Notifications)
@@ -87,7 +88,11 @@ module Oxiscope
       private
 
       def handle_sql_notification(args)
-        return unless config.capture_sql_stacktrace
+        return unless config.enabled && config.capture_sql_stacktrace
+
+        tx = ::Oxiscope.sentry_recording_transaction
+        spans = tx.respond_to?(:span_recorder) ? tx.span_recorder&.spans : nil
+        return unless tx && spans
 
         payload = args.last
         return if payload.is_a?(Hash) && %w[SCHEMA TRANSACTION].include?(payload[:name].to_s)
@@ -97,37 +102,25 @@ module Oxiscope
           return if dur_ms < config.sql_stacktrace_threshold_ms.to_f
         end
 
+        sql = payload.is_a?(Hash) ? payload[:sql].to_s : ""
+        span = find_matching_sql_span(spans, sql)
+        if span.nil?
+          resubscribe_sql_at_tail! unless @resubscribed_sql
+          return
+        end
+
         frames = ::Oxiscope.extract_in_app_stack(skip: 2)
         return if frames.empty?
 
-        sql = payload.is_a?(Hash) ? payload[:sql].to_s : ""
-
-        if defined?(::Sentry)
-          tx = ::Sentry.get_current_scope&.get_transaction
-          spans = tx&.span_recorder&.spans
-          span = find_matching_sql_span(spans, sql)
-          if span.nil? && tx && !@resubscribed_sql
-            resubscribe_sql_at_tail!
-          elsif span
-            span.data ||= {} if span.respond_to?(:data=) && span.data.nil?
-            span.set_data("call_stack", frames)
-            span.set_data("code.stacktrace", frames.join("\n"))
-            span.set_data("oxiscope.category", "db")
-            if (top = ::Oxiscope.parse_top_frame(frames.first))
-              cur_data = span.respond_to?(:data) && span.data.is_a?(Hash) ? span.data : {}
-              span.set_data("code.filepath", top[0]) unless cur_data["code.filepath"]
-              span.set_data("code.lineno", top[1]) if top[1] && !cur_data["code.lineno"]
-              span.set_data("code.function", top[2]) if top[2] && !cur_data["code.function"]
-            end
-          end
-        end
-
-        if defined?(::OpenTelemetry::Trace)
-          span = ::OpenTelemetry::Trace.current_span
-          if span&.respond_to?(:recording?) && span.recording?
-            ::Oxiscope.apply_stack_to_otel_span(span, frames)
-            span.set_attribute("oxiscope.category", "db")
-          end
+        span.data ||= {} if span.respond_to?(:data=) && span.data.nil?
+        span.set_data("call_stack", frames)
+        span.set_data("code.stacktrace", frames.join("\n"))
+        span.set_data("oxiscope.category", "db")
+        if (top = ::Oxiscope.parse_top_frame(frames.first))
+          cur_data = span.respond_to?(:data) && span.data.is_a?(Hash) ? span.data : {}
+          span.set_data("code.filepath", top[0]) unless cur_data["code.filepath"]
+          span.set_data("code.lineno", top[1]) if top[1] && !cur_data["code.lineno"]
+          span.set_data("code.function", top[2]) if top[2] && !cur_data["code.function"]
         end
       end
 
@@ -161,11 +154,13 @@ module Oxiscope
       end
 
       def handle_instantiation_notification(args)
+        return unless config.enabled && config.capture_instantiation
+
         payload = args.last
         return unless payload.is_a?(Hash) && payload[:record_count].to_i > 0
 
-        if defined?(::Sentry)
-          spans = ::Sentry.get_current_scope&.get_transaction&.span_recorder&.spans
+        if (tx = ::Oxiscope.sentry_recording_transaction)
+          spans = tx.respond_to?(:span_recorder) ? tx.span_recorder&.spans : nil
           span = spans&.reverse_each&.find { |s| s.op.to_s == "instantiation.active_record" }
           span&.set_data("oxiscope.category", "db")
           span&.set_data("db.orm.record_count", payload[:record_count].to_i)
@@ -176,13 +171,15 @@ module Oxiscope
     if defined?(::Rails::Railtie)
       class Railtie < ::Rails::Railtie
         initializer "oxiscope_rails.middleware", before: :build_middleware_stack do |app|
-          ::Oxiscope.configure { |c| c.app_root ||= app.root.to_s }
-          app.config.middleware.use ::Oxiscope::RackMiddleware
+          if ::Oxiscope.enabled?
+            ::Oxiscope.configure { |c| c.app_root ||= app.root.to_s }
+            app.config.middleware.use ::Oxiscope::RackMiddleware
+          end
         end
 
         initializer "oxiscope_rails.defer_install", after: :load_config_initializers do |app|
           app.config.after_initialize do |initialized_app|
-            Oxiscope::Rails.install!(app_root: initialized_app.root.to_s)
+            Oxiscope::Rails.install!(app_root: initialized_app.root.to_s) if ::Oxiscope.enabled?
           end
         end
       end
