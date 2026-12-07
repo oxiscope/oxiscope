@@ -286,6 +286,40 @@ function serializeJsEnvelope(headers, items) {
   return `${lines.join("\n")}\n`;
 }
 
+function extractJsTransactionPayload(apmItems) {
+  const txItem = apmItems.find((item) => item?.[0]?.type === "transaction");
+  if (!txItem) return {};
+  const payload = txItem[1];
+  if (payload && typeof payload === "object" && !(payload instanceof Uint8Array)) {
+    return payload;
+  }
+  const text =
+    typeof payload === "string"
+      ? payload
+      : payload instanceof Uint8Array
+        ? new TextDecoder().decode(payload)
+        : "";
+  if (!text) return {};
+  try {
+    const parsed = JSON.parse(text);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function normalizeJsSampleRate(raw) {
+  if (raw === true) return 1;
+  if (raw === false || raw == null) return 0;
+  const n = Number(raw);
+  return Number.isFinite(n) ? Math.min(1, Math.max(0, n)) : 0;
+}
+
+function formatSampleRate(rate) {
+  if (rate === 0 || rate >= 0.0001) return String(rate);
+  return rate.toFixed(12).replace(/0+$/, "").replace(/\.$/, ".0");
+}
+
 /**
  * Create a Sentry-compatible split transport that routes APM items
  * (`transaction`, `profile`, `span`) to Oxiscope best-effort while keeping error
@@ -383,26 +417,29 @@ export function createSentrySplitTransport(options = {}) {
       let keepUpstreamApm = false;
       let rewrittenTrace = null;
       const hasTransaction = apmItems.some((item) => item?.[0]?.type === "transaction");
-      const rawTargetRate =
-        typeof upstreamTracesSampleRate === "function"
-          ? Number(upstreamTracesSampleRate(headers))
-          : Number(upstreamTracesSampleRate);
-      const targetRate = Number.isFinite(rawTargetRate)
-        ? Math.min(1, Math.max(0, rawTargetRate))
-        : 0;
 
-      if (apmItems.length > 0 && targetRate > 0) {
-        const trace = headers.trace && typeof headers.trace === "object" ? headers.trace : null;
-        const parsedSdkRate = trace?.sample_rate != null ? Number(trace.sample_rate) : 1;
-        const sdkRate = Number.isFinite(parsedSdkRate) && parsedSdkRate > 0 ? parsedSdkRate : 1;
-        const effectiveRate = Math.min(targetRate, sdkRate);
-        const sampleRand = trace?.sample_rand != null ? Number(trace.sample_rand) : null;
-        keepUpstreamApm =
-          sampleRand != null && Number.isFinite(sampleRand)
-            ? sampleRand < effectiveRate
-            : Math.random() < (sdkRate >= 1 ? effectiveRate : effectiveRate / sdkRate);
-        if (keepUpstreamApm && trace) {
-          rewrittenTrace = { ...trace, sample_rate: String(effectiveRate) };
+      if (apmItems.length > 0) {
+        const txPayload =
+          typeof upstreamTracesSampleRate === "function" ? extractJsTransactionPayload(apmItems) : {};
+        const rawTargetRate =
+          typeof upstreamTracesSampleRate === "function"
+            ? upstreamTracesSampleRate(headers, txPayload)
+            : upstreamTracesSampleRate;
+        const targetRate = normalizeJsSampleRate(rawTargetRate);
+
+        if (targetRate > 0) {
+          const trace = headers.trace && typeof headers.trace === "object" ? headers.trace : null;
+          const parsedSdkRate = trace?.sample_rate != null ? Number(trace.sample_rate) : 1;
+          const sdkRate = Number.isFinite(parsedSdkRate) && parsedSdkRate > 0 ? parsedSdkRate : 1;
+          const effectiveRate = Math.min(targetRate, sdkRate);
+          const sampleRand = trace?.sample_rand != null ? Number(trace.sample_rand) : null;
+          keepUpstreamApm =
+            sampleRand != null && Number.isFinite(sampleRand)
+              ? sampleRand < effectiveRate
+              : Math.random() < (sdkRate >= 1 ? effectiveRate : effectiveRate / sdkRate);
+          if (keepUpstreamApm && trace) {
+            rewrittenTrace = { ...trace, sample_rate: formatSampleRate(effectiveRate) };
+          }
         }
       }
 

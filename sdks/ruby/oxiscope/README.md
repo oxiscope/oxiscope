@@ -31,20 +31,49 @@ use Oxiscope::RackMiddleware
 
 ## Parallel evaluation with `Oxiscope::SentrySplitTransport`
 
-Keep `SENTRY_DSN` pointed at your primary Sentry project and route APM items to Oxiscope additively:
+Keep `SENTRY_DSN` pointed at your primary Sentry project and route APM items to Oxiscope additively.
+
+### Option 1 (Recommended): `Oxiscope.split_traces_sampler(primary:, oxiscope:)`
+
+Pass your existing primary Sentry sampler (or rate) and a separate Oxiscope sampler so Sentry keeps receiving the exact same transaction stream, quota, and extrapolated counts — even when endpoints or background jobs use different sampling rules:
 
 ```ruby
 # Environment:
 #   OXISCOPE_DSN=http://<ingest_key>@oxiscope.internal:8080/1
-#   OXISCOPE_UPSTREAM_TRACES_SAMPLE_RATE=0.0025
 
 Sentry.init do |config|
   config.dsn = ENV["SENTRY_DSN"]
   config.transport.transport_class = Oxiscope::SentrySplitTransport if ENV["OXISCOPE_DSN"]
+  config.traces_sampler = Oxiscope.split_traces_sampler(
+    primary: ->(ctx) { ctx.dig(:transaction_context, :op) == "queue.process" ? 0.0 : 0.0025 },
+    oxiscope: 0.05
+  )
 end
 ```
 
-Failures reaching Oxiscope are counted in `Oxiscope::SentrySplitTransport.stats` and never disrupt primary Sentry sends.
+### Option 2: `upstream_traces_sample_rate` (cap vs. proportional share)
+
+If you already control your SDK's `traces_sampler` separately, configure `Oxiscope.config.upstream_traces_sample_rate` to decide what fraction is forwarded upstream to Sentry:
+
+- **`0.0` (default)**: Drops APM transactions upstream while still sending all errors, sessions, check-ins, and logs to Sentry.
+- **Plain number (e.g. `0.0025`)**: Acts as a **flat cap** (`min(cap, sdk_rate)`). Note that if your app samples endpoint A at `1.0` and endpoint B at `0.1`, a flat `0.0025` cap sends both upstream at `0.0025` — changing endpoint B's share relative to its original rate.
+- **2-argument callable (`|headers, transaction|`)**: Receives envelope `headers` and the `transaction` payload (Symbol/String-indifferent) so you can scale proportionally by `sdk_rate` (`share = primary_rate / traced_rate`) and inspect `transaction.dig("contexts", "trace", "op")`:
+
+```ruby
+share = 0.0025 / 0.05
+
+Oxiscope.configure do |c|
+  c.dsn = ENV["OXISCOPE_DSN"]
+  c.upstream_traces_sample_rate = lambda do |headers, transaction|
+    next 0.0 if transaction.dig("contexts", "trace", "op") == "queue.process"
+
+    sdk_rate = headers.dig("trace", "sample_rate")
+    sdk_rate ? sdk_rate.to_f * share : share
+  end
+end
+```
+
+1-argument callables (`lambda { |headers| ... }`) remain supported for backwards compatibility. Failures reaching Oxiscope are counted in `Oxiscope::SentrySplitTransport.stats` and never disrupt primary Sentry sends.
 
 ## Disabling via configuration
 

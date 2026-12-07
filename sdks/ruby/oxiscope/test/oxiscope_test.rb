@@ -309,6 +309,133 @@ class OxiscopeTest < Minitest::Test
     assert_equal 1, Oxiscope::SentrySplitTransport.stats[:failed]
     assert_equal 1, Oxiscope::SentrySplitTransport.stats[:dropped]
     assert_equal 2, Oxiscope::SentrySplitTransport.stats[:sent]
+
+    # 4. 1-arg callable sees indifferent headers (`headers.dig("trace", "sample_rate")`).
+    seen_one_arg = nil
+    Oxiscope.configure do |c|
+      c.upstream_traces_sample_rate = lambda do |headers|
+        seen_one_arg = headers.dig("trace", "sample_rate")
+        0.5 * seen_one_arg.to_f
+      end
+    end
+    fail_oxiscope = false
+    env4 = env_cls.new(
+      { dsn: "https://up@sentry.io/42", trace: { "sample_rate" => "0.5", "sample_rand" => "0.1" } },
+      [tx_item]
+    )
+    transport.send_envelope(env4)
+    assert_equal "0.5", seen_one_arg
+    assert_equal 4, sent_upstream.length
+    assert_equal "0.25", sent_upstream[3].headers[:trace]["sample_rate"]
+
+    # 5. 2-arg callable sees transaction with Symbol/String-indifferent dig, array steps, and JSON string payload.
+    seen_calls = []
+    Oxiscope.configure do |c|
+      c.upstream_traces_sample_rate = lambda do |headers, transaction|
+        op = transaction.dig("contexts", "trace", "op")
+        seen_calls << {
+          op: op,
+          sym_op: transaction.dig(:contexts, :trace, :op),
+          route: transaction.dig("contexts", "trace", "data", "http.route"),
+          span_op: transaction.dig("spans", 0, "op"),
+          tx_name: transaction["transaction"]
+        }
+        next 0.0 if op == "queue.process"
+
+        sdk_rate = headers.dig("trace", "sample_rate")
+        sdk_rate ? sdk_rate.to_f * 0.0001 : 0.0
+      end
+    end
+
+    job_tx = item_cls.new(
+      "transaction",
+      {
+        transaction: "HardWorker",
+        contexts: { trace: { op: "queue.process", data: { "http.route" => "/jobs" } } },
+        spans: [{ op: "db.sql.active_record" }]
+      }
+    )
+    transport.send_envelope(env_cls.new({ dsn: "https://up@sentry.io/42", trace: { "sample_rate" => "1.0", "sample_rand" => "0.00001" } }, [job_tx]))
+    assert_equal 4, sent_upstream.length
+    assert_equal({ op: "queue.process", sym_op: "queue.process", route: "/jobs", span_op: "db.sql.active_record", tx_name: "HardWorker" }, seen_calls.last)
+
+    web_tx_json = item_cls.new(
+      "transaction",
+      '{"transaction":"OrdersController#index","contexts":{"trace":{"op":"http.server","data":{"http.route":"/orders"}}}}'
+    )
+    transport.send_envelope(env_cls.new({ dsn: "https://up@sentry.io/42", trace: { "sample_rate" => "0.5", "sample_rand" => "0.00001" } }, [web_tx_json]))
+    assert_equal 5, sent_upstream.length
+    assert_equal "0.00005", sent_upstream[4].headers[:trace]["sample_rate"]
+
+    # Transaction-less APM span envelope defaults transaction to `{}` instead of nil.
+    span_only = item_cls.new("span", { op: "http.client" })
+    transport.send_envelope(env_cls.new({ dsn: "https://up@sentry.io/42", trace: { "sample_rate" => "1.0", "sample_rand" => "0.0" } }, [span_only]))
+    assert_nil seen_calls.last[:op]
+
+    # 6. `Oxiscope.split_traces_sampler(primary:, oxiscope:)` preserves primary independently of parent baggage & Oxiscope rate.
+    assert_raises(ArgumentError) { Oxiscope.split_traces_sampler(primary: "invalid", oxiscope: 1.0) }
+    assert_raises(ArgumentError) { Oxiscope.split_traces_sampler(primary: 0.1, oxiscope: :bad) }
+
+    sampler = Oxiscope.split_traces_sampler(
+      primary: lambda { |ctx|
+        op = ctx.dig(:transaction_context, :op)
+        op == "queue.process" ? 0.0 : 0.05
+      },
+      oxiscope: 1.0
+    )
+    assert_kind_of Proc, sampler
+
+    # Fallback to primary rate when Oxiscope is disabled.
+    Oxiscope.configure { |c| c.enabled = false }
+    assert_equal 0.05, sampler.call(transaction_context: { op: "http.server", data: {}, span_id: "sp_disabled" })
+    assert_equal 0.0, sampler.call(transaction_context: { op: "queue.process", data: {}, span_id: "sp_disabled_job" })
+
+    Oxiscope.configure do |c|
+      c.enabled = true
+      c.dsn = "http://oxikey@oxi.local/1"
+    end
+
+    # Continued child job with parent head baggage `sample_rate: "0.05"` and `sample_rand: "0.02"`:
+    # Oxiscope rate (1.0) > primary rate (0.0), so combined = 1.0, Oxiscope gets sample_rate="1.0", upstream drops it.
+    job_data = {}
+    assert_equal 1.0, sampler.call(transaction_context: { op: "queue.process", span_id: "job_span_1", data: job_data })
+    assert_equal 0.0, job_data[Oxiscope::SPLIT_PRIMARY_RATE_KEY]
+    assert_equal 1.0, job_data[Oxiscope::SPLIT_OXISCOPE_RATE_KEY]
+
+    job_payload = {
+      transaction: "CheckoutJob",
+      contexts: { trace: { span_id: "job_span_1", op: "queue.process", data: job_data } }
+    }
+    sent_oxiscope_before = sent_oxiscope.length
+    sent_upstream_before = sent_upstream.length
+    transport.send_envelope(
+      env_cls.new(
+        { dsn: "https://up@sentry.io/42", trace: { "sample_rate" => "0.05", "sample_rand" => "0.02", "transaction" => "POST /checkout" } },
+        [item_cls.new("transaction", job_payload)]
+      )
+    )
+    assert_equal sent_oxiscope_before + 1, sent_oxiscope.length
+    assert_equal "1.0", sent_oxiscope.last.headers[:trace]["sample_rate"]
+    assert_equal sent_upstream_before, sent_upstream.length
+    refute job_data.key?(Oxiscope::SPLIT_PRIMARY_RATE_KEY)
+    refute job_data.key?(Oxiscope::SPLIT_OXISCOPE_RATE_KEY)
+
+    # Heterogeneous rates where primary > oxiscope (primary=0.5, oxiscope=0.1) and sample_rand=0.25:
+    # Primary receives transaction (sample_rate="0.5"), Oxiscope leg drops it cleanly!
+    asymmetric = Oxiscope.split_traces_sampler(primary: 0.5, oxiscope: 0.1)
+    web_data = {}
+    assert_equal 0.5, asymmetric.call(transaction_context: { op: "http.server", span_id: "web_span_asym", data: web_data })
+    sent_oxiscope_before = sent_oxiscope.length
+    sent_upstream_before = sent_upstream.length
+    transport.send_envelope(
+      env_cls.new(
+        { dsn: "https://up@sentry.io/42", trace: { "sample_rate" => "0.5", "sample_rand" => "0.25" } },
+        [item_cls.new("transaction", { contexts: { trace: { span_id: "web_span_asym", data: web_data } } })]
+      )
+    )
+    assert_equal sent_oxiscope_before, sent_oxiscope.length
+    assert_equal sent_upstream_before + 1, sent_upstream.length
+    assert_equal "0.5", sent_upstream.last.headers[:trace]["sample_rate"]
   end
 
   def test_opt_in_capture_flags_thresholds_and_otel_tags

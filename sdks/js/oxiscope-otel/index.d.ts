@@ -56,7 +56,12 @@ export interface SentrySplitTransportOptions {
     send(envelope: unknown): Promise<unknown>;
     flush?(timeout?: number): Promise<boolean>;
   };
-  upstreamTracesSampleRate?: number | ((headers: Record<string, unknown>) => number);
+  upstreamTracesSampleRate?:
+    | number
+    | ((
+        headers: Record<string, unknown>,
+        transaction: Record<string, unknown>
+      ) => number | boolean);
   mirrorErrors?: boolean;
   enabled?: boolean;
   fetchImpl?: typeof globalThis.fetch;

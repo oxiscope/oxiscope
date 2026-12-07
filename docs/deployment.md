@@ -59,7 +59,7 @@ service is required. `oxiscope --help` lists commands.
 | `--high-allocations-warn` | `OXISCOPE_HIGH_ALLOCATIONS_WARN` | `10000` (`0` disables allocation findings) |
 | `--high-allocations-critical` | `OXISCOPE_HIGH_ALLOCATIONS_CRITICAL` | `50000` |
 
-> **Tip (Zero-risk parallel evaluation):** When evaluating Oxiscope APM next to an existing Sentry project without placing Oxiscope in the primary error-delivery path, prefer `Oxiscope::SentrySplitTransport` (`oxiscope >= 0.2.0`) or `createSentrySplitTransport` (`@oxiscope/otel >= 0.2.0`) instead of re-pointing `SENTRY_DSN` and relying solely on `--forward-errors-dsn`. Note that `--forward-errors-dsn` mirrors `event` items only (sessions, check-ins, and transactions are not re-sent upstream).
+> **Tip (Zero-risk parallel evaluation):** When evaluating Oxiscope APM next to an existing Sentry project without placing Oxiscope in the primary error-delivery path, prefer `Oxiscope::SentrySplitTransport` (`oxiscope >= 0.2.0`) or `createSentrySplitTransport` (`@oxiscope/otel >= 0.2.0`) instead of re-pointing `SENTRY_DSN` and relying solely on `--forward-errors-dsn`. To keep your primary Sentry transaction quota and per-endpoint/job rates unchanged while sampling higher in Oxiscope, use `Oxiscope.split_traces_sampler(primary:, oxiscope:)` in Ruby or pass a `(headers, transaction)` function to `upstream_traces_sample_rate` / `upstreamTracesSampleRate` (a plain number acts as a flat cap rather than a proportional share). Note that `--forward-errors-dsn` mirrors `event` items only (sessions, check-ins, and transactions are not re-sent upstream).
 
 Base URL is an HTTP(S) origin without a path prefix, query or credentials. It
 controls the DSN printed by `config`, not the bind address. Use your externally

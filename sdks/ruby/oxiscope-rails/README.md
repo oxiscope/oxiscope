@@ -87,6 +87,21 @@ end
 
 Reads only (`GET /api/v1/*`, `/ui/`, `/ui/*`) are proxied by default with `ingest_key` redacted and `/mcp` / ingest endpoints blocked. To allow issue status mutations (`Resolve` / `Ignore` / `Reopen`), pass `Oxiscope::Web.new(allow_writes: true)` or set `OXISCOPE_WEB_ALLOW_WRITES=true`.
 
+## Parallel Evaluation Beside Sentry
+
+When keeping `SENTRY_DSN` pointed at Sentry while routing Rails + Sidekiq APM to Oxiscope via `Oxiscope::SentrySplitTransport`, wrap your existing primary sampler with `Oxiscope.split_traces_sampler(primary:, oxiscope:)` (or pass a 2-argument `lambda { |headers, transaction| ... }` to `Oxiscope.config.upstream_traces_sample_rate`) so Sentry's existing quota and `queue.process` job exclusions remain untouched:
+
+```ruby
+Sentry.init do |config|
+  config.dsn = ENV["SENTRY_DSN"]
+  config.transport.transport_class = Oxiscope::SentrySplitTransport if ENV["OXISCOPE_DSN"]
+  config.traces_sampler = Oxiscope.split_traces_sampler(
+    primary: ->(ctx) { ctx.dig(:transaction_context, :op) == "queue.process" ? 0.0 : 0.0025 },
+    oxiscope: 0.05
+  )
+end
+```
+
 ## Disabling & overhead guard
 
 Set `OXISCOPE_ENABLED=false` (or `Oxiscope.configure { |c| c.enabled = false }`) to skip middleware/subscriber installation completely. SQL call-stack capture only walks `caller_locations` when an active sampled `Sentry` transaction contains a matching SQL span, and `OXISCOPE_SQL_STACKTRACE_THRESHOLD_MS` sets the minimum query duration in milliseconds (default `0.0`).

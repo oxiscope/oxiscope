@@ -301,9 +301,15 @@ module Oxiscope
     end
   end
 
+  SPLIT_PRIMARY_RATE_KEY = "_oxiscope.primary_sample_rate"
+  SPLIT_OXISCOPE_RATE_KEY = "_oxiscope.oxiscope_sample_rate"
+  MAX_SPLIT_DECISIONS = 8192
+
   @internal_roots = ["#{__dir__}/"].freeze
   @request_start_hooks = []
   @configure_hooks = []
+  @split_decisions = {}
+  @split_decisions_mutex = Mutex.new
 
   class << self
     def config
@@ -423,8 +429,94 @@ module Oxiscope
       if !autoload?(:SentrySplitTransport) && const_defined?(:SentrySplitTransport, false)
         SentrySplitTransport.reset_stats!
       end
+      @split_decisions_mutex.synchronize { @split_decisions.clear }
       @installed = false
       @config = Configuration.new
+    end
+
+    # Build a `Proc` suitable for `Sentry.init { |c| c.traces_sampler = ... }` that
+    # samples at `max(primary, oxiscope)` while recording both effective rates so
+    # `Oxiscope::SentrySplitTransport` keeps the primary Sentry DSN stream unchanged.
+    def split_traces_sampler(primary:, oxiscope:)
+      validate_sampler_spec!(primary, :primary)
+      validate_sampler_spec!(oxiscope, :oxiscope)
+
+      lambda do |sampling_context|
+        p_rate = evaluate_trace_sampler(primary, sampling_context)
+        return p_rate if !enabled? || config.dsn.to_s.strip.empty?
+
+        o_rate = evaluate_trace_sampler(oxiscope, sampling_context)
+        combined = p_rate >= o_rate ? p_rate : o_rate
+        return 0.0 if combined <= 0.0
+
+        bp_monitor = if defined?(::Sentry) && ::Sentry.respond_to?(:backpressure_monitor)
+                       ::Sentry.backpressure_monitor
+                     end
+        bp_factor = bp_monitor ? bp_monitor.downsample_factor.to_i : 0
+        scale = bp_factor.positive? ? (1.0 / (2**bp_factor)) : 1.0
+
+        eff_p = (p_rate * scale).clamp(0.0, 1.0)
+        eff_o = (o_rate * scale).clamp(0.0, 1.0)
+
+        tx_ctx = sampling_context.is_a?(Hash) ? (sampling_context[:transaction_context] || sampling_context["transaction_context"]) : nil
+        if tx_ctx.is_a?(Hash)
+          data = tx_ctx[:data] || tx_ctx["data"]
+          if data.is_a?(Hash) && !data.frozen?
+            data[SPLIT_PRIMARY_RATE_KEY] = eff_p
+            data[SPLIT_OXISCOPE_RATE_KEY] = eff_o
+          end
+          span_id = tx_ctx[:span_id] || tx_ctx["span_id"]
+          record_split_decision(span_id, eff_p, eff_o) if span_id
+        end
+
+        combined
+      end
+    end
+
+    def record_split_decision(span_id, primary_rate, oxiscope_rate)
+      return if span_id.nil?
+
+      key = span_id.to_s
+      return if key.empty?
+
+      @split_decisions_mutex.synchronize do
+        @split_decisions.shift if @split_decisions.size >= MAX_SPLIT_DECISIONS && !@split_decisions.key?(key)
+        @split_decisions[key] = [primary_rate.to_f, oxiscope_rate.to_f]
+      end
+    end
+
+    def consume_split_decision(span_id)
+      return nil if span_id.nil?
+
+      key = span_id.to_s
+      return nil if key.empty?
+
+      @split_decisions_mutex.synchronize { @split_decisions.delete(key) }
+    end
+
+    def normalize_sample_rate(raw)
+      return 1.0 if raw == true
+      return 0.0 if raw == false || raw.nil?
+
+      val = Float(raw)
+      return 0.0 unless val.finite?
+
+      val.clamp(0.0, 1.0)
+    rescue ArgumentError, TypeError
+      0.0
+    end
+
+    def validate_sampler_spec!(spec, name)
+      return if spec.nil? || spec == true || spec == false || spec.is_a?(Numeric) || spec.respond_to?(:call)
+
+      raise ArgumentError, "#{name} must be a Float/Numeric, Boolean, nil, or callable responding to #call"
+    end
+
+    def evaluate_trace_sampler(spec, sampling_context)
+      raw = spec.respond_to?(:call) ? spec.call(sampling_context) : spec
+      normalize_sample_rate(raw)
+    rescue StandardError
+      0.0
     end
 
     def installed?

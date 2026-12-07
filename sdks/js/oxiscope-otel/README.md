@@ -22,7 +22,10 @@ Automatically attaches:
 - Canonical `oxiscope.category` (`db`, `cache`, `http`, `view`, `mw`, `app`)
 - `next.route` promotion to standard `http.route`
 - Helpers `withOxiscopeSegment(span, segment)` and `annotateGraphqlSpan(span, { operationName, document })`
-- Optional `createSentrySplitTransport({ oxiscopeDsn, upstreamTransport, upstreamTracesSampleRate })` for parallel Sentry APM evaluation without re-pointing the primary DSN
+- Optional `createSentrySplitTransport({ oxiscopeDsn, upstreamTransport, upstreamTracesSampleRate })` for parallel Sentry APM evaluation without re-pointing the primary DSN:
+  - `upstreamTracesSampleRate` defaults to `0` (drop APM transactions upstream while keeping errors intact).
+  - Passing a number acts as a flat cap (`Math.min(cap, sdkRate)`).
+  - Passing a function `(headers, transaction) => number | boolean` receives both the envelope headers and the transaction payload so you can exclude specific ops (e.g. `transaction?.contexts?.trace?.op === "queue.process"`) or scale proportionally by `Number(headers?.trace?.sample_rate) * share` to preserve your primary Sentry stream unchanged.
 
 Set `OXISCOPE_ENABLED=false` (or pass `{ enabled: false }` to `OxiscopeSpanProcessor`) to make the processor a no-op; non-recording spans (`span.isRecording() === false`) are also skipped before stack capture.
 

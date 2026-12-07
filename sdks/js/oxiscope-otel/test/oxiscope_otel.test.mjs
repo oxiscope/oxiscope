@@ -201,6 +201,81 @@ test("createSentrySplitTransport splits APM to Oxiscope, isolates failures, and 
   assert.equal(st.upstreamDroppedTransactions, 2);
 });
 
+test("createSentrySplitTransport passes transaction to upstreamTracesSampleRate and formats tiny decimal rates", async () => {
+  const upstreamEnvelopes = [];
+  const oxiRequests = [];
+  const seenArgs = [];
+
+  const transport = createSentrySplitTransport({
+    oxiscopeDsn: "http://oxikey@oxi.local:8080/1",
+    upstreamTracesSampleRate(headers, transaction) {
+      seenArgs.push({
+        sdkRate: headers?.trace?.sample_rate,
+        op: transaction?.contexts?.trace?.op,
+        tx: transaction?.transaction,
+      });
+      if (transaction?.contexts?.trace?.op === "queue.process") {
+        return 0;
+      }
+      const sdkRate = headers?.trace?.sample_rate != null ? Number(headers.trace.sample_rate) : 1;
+      return sdkRate * 0.0001;
+    },
+    upstreamTransport: {
+      async send(env) {
+        upstreamEnvelopes.push(env);
+        return { statusCode: 200 };
+      },
+    },
+    async fetchImpl(url, init) {
+      oxiRequests.push({ url, init });
+      return { ok: true, status: 200 };
+    },
+  });
+
+  // 1. Job transaction excluded upstream via transaction.contexts.trace.op, still sent to Oxiscope.
+  await transport.send([
+    { dsn: "https://up@sentry.io/42", trace: { sample_rate: "1.0", sample_rand: "0.00001" } },
+    [
+      [
+        { type: "transaction" },
+        { transaction: "HardWorker", contexts: { trace: { op: "queue.process" } } },
+      ],
+    ],
+  ]);
+
+  // 2. Web request encoded as JSON string payload gets proportional share 0.5 * 0.0001 = "0.00005".
+  await transport.send([
+    { dsn: "https://up@sentry.io/42", trace: { sample_rate: "0.5", sample_rand: "0.00001" } },
+    [
+      [
+        { type: "transaction" },
+        JSON.stringify({
+          transaction: "GET /orders",
+          contexts: { trace: { op: "http.server" } },
+        }),
+      ],
+    ],
+  ]);
+
+  // 3. Error-only envelope does not invoke upstreamTracesSampleRate.
+  await transport.send([
+    { dsn: "https://up@sentry.io/42" },
+    [[{ type: "event" }, { event_id: "err3" }]],
+  ]);
+
+  await transport.flush();
+  assert.equal(oxiRequests.length, 2);
+  assert.equal(seenArgs.length, 2);
+  assert.deepEqual(seenArgs[0], { sdkRate: "1.0", op: "queue.process", tx: "HardWorker" });
+  assert.deepEqual(seenArgs[1], { sdkRate: "0.5", op: "http.server", tx: "GET /orders" });
+  assert.equal(upstreamEnvelopes.length, 2);
+  assert.equal(upstreamEnvelopes[0][0].trace.sample_rate, "0.00005");
+  assert.deepEqual(
+    upstreamEnvelopes[1][1].map(([h]) => h.type),
+    ["event"]
+  );
+});
+
 test("createOxiscopeFetchHandler & createOxiscopeWebHandler proxy UI/API safely and strip ingest keys", async () => {
   const upstream = http.createServer((req, res) => {
     const reqUrl = new URL(req.url, "http://127.0.0.1");
