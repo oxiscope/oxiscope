@@ -2915,105 +2915,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "oxi-catalog"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "blake3",
- "flate2",
- "oxi-ingest",
- "rusqlite",
- "serde",
- "serde_json",
- "tempfile",
- "uuid",
- "zstd",
-]
-
-[[package]]
-name = "oxi-cli"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "chrono",
- "clap",
- "oxi-catalog",
- "oxi-ingest",
- "oxi-mcp",
- "reqwest",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "url",
- "zstd",
-]
-
-[[package]]
 name = "oxi-cloud"
 version = "0.1.0"
 
 [[package]]
-name = "oxi-ingest"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "brotli",
- "chrono",
- "flate2",
- "prost",
- "serde",
- "serde_json",
- "thiserror",
- "uuid",
-]
-
-[[package]]
-name = "oxi-mcp"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "oxi-catalog",
- "oxi-ingest",
- "rmcp",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "zstd",
-]
-
-[[package]]
 name = "oxi-query"
 version = "0.1.0"
-
-[[package]]
-name = "oxi-server"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "axum",
- "clap",
- "dashmap",
- "flate2",
- "fs2",
- "oxi-catalog",
- "oxi-cli",
- "oxi-ingest",
- "oxi-mcp",
- "reqwest",
- "rmcp",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
- "tokio",
- "tower",
- "tower-http",
- "url",
- "zstd",
-]
 
 [[package]]
 name = "oxi-store"
@@ -3035,6 +2942,99 @@ dependencies = [
 [[package]]
 name = "oxi-wal"
 version = "0.1.0"
+
+[[package]]
+name = "oxiscope"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "clap",
+ "dashmap",
+ "flate2",
+ "fs2",
+ "oxiscope-catalog",
+ "oxiscope-cli",
+ "oxiscope-ingest",
+ "oxiscope-mcp",
+ "reqwest",
+ "rmcp",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "tower",
+ "tower-http",
+ "url",
+ "zstd",
+]
+
+[[package]]
+name = "oxiscope-catalog"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "flate2",
+ "oxiscope-ingest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "uuid",
+ "zstd",
+]
+
+[[package]]
+name = "oxiscope-cli"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "clap",
+ "oxiscope-catalog",
+ "oxiscope-ingest",
+ "oxiscope-mcp",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "url",
+ "zstd",
+]
+
+[[package]]
+name = "oxiscope-ingest"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "brotli",
+ "chrono",
+ "flate2",
+ "prost",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "uuid",
+]
+
+[[package]]
+name = "oxiscope-mcp"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "oxiscope-catalog",
+ "oxiscope-ingest",
+ "rmcp",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "zstd",
+]
 
 [[package]]
 name = "parking_lot"
@@ -4792,7 +4792,7 @@ dependencies = [
  "chrono",
  "clap",
  "flate2",
- "oxi-ingest",
+ "oxiscope-ingest",
  "reqwest",
  "serde_json",
  "sha2 0.10.9",

@@ -1,0 +1,231 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  # Supports manual SDK re-publish via Actions UI (npm / rubygem / rubygem-rails);
+  # crates.io, GitHub Release & binary jobs are tag-gated.
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.4"
+      - name: Tag matches workspace, gem, and npm versions
+        if: github.ref_type == 'tag'
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          crate=$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)
+          gem_core=$(grep -m1 'VERSION = ' sdks/ruby/oxiscope/lib/oxiscope/version.rb | cut -d'"' -f2)
+          gem_rails=$(grep -m1 'VERSION = ' sdks/ruby/oxiscope-rails/lib/oxiscope/rails/version.rb | cut -d'"' -f2)
+          npm_ver=$(node -p 'require("./sdks/js/oxiscope-otel/package.json").version')
+          test "$tag" = "$crate" || { echo "::error::tag $tag != Cargo.toml $crate"; exit 1; }
+          test "$tag" = "$gem_core" || { echo "::error::tag $tag != oxiscope gem $gem_core"; exit 1; }
+          test "$tag" = "$gem_rails" || { echo "::error::tag $tag != oxiscope-rails gem $gem_rails"; exit 1; }
+          test "$tag" = "$npm_ver" || { echo "::error::tag $tag != @oxiscope/otel $npm_ver"; exit 1; }
+      - name: Run Rust workspace tests
+        run: cargo test --locked --workspace
+      - name: Run @oxiscope/otel tests
+        run: npm test --prefix sdks/js/oxiscope-otel
+      - name: Run Ruby gem tests
+        run: |
+          ruby -I sdks/ruby/oxiscope/lib:sdks/ruby/oxiscope/test sdks/ruby/oxiscope/test/oxiscope_test.rb
+          ruby -I sdks/ruby/oxiscope/lib:sdks/ruby/oxiscope-rails/lib:sdks/ruby/oxiscope-rails/test sdks/ruby/oxiscope-rails/test/oxiscope_rails_test.rb
+
+  crates:
+    needs: test
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      id-token: write # OIDC token exchange for crates.io Trusted Publishing
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: rust-lang/crates-io-auth-action@v1
+        id: auth
+      - name: Publish crates to crates.io
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: |
+          for pkg in oxiscope-ingest oxiscope-catalog oxiscope-mcp oxiscope-cli oxiscope; do
+            cargo publish --locked -p "$pkg"
+          done
+
+  npm:
+    needs: test
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      id-token: write # OIDC token exchange for npm Trusted Publishing
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24 # bundles npm >= 11.5.1 required for OIDC publishes
+          registry-url: https://registry.npmjs.org
+      - name: Publish @oxiscope/otel
+        working-directory: sdks/js/oxiscope-otel
+        run: npm publish --access public
+
+  rubygem:
+    needs: test
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      id-token: write # OIDC token exchange for RubyGems Trusted Publishing
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.4"
+      - name: Build oxiscope gem
+        working-directory: sdks/ruby/oxiscope
+        run: gem build oxiscope.gemspec -o oxiscope.gem
+      - uses: rubygems/configure-rubygems-credentials@v2.1.0
+      - name: Publish oxiscope
+        run: gem push sdks/ruby/oxiscope/oxiscope.gem
+
+  rubygem-rails:
+    needs: rubygem
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      id-token: write # Separate OIDC token exchange scoped to oxiscope-rails
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.4"
+      - name: Build oxiscope-rails gem
+        working-directory: sdks/ruby/oxiscope-rails
+        run: gem build oxiscope-rails.gemspec -o oxiscope-rails.gem
+      - uses: rubygems/configure-rubygems-credentials@v2.1.0
+      - name: Publish oxiscope-rails
+        run: gem push sdks/ruby/oxiscope-rails/oxiscope-rails.gem
+
+  github-release:
+    needs: test
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Extract CHANGELOG section
+        run: |
+          ver="${GITHUB_REF_NAME#v}"
+          awk -v v="$ver" '
+            $0 ~ ("^## \\[" v "\\]") { grab=1; next }
+            grab && /^## \[/ { exit }
+            grab { print }
+          ' CHANGELOG.md > notes.md
+          if [ ! -s notes.md ]; then
+            echo "See [CHANGELOG.md](https://github.com/oxiscope/oxiscope/blob/main/CHANGELOG.md)." > notes.md
+          fi
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "oxiscope ${GITHUB_REF_NAME#v}" --notes-file notes.md
+
+  binaries:
+    needs: github-release
+    if: github.ref_type == 'tag'
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          - runner: macos-15
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build oxiscope and oxi
+        run: cargo build --release --locked -p oxiscope
+      - name: Smoke test binaries
+        run: |
+          set -euo pipefail
+          ./target/release/oxiscope --version
+          ./target/release/oxi --version
+          ./target/release/oxi schema >/dev/null
+      - name: Package and upload
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          name="oxiscope-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            strip -Sx target/release/oxiscope target/release/oxi
+          else
+            strip target/release/oxiscope target/release/oxi
+          fi
+          mkdir "$name"
+          cp target/release/oxiscope target/release/oxi LICENSE README.md "$name/"
+          tar czf "$name.tar.gz" "$name"
+          shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
+          gh release upload "$GITHUB_REF_NAME" "$name.tar.gz" "$name.tar.gz.sha256" \
+            --repo "$GITHUB_REPOSITORY" --clobber
+
+  binaries-musl:
+    needs: github-release
+    if: github.ref_type == 'tag'
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build in Alpine
+        run: |
+          docker run --rm -v "$PWD":/src -w /src rust:alpine sh -c '
+            apk add --no-cache build-base >/dev/null &&
+            cargo build --release --locked -p oxiscope &&
+            strip target/release/oxiscope target/release/oxi'
+          sudo chown -R "$(id -u):$(id -g)" target
+      - name: Smoke test binaries on bare Alpine
+        run: |
+          set -euo pipefail
+          docker run --rm -v "$PWD":/src -w /src alpine:latest sh -c '
+            set -e
+            ./target/release/oxiscope --version
+            ./target/release/oxi --version
+            ./target/release/oxi schema >/dev/null'
+      - name: Package and upload
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          name="oxiscope-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          mkdir "$name"
+          cp target/release/oxiscope target/release/oxi LICENSE README.md "$name/"
+          tar czf "$name.tar.gz" "$name"
+          shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
+          gh release upload "$GITHUB_REF_NAME" "$name.tar.gz" "$name.tar.gz.sha256" \
+            --repo "$GITHUB_REPOSITORY" --clobber

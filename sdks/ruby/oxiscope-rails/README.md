@@ -1,8 +1,8 @@
 # oxiscope-rails
 
-Thin Rails/Ruby telemetry enricher for [Oxiscope](https://github.com/oxiscope/oxiscope).
+Thin Rails integration for [`oxiscope`](https://rubygems.org/gems/oxiscope) ([GitHub](https://github.com/oxiscope/oxiscope)).
 
-Rather than replacing your existing tracing SDK with a proprietary agent, `oxiscope-rails` plugs into **`sentry-ruby` / `sentry-rails`** or **`opentelemetry-sdk`** (~200 LOC) to emit canonical Oxiscope & OpenTelemetry attributes:
+Built on top of the framework-free `oxiscope` core gem, `oxiscope-rails` plugs into **`sentry-ruby` / `sentry-rails`** or **`opentelemetry-sdk`** to emit canonical Oxiscope & OpenTelemetry attributes:
 
 - Clean multi-frame `in_app` SQL call stacks (`code.stacktrace`, `call_stack`) stripping `vendor/` & SDK wrappers
 - Per-request object allocation deltas (`GC.stat(:total_allocated_objects)` -> `oxiscope.allocations`)

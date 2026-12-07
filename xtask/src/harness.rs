@@ -161,7 +161,7 @@ async fn exercise(
     build(
         command("cargo", root)
             .env("CARGO_TARGET_DIR", root.join("target"))
-            .args(["build", "--locked", "-p", "oxi-server"]),
+            .args(["build", "--locked", "-p", "oxiscope"]),
     )
     .await?;
     build(
@@ -255,18 +255,37 @@ async fn exercise(
         let bytes = output(&mut local.cmd("mcp"),Some(input)).await?;
         let replies = std::str::from_utf8(&bytes)?.lines().map(serde_json::from_str::<Value>).collect::<Result<Vec<_>,_>>()?;
         ensure!(replies.len()==4,"incorrect MCP response count");
+        let reply_for = |id: u64| -> Result<&Value> {
+            replies
+                .iter()
+                .find(|r| r["id"].as_u64() == Some(id))
+                .with_context(|| format!("missing MCP reply for id {id}"))
+        };
         ensure!(
-            replies[1]["result"]["tools"]
+            reply_for(2)?["result"]["tools"]
                 .as_array()
-                .is_some_and(|a| a.len() == 13
+                .is_some_and(|a| a.len() == 18
                     && a.iter().any(|t| t["name"] == "list_endpoints")
                     && a.iter().any(|t| t["name"] == "diagnose")
-                    && a.iter().any(|t| t["name"] == "query_logs")),
+                    && a.iter().any(|t| t["name"] == "query_logs")
+                    && a.iter().any(|t| t["name"] == "list_deploys")
+                    && a.iter().any(|t| t["name"] == "get_latency_trends")),
             "incorrect MCP tool list"
         );
-        let context:Value = serde_json::from_str(replies[2]["result"]["content"][0]["text"].as_str().context("missing MCP context")?)?;
-        ensure!(context["issue"]["id"]==rows[0]["id"] && context["event"]["data"]["event_id"]==rows[0]["latest_event_id"],"MCP context mismatch");
-        let queue:Value = serde_json::from_str(replies[3]["result"]["content"][0]["text"].as_str().context("missing MCP ingestion status")?)?;
+        let context:Value = serde_json::from_str(reply_for(3)?["result"]["content"][0]["text"].as_str().context("missing MCP context")?)?;
+        let context_event_id = context["event"]["data"]["event_id"]
+            .as_str()
+            .or_else(|| context["event"]["event_id"].as_str());
+        ensure!(
+            context["issue"]["id"] == rows[0]["id"]
+                && context_event_id == rows[0]["latest_event_id"].as_str(),
+            "MCP context mismatch: got issue={} event={:?}, expected issue={} event={}",
+            context["issue"]["id"],
+            context_event_id,
+            rows[0]["id"],
+            rows[0]["latest_event_id"]
+        );
+        let queue:Value = serde_json::from_str(reply_for(4)?["result"]["content"][0]["text"].as_str().context("missing MCP ingestion status")?)?;
         ensure!(queue["pending_events"] == 0 && queue["indexed_events"] == producers * 3,"MCP ingestion status mismatch");
         check(report,"mcp_reports_ingestion_progress");
         check(report,"cli_and_mcp_investigation");

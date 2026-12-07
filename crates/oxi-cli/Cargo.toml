@@ -1,18 +1,19 @@
 [package]
-name = "oxi-cli"
+name = "oxiscope-cli"
+description = "Dual-mode local and remote CLI library for Oxiscope error tracking, APM, and logs."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "../../README.md"
 
 [lib]
 name = "oxi_cli"
 path = "src/lib.rs"
-
-[[bin]]
-name = "oxi"
-path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true

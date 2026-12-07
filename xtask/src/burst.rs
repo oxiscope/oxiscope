@@ -389,7 +389,7 @@ async fn exercise(root: &Path, options: &Options, report: &mut Value) -> Result<
         Duration::from_secs(600),
         command("cargo", root)
             .env("CARGO_TARGET_DIR", root.join("target"))
-            .args(["build", "--locked", "--release", "-p", "oxi-server"])
+            .args(["build", "--locked", "--release", "-p", "oxiscope"])
             .status(),
     )
     .await

@@ -5,11 +5,11 @@ use std::{path::Path, process::Command};
 pub fn run(root: &Path) -> Result<()> {
     let packages = [
         "xtask",
-        "oxi-server",
-        "oxi-cli",
-        "oxi-ingest",
-        "oxi-catalog",
-        "oxi-mcp",
+        "oxiscope",
+        "oxiscope-cli",
+        "oxiscope-ingest",
+        "oxiscope-catalog",
+        "oxiscope-mcp",
     ];
     for task in ["fmt", "clippy", "test"] {
         let mut command = Command::new("cargo");

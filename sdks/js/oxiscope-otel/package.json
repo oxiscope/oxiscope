@@ -3,6 +3,32 @@
   "version": "0.1.0",
   "description": "Thin OpenTelemetry SpanProcessor enricher for Oxiscope (clean V8 in-app stack traces, framework categories, Next.js & GraphQL hints)",
   "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/oxiscope/oxiscope.git",
+    "directory": "sdks/js/oxiscope-otel"
+  },
+  "homepage": "https://github.com/oxiscope/oxiscope/tree/main/sdks/js/oxiscope-otel#readme",
+  "bugs": {
+    "url": "https://github.com/oxiscope/oxiscope/issues"
+  },
+  "keywords": [
+    "oxiscope",
+    "opentelemetry",
+    "otel",
+    "apm",
+    "tracing",
+    "nextjs",
+    "graphql"
+  ],
+  "files": [
+    "index.mjs",
+    "index.d.ts",
+    "README.md"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
   "type": "module",
   "main": "./index.mjs",
   "exports": {

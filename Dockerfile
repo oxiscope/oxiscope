@@ -4,14 +4,14 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY xtask ./xtask
-RUN cargo build --release --locked -p oxi-server
+RUN cargo build --release --locked -p oxiscope
 
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 oxiscope && useradd --uid 10001 --gid 10001 --no-create-home oxiscope \
     && mkdir /data && chown 10001:10001 /data
 COPY --from=build /src/target/release/oxiscope /usr/local/bin/oxiscope
-RUN ln -s /usr/local/bin/oxiscope /usr/local/bin/oxi
+COPY --from=build /src/target/release/oxi /usr/local/bin/oxi
 USER 10001:10001
 ENV OXISCOPE_DATA_DIR=/data OXISCOPE_HOST=0.0.0.0 PORT=8080
 EXPOSE 8080

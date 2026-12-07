@@ -1,14 +1,27 @@
 [package]
-name = "oxi-server"
+name = "oxiscope"
+description = "Agent-native error tracking, deep APM, and structured logs. One binary, one SQLite database."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "../../README.md"
+
+[lib]
+name = "oxi_server"
+path = "src/lib.rs"
 
 [[bin]]
 name = "oxiscope"
 path = "src/main.rs"
+
+[[bin]]
+name = "oxi"
+path = "src/bin/oxi.rs"
 
 [dependencies]
 anyhow.workspace = true

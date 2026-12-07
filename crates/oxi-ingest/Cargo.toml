@@ -1,10 +1,19 @@
 [package]
-name = "oxi-ingest"
+name = "oxiscope-ingest"
+description = "OTLP HTTP and Sentry Envelope v1 ingestion, trace normalization, and log clustering for Oxiscope."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "../../README.md"
+
+[lib]
+name = "oxi_ingest"
+path = "src/lib.rs"
 
 [dependencies]
 serde.workspace = true

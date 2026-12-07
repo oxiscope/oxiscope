@@ -21,7 +21,7 @@ jobs:
           targets: ${{ matrix.target }}
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y musl-tools
-      - run: cargo build --locked --release -p oxi-server --target ${{ matrix.target }}
+      - run: cargo build --locked --release -p oxiscope --target ${{ matrix.target }}
       - name: Package binary with license and checksum
         shell: bash
         env:

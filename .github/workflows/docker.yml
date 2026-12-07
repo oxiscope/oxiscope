@@ -1,0 +1,122 @@
+name: Docker
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+    paths-ignore: ["docs/**", "apps/**", "sdks/**"]
+  pull_request:
+    paths-ignore: ["docs/**", "apps/**", "sdks/**"]
+
+jobs:
+  image:
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Build image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: oxiscope:ci
+          cache-from: type=gha,scope=${{ matrix.arch }}
+          cache-to: type=gha,scope=${{ matrix.arch }},mode=max
+
+      - name: Smoke test container
+        run: |
+          set -euo pipefail
+          docker run -d --name oxi-smoke -p 18080:8080 oxiscope:ci
+          for i in $(seq 1 60); do
+            curl -sf http://127.0.0.1:18080/health/ready >/dev/null && break
+            sleep 0.3
+          done
+          docker exec oxi-smoke oxiscope healthcheck
+          docker exec oxi-smoke oxi --version
+          curl -sf http://127.0.0.1:18080/api/v1/capabilities | grep -q '"otlp_traces"'
+          start=$(date +%s)
+          docker stop oxi-smoke >/dev/null
+          elapsed=$(( $(date +%s) - start ))
+          code=$(docker inspect oxi-smoke --format '{{.State.ExitCode}}')
+          [ "$code" = 0 ] || { echo "FAIL graceful stop: exit code $code"; exit 1; }
+          [ "$elapsed" -lt 8 ] || { echo "FAIL graceful stop: took ${elapsed}s"; exit 1; }
+          docker rm oxi-smoke >/dev/null
+
+      - name: Log in to GHCR
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push by digest
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+        id: push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          outputs: type=image,name=ghcr.io/oxiscope/oxiscope,push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=${{ matrix.arch }}
+
+      - name: Export digest
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+        run: |
+          mkdir -p /tmp/digests
+          digest="${{ steps.push.outputs.digest }}"
+          touch "/tmp/digests/${digest#sha256:}"
+
+      - name: Upload digest
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+        uses: actions/upload-artifact@v4
+        with:
+          name: digest-${{ matrix.arch }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    needs: image
+    runs-on: ubuntu-24.04
+    permissions:
+      packages: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: /tmp/digests
+          pattern: digest-*
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Create multi-arch manifest
+        working-directory: /tmp/digests
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          set -euo pipefail
+          if [ "$REF_TYPE" = "tag" ]; then
+            TAG="${REF_NAME#v}"
+            docker buildx imagetools create -t "ghcr.io/oxiscope/oxiscope:${TAG}" -t "ghcr.io/oxiscope/oxiscope:latest" \
+              $(printf 'ghcr.io/oxiscope/oxiscope@sha256:%s ' *)
+            docker buildx imagetools inspect "ghcr.io/oxiscope/oxiscope:${TAG}"
+          else
+            docker buildx imagetools create -t "ghcr.io/oxiscope/oxiscope:latest" \
+              $(printf 'ghcr.io/oxiscope/oxiscope@sha256:%s ' *)
+            docker buildx imagetools inspect "ghcr.io/oxiscope/oxiscope:latest"
+          fi
