@@ -17,6 +17,7 @@ import {
   inferDefaultServerUrl,
   normalizeBaseUrl,
   parseConnectUrl,
+  readHostProxyConfig,
   STORAGE_TOKEN_KEY,
   STORAGE_URL_KEY,
 } from "./src/api";
@@ -33,13 +34,15 @@ import type {
   ReleaseItem,
   SqlQueryItem,
   TraceDetail,
+  TraceNodeDetail,
 } from "./src/types";
 import { ActionBtn, Badge, Card, isInAppFrameLine, PALETTE } from "./src/ui";
 
 type MainTab = "endpoints" | "n1" | "issues" | "logs" | "releases" | "monitors";
 
 function App() {
-  const serverUrl = signal(inferDefaultServerUrl());
+  const proxyCfg = readHostProxyConfig();
+  const serverUrl = signal(proxyCfg.apiBase ?? inferDefaultServerUrl());
   const apiToken = signal("");
   const authOpen = signal(false);
   const authErr = signal("");
@@ -58,6 +61,10 @@ function App() {
 
   const endpoints = signal<EndpointItem[]>([]);
   const endpointDetail = signal<EndpointDetail | null>(null);
+  const aggRange = signal<"full" | "fastest" | "slowest">("full");
+  const aggNodeId = signal<number | null>(null);
+  const aggPinnedUntil = signal<number | null>(null);
+  const traceNodeDetail = signal<TraceNodeDetail | null>(null);
   const traceDetail = signal<TraceDetail | null>(null);
   const n1Items = signal<SqlQueryItem[]>([]);
   const issues = signal<IssueItem[]>([]);
@@ -87,18 +94,25 @@ function App() {
 
   async function callApi<T>(path: string, opts?: { method?: string; body?: unknown }): Promise<T> {
     try {
-      return await apiRequest<T>(serverUrl(), apiToken(), path, opts);
+      return await apiRequest<T>(serverUrl(), apiToken(), path, {
+        ...opts,
+        proxyAuth: proxyCfg.proxyAuth,
+      });
     } catch (err) {
       if (err instanceof ApiUnauthorizedError) {
-        authErr.set("Unauthorized: check your API read token (`oxiscope config`).");
-        authOpen.set(true);
+        if (proxyCfg.proxyAuth) {
+          statusMsg.set("Unauthorized via host proxy (verify host session or server API token).");
+        } else {
+          authErr.set("Unauthorized: check your API read token (`oxiscope config`).");
+          authOpen.set(true);
+        }
       }
       throw err;
     }
   }
 
   async function loadTabData(opts?: { autoWiden?: boolean; preferNonEmptyProject?: boolean }) {
-    if (!apiToken().trim()) {
+    if (!proxyCfg.proxyAuth && !apiToken().trim()) {
       authOpen.set(true);
       return;
     }
@@ -219,15 +233,46 @@ function App() {
     }
   }
 
-  async function openEndpointDetail(txName: string) {
+  async function openEndpointDetail(
+    txName: string,
+    opts?: { range?: "full" | "fastest" | "slowest"; nodeId?: number | null; pinnedUntil?: number | null },
+  ) {
+    const range = opts?.range ?? "full";
+    const nodeId = opts?.nodeId ?? null;
     try {
       const { since, until } = timeRange();
+      const effectiveUntil = opts?.pinnedUntil ?? until;
       const env = envFilter().trim();
       const envQs = env ? `&environment=${encodeURIComponent(env)}` : "";
+      const rangeQs = `&latency_range=${range}`;
+      const nodeQs = nodeId !== null ? `&node_id=${nodeId}` : "";
       const detail = await callApi<EndpointDetail>(
-        `/api/v1/apm/endpoints/detail?project_id=${projectId()}&transaction=${encodeURIComponent(txName)}&since_ms=${since}&until_ms=${until}${envQs}`,
+        `/api/v1/apm/endpoints/detail?project_id=${projectId()}&transaction=${encodeURIComponent(txName)}&since_ms=${since}&until_ms=${effectiveUntil}${envQs}${rangeQs}${nodeQs}`,
       );
-      endpointDetail.set(detail);
+      batch(() => {
+        aggRange.set(range);
+        aggNodeId.set(nodeId);
+        aggPinnedUntil.set(detail.aggregate_trace?.pinned_until_ms ?? effectiveUntil);
+        traceNodeDetail.set(null);
+        endpointDetail.set(detail);
+      });
+    } catch (err) {
+      statusMsg.set(String(err));
+    }
+  }
+
+  async function openTraceNodeDetail(nodeId: number) {
+    const cur = endpointDetail();
+    if (!cur) return;
+    try {
+      const { since, until } = timeRange();
+      const effectiveUntil = aggPinnedUntil() ?? cur.aggregate_trace?.pinned_until_ms ?? until;
+      const env = envFilter().trim();
+      const envQs = env ? `&environment=${encodeURIComponent(env)}` : "";
+      const node = await callApi<TraceNodeDetail>(
+        `/api/v1/apm/endpoints/trace-node?project_id=${projectId()}&transaction=${encodeURIComponent(cur.transaction)}&latency_range=${aggRange()}&node_id=${nodeId}&since_ms=${since}&until_ms=${effectiveUntil}${envQs}`,
+      );
+      traceNodeDetail.set(node);
     } catch (err) {
       statusMsg.set(String(err));
     }
@@ -270,8 +315,14 @@ function App() {
     await loadTabData({ autoWiden: true, preferNonEmptyProject: true });
   }
 
-  // Bootstrap connection from URL fragment (#token=... / oxiscope://connect?...) or persisted Storage.
+  // Bootstrap connection from host proxy config, URL fragment (#token=... / oxiscope://connect?...), or persisted Storage.
   (async () => {
+    if (proxyCfg.proxyAuth) {
+      serverUrl.set(proxyCfg.apiBase ?? inferDefaultServerUrl());
+      await loadTabData({ autoWiden: true, preferNonEmptyProject: true });
+      return;
+    }
+
     const [savedUrl, savedToken] = await Promise.all([
       Storage.getItem(STORAGE_URL_KEY),
       Storage.getItem(STORAGE_TOKEN_KEY),
@@ -402,16 +453,21 @@ function App() {
               onPress={() => loadTabData({ autoWiden: false })}
               testID="refresh-btn"
             />
-            <ActionBtn
-              label="Connect"
-              small
-              onPress={() => {
-                draftUrl.set(serverUrl());
-                draftToken.set(apiToken());
-                authOpen.set(true);
-              }}
-              testID="connect-btn"
-            />
+            <If
+              when={!proxyCfg.proxyAuth}
+              else={<Badge label={proxyCfg.allowWrites ? "Host Auth" : "Host Auth · Read-Only"} tone="ok" />}
+            >
+              <ActionBtn
+                label="Connect"
+                small
+                onPress={() => {
+                  draftUrl.set(serverUrl());
+                  draftToken.set(apiToken());
+                  authOpen.set(true);
+                }}
+                testID="connect-btn"
+              />
+            </If>
           </View>
         </View>
 
@@ -482,7 +538,24 @@ function App() {
               />
               <EndpointDetailStudio
                 detail={endpointDetail}
-                onClose={() => endpointDetail.set(null)}
+                latencyRange={aggRange}
+                expandedNodeId={aggNodeId}
+                selectedTraceNode={traceNodeDetail}
+                onChangeAggregateSlice={(range, nodeId) => {
+                  const tx = endpointDetail()?.transaction;
+                  if (tx) {
+                    openEndpointDetail(tx, {
+                      range,
+                      nodeId,
+                      pinnedUntil: aggPinnedUntil(),
+                    });
+                  }
+                }}
+                onInspectTraceNode={(nodeId) => openTraceNodeDetail(nodeId)}
+                onClose={() => {
+                  endpointDetail.set(null);
+                  traceNodeDetail.set(null);
+                }}
                 onSelectTrace={(ev) => openTraceDetail(ev)}
               />
               <TraceStudio trace={traceDetail} onClose={() => traceDetail.set(null)} />
@@ -581,14 +654,16 @@ function App() {
                           </View>
                           <Text style={{ color: PALETTE.muted, fontSize: 11 }}>{`x${i().count} · ${i().culprit ?? "-"}`}</Text>
                         </View>
-                        <View style={{ flexDirection: "row", gap: 6 }}>
-                          <If when={i().status !== "resolved"}>
-                            <ActionBtn label="Resolve" small onPress={() => updateIssue(i().id, "resolved")} />
-                          </If>
-                          <If when={i().status !== "unresolved"}>
-                            <ActionBtn label="Reopen" small onPress={() => updateIssue(i().id, "unresolved")} />
-                          </If>
-                        </View>
+                        <If when={proxyCfg.allowWrites}>
+                          <View style={{ flexDirection: "row", gap: 6 }}>
+                            <If when={i().status !== "resolved"}>
+                              <ActionBtn label="Resolve" small onPress={() => updateIssue(i().id, "resolved")} />
+                            </If>
+                            <If when={i().status !== "unresolved"}>
+                              <ActionBtn label="Reopen" small onPress={() => updateIssue(i().id, "unresolved")} />
+                            </If>
+                          </View>
+                        </If>
                       </View>
                     );
                   }}

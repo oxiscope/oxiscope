@@ -151,6 +151,14 @@ async fn run_serve(global: GlobalArgs, options: ServeOptions) -> anyhow::Result<
                 max_logs_per_sec: oxi_server::ApmConfig::default().max_logs_per_sec,
                 otlp_trace_idle: Duration::from_millis(options.otlp_trace_idle_ms),
                 ui_dir: options.ui_dir.or_else(|| {
+                    if let Ok(exe) = std::env::current_exe()
+                        && let Some(parent) = exe.parent()
+                    {
+                        let sibling_ui = parent.join("ui");
+                        if sibling_ui.join("index.html").is_file() {
+                            return Some(sibling_ui);
+                        }
+                    }
                     let default_ui =
                         std::path::PathBuf::from("apps/oxiscope-app/.nsh/out/Oxiscope");
                     default_ui

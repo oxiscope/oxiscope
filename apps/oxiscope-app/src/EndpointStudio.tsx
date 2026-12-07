@@ -1,6 +1,15 @@
 import { signal, Text, View } from "nsh";
-import type { EndpointDetail, EndpointItem, HistogramBucket, SqlQueryItem, TopFunctionItem, TraceSummary } from "./types";
-import { ActionBtn, Badge, BreakdownBar, BreakdownLegend, Card, isInAppFrameLine, KpiCard, PALETTE } from "./ui";
+import type {
+  AggregateTraceNode,
+  EndpointDetail,
+  EndpointItem,
+  HistogramBucket,
+  SqlQueryItem,
+  TopFunctionItem,
+  TraceNodeDetail,
+  TraceSummary,
+} from "./types";
+import { ActionBtn, Badge, BreakdownBar, BreakdownLegend, Card, isInAppFrameLine, KpiCard, opColor, PALETTE } from "./ui";
 
 export function EndpointsTable(props: {
   items: () => EndpointItem[];
@@ -128,6 +137,11 @@ function HistogramBars(props: { buckets: () => HistogramBucket[] }) {
 
 export function EndpointDetailStudio(props: {
   detail: () => EndpointDetail | null;
+  latencyRange: () => "full" | "fastest" | "slowest";
+  expandedNodeId: () => number | null;
+  selectedTraceNode: () => TraceNodeDetail | null;
+  onChangeAggregateSlice: (range: "full" | "fastest" | "slowest", nodeId: number | null) => void;
+  onInspectTraceNode: (nodeId: number) => void;
   onClose: () => void;
   onSelectTrace: (eventId: string) => void;
 }) {
@@ -215,6 +229,168 @@ export function EndpointDetailStudio(props: {
                 </View>
               </View>
             </View>
+
+            <If when={Boolean(d().aggregate_trace)}>
+              {() => {
+                const agg = () => d().aggregate_trace!;
+                return (
+                  <View style={{ gap: 10 }}>
+                    <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+                      <View style={{ gap: 2 }}>
+                        <Text style={{ color: PALETTE.text, fontSize: 14, fontWeight: "700" }}>
+                          Aggregate Trace (Cross-Request Hot Path)
+                        </Text>
+                        <Text style={{ color: PALETTE.muted, fontSize: 11 }}>
+                          {`${agg().trace_count} sampled traces · est. ${agg().population_estimated_count} requests`}
+                        </Text>
+                      </View>
+                      <View style={{ flexDirection: "row", gap: 6, flexWrap: "wrap" }}>
+                        <ActionBtn
+                          label="Full"
+                          small
+                          active={props.latencyRange() === "full"}
+                          onPress={() => props.onChangeAggregateSlice("full", null)}
+                          testID="agg-slice-full"
+                        />
+                        <ActionBtn
+                          label="Fastest 10%"
+                          small
+                          active={props.latencyRange() === "fastest"}
+                          onPress={() => props.onChangeAggregateSlice("fastest", null)}
+                          testID="agg-slice-fastest"
+                        />
+                        <ActionBtn
+                          label="Slowest 10%"
+                          small
+                          active={props.latencyRange() === "slowest"}
+                          onPress={() => props.onChangeAggregateSlice("slowest", null)}
+                          testID="agg-slice-slowest"
+                        />
+                        <If when={props.expandedNodeId() !== null}>
+                          <ActionBtn
+                            label="Reset Subtree"
+                            small
+                            primary
+                            onPress={() => props.onChangeAggregateSlice(props.latencyRange(), null)}
+                            testID="agg-reset-subtree"
+                          />
+                        </If>
+                      </View>
+                    </View>
+
+                    <If
+                      when={(agg().nodes?.length ?? 0) > 0}
+                      else={<Text style={{ color: PALETTE.muted, fontSize: 12 }}>{agg().tree_text || "No sampled traces available in this window."}</Text>}
+                    >
+                      <View style={{ gap: 4 }}>
+                        <Each of={agg().nodes} key={(n) => `${n.node_id}:${n.depth}`}>
+                          {(nodeAcc) => {
+                            const n = (): AggregateTraceNode => nodeAcc();
+                            const indent = Math.min(4, n().depth) * 14;
+                            const pctBar = `${Number(Math.max(2, Math.min(100, n().pct_of_trace)).toFixed(1))}%` as `${number}%`;
+                            const isSel = () => props.selectedTraceNode()?.node_id === n().node_id;
+                            return (
+                              <View
+                                testID={`agg-node-${n().node_id}`}
+                                class="cursor-pointer"
+                                hoverStyle={{ borderColor: PALETTE.accent }}
+                                onPress={() => props.onInspectTraceNode(n().node_id)}
+                                style={{
+                                  flexDirection: "row",
+                                  alignItems: "center",
+                                  justifyContent: "space-between",
+                                  gap: 10,
+                                  paddingVertical: 6,
+                                  paddingHorizontal: 8,
+                                  borderRadius: 6,
+                                  backgroundColor: isSel() ? "rgba(91,140,255,0.14)" : PALETTE.surface2,
+                                  borderColor: isSel() ? PALETTE.accent : PALETTE.border,
+                                  borderWidth: 1,
+                                }}
+                              >
+                                <View style={{ flex: 2, minWidth: 220, paddingLeft: indent, gap: 2 }}>
+                                  <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                                    <Badge label={`#${n().node_id} ${n().category}`} tone={n().is_n_plus_one ? "warn" : "accent"} />
+                                    <If when={n().avg_reps > 1.05}>
+                                      <Badge label={`×${n().avg_reps}`} tone={n().is_n_plus_one ? "warn" : "muted"} />
+                                    </If>
+                                    <If when={n().is_n_plus_one}>
+                                      <Badge label="N+1" tone="warn" />
+                                    </If>
+                                  </View>
+                                  <Text style={{ color: PALETTE.text, fontSize: 12, numberOfLines: 1 }}>{n().label}</Text>
+                                </View>
+                                <View style={{ flex: 1, minWidth: 110, height: 10, borderRadius: 4, backgroundColor: PALETTE.bg, overflow: "hidden" }}>
+                                  <View style={{ width: pctBar, height: 10, backgroundColor: opColor(n().op) }} />
+                                </View>
+                                <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                                  <View style={{ alignItems: "flex-end", minWidth: 120 }}>
+                                    <Text style={{ color: PALETTE.text, fontSize: 12, fontWeight: "600" }}>{`${n().avg_duration_ms} ms (${n().pct_of_trace}%)`}</Text>
+                                    <Text style={{ color: PALETTE.muted, fontSize: 10 }}>{`self ${n().avg_self_ms}ms · ${n().occurrence_pct}% occ`}</Text>
+                                  </View>
+                                  <If when={n().has_children}>
+                                    <ActionBtn
+                                      label="Subtree"
+                                      small
+                                      onPress={() => props.onChangeAggregateSlice(props.latencyRange(), n().node_id)}
+                                      testID={`agg-subtree-${n().node_id}`}
+                                    />
+                                  </If>
+                                </View>
+                              </View>
+                            );
+                          }}
+                        </Each>
+                      </View>
+                    </If>
+
+                    <If when={props.selectedTraceNode() !== null}>
+                      {() => {
+                        const nd = () => props.selectedTraceNode()!;
+                        return (
+                          <View
+                            testID="agg-node-inspector"
+                            style={{
+                              padding: 12,
+                              borderRadius: 8,
+                              backgroundColor: PALETTE.bg,
+                              borderColor: PALETTE.accent,
+                              borderWidth: 1,
+                              gap: 6,
+                            }}
+                          >
+                            <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+                              <Text style={{ color: PALETTE.accent, fontSize: 12, fontWeight: "700" }}>
+                                {`Node #${nd().node_id} · ${nd().op} (${nd().occurrence_count}/${nd().trace_count} traces · ${nd().occurrence_pct}%)`}
+                              </Text>
+                              <Text style={{ color: PALETTE.muted, fontSize: 11 }}>
+                                {`when present ${nd().avg_when_present_ms}ms · max ${nd().max_reps}x · ${nd().avg_allocations} allocs`}
+                              </Text>
+                            </View>
+                            <Text style={{ color: "#dbeafe", fontSize: 12 }}>{nd().description || nd().label}</Text>
+                            <If when={(nd().call_stack?.length ?? 0) > 0}>
+                              <View style={{ gap: 2, paddingTop: 4 }}>
+                                <Text style={{ color: PALETTE.ok, fontSize: 11, fontWeight: "700" }}>Call Stack</Text>
+                                <Each of={nd().call_stack} key={(frame) => frame}>
+                                  {(frame, fi) => {
+                                    const inApp = isInAppFrameLine(frame());
+                                    return (
+                                      <Text style={{ color: inApp ? "#f8fafc" : PALETTE.muted, fontSize: 11 }}>
+                                        {`#${fi() + 1}  ${frame()}`}
+                                      </Text>
+                                    );
+                                  }}
+                                </Each>
+                              </View>
+                            </If>
+                          </View>
+                        );
+                      }}
+                    </If>
+                  </View>
+                );
+              }}
+            </If>
 
             <If when={(d().top_functions?.length ?? 0) > 0}>
               <View style={{ gap: 8 }}>

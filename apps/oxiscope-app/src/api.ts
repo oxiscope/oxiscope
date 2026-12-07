@@ -1,7 +1,40 @@
-import { platform, UrlScheme } from "nsh";
+import { host, platform, UrlScheme } from "nsh";
 
 export const STORAGE_URL_KEY = "oxiscope_server_url";
 export const STORAGE_TOKEN_KEY = "oxiscope_api_token";
+
+export interface ProxyHostConfig {
+  proxyAuth: boolean;
+  allowWrites: boolean;
+  apiBase?: string;
+}
+
+export function readHostProxyConfig(): ProxyHostConfig {
+  const params = host.params as Record<string, unknown> | undefined;
+  const proxyAuth = params?.proxyAuth === true;
+  const allowWrites = params?.allowWrites !== false;
+  let apiBase: string | undefined;
+  const rawBase = typeof params?.apiBase === "string" ? params.apiBase.trim() : "";
+  if (rawBase) {
+    if (rawBase.startsWith("http://") || rawBase.startsWith("https://")) {
+      apiBase = normalizeBaseUrl(rawBase);
+    } else if (platform.os === "web") {
+      try {
+        const cur = UrlScheme.url();
+        if (cur) {
+          const origin = new URL(cur).origin;
+          const prefix = rawBase.startsWith("/") ? rawBase : `/${rawBase}`;
+          apiBase = normalizeBaseUrl(`${origin}${prefix}`);
+        }
+      } catch {
+        // Ignore malformed host URL; inferDefaultServerUrl() fallback applies.
+      }
+    }
+  } else if (proxyAuth) {
+    apiBase = inferDefaultServerUrl();
+  }
+  return { proxyAuth, allowWrites, apiBase };
+}
 
 export function inferDefaultServerUrl(): string {
   if (platform.os === "web") {
@@ -92,13 +125,14 @@ export async function apiRequest<T>(
   baseUrl: string,
   token: string,
   path: string,
-  opts: { method?: string; body?: unknown } = {},
+  opts: { method?: string; body?: unknown; proxyAuth?: boolean } = {},
 ): Promise<T> {
   const base = normalizeBaseUrl(baseUrl);
   if (!base) throw new Error("Server URL is required");
-  const headers: Record<string, string> = {
-    Authorization: `Bearer ${token}`,
-  };
+  const headers: Record<string, string> = {};
+  if (!opts.proxyAuth && token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
   let bodyStr: string | undefined;
   if (opts.body !== undefined) {
     headers["Content-Type"] = "application/json";

@@ -1184,6 +1184,24 @@ async fn tunnel_otlp_sessions_check_ins_regression_and_webhook_alerts() {
     )
     .unwrap();
     assert!(ui_html.contains("OTel + Sentry APM"));
+    assert!(ui_html.contains("Embedded Fallback UI"));
+    assert!(ui_html.contains("nsh-params"));
+
+    let caps_res = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/capabilities")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(caps_res.status(), StatusCode::OK);
+    let caps: Value =
+        serde_json::from_slice(&to_bytes(caps_res.into_body(), 16384).await.unwrap()).unwrap();
+    assert_eq!(caps["ui_mode"], "embedded");
+    assert_eq!(caps["ui_info"]["mode"], "embedded");
+    assert_eq!(caps["ui_version"], env!("CARGO_PKG_VERSION"));
 
     // Sentry v11 SpanStreaming v2 (`"type": "span"`) envelope via project endpoint
     let span_v2_env = format!(
@@ -1655,7 +1673,9 @@ async fn ui_dir_serves_nsh_bundle_rejects_traversal_and_enables_api_cors() {
     let db_dir = tempfile::tempdir().unwrap();
     let ui_dir = tempfile::tempdir().unwrap();
     std::fs::write(ui_dir.path().join("index.html"), "<html>NSH Studio</html>").unwrap();
+    std::fs::write(ui_dir.path().join("version.json"), r#"{"version":"0.4.1"}"#).unwrap();
     std::fs::write(ui_dir.path().join("nsh.abc.wasm"), b"\0asm\x01\0\0\0").unwrap();
+    std::fs::write(ui_dir.path().join("nsh.abc.wasm.br"), b"brwasm").unwrap();
 
     let store = Store::open(db_dir.path()).unwrap();
     let apm_cfg = oxi_server::ApmConfig {
@@ -1665,6 +1685,23 @@ async fn ui_dir_serves_nsh_bundle_rejects_traversal_and_enables_api_cors() {
     let app = oxi_server::router(
         oxi_server::App::with_configs(store, oxi_server::IngestConfig::default(), apm_cfg).unwrap(),
     );
+
+    let caps = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/capabilities")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(caps.status(), StatusCode::OK);
+    let caps_json: Value =
+        serde_json::from_slice(&to_bytes(caps.into_body(), 16384).await.unwrap()).unwrap();
+    assert_eq!(caps_json["ui_mode"], "bundle");
+    assert_eq!(caps_json["ui_version"], "0.4.1");
+    assert_eq!(caps_json["ui_info"]["mode"], "bundle");
+    assert_eq!(caps_json["ui_info"]["version"], "0.4.1");
 
     let idx = app
         .clone()
@@ -1687,6 +1724,23 @@ async fn ui_dir_serves_nsh_bundle_rejects_traversal_and_enables_api_cors() {
         .unwrap();
     assert_eq!(wasm.status(), StatusCode::OK);
     assert_eq!(wasm.headers()["content-type"], "application/wasm");
+    assert!(wasm.headers().get("content-encoding").is_none());
+
+    let wasm_br = app
+        .clone()
+        .oneshot(
+            Request::get("/ui/nsh.abc.wasm")
+                .header("accept-encoding", "gzip, br")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wasm_br.status(), StatusCode::OK);
+    assert_eq!(wasm_br.headers()["content-type"], "application/wasm");
+    assert_eq!(wasm_br.headers()["content-encoding"], "br");
+    let wasm_br_body = to_bytes(wasm_br.into_body(), 1024).await.unwrap();
+    assert_eq!(&wasm_br_body[..], b"brwasm");
 
     let trav = app
         .clone()

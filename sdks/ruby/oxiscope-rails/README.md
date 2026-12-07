@@ -70,6 +70,23 @@ end
 
 When enabled in `config/initializers/*` or via `OXISCOPE_CAPTURE_MIDDLEWARE=true`, the Railtie subscribes to `process_middleware.action_dispatch` before `:build_middleware_stack` so `ActionDispatch::MiddlewareStack` instruments middleware layers automatically. Unsampled requests short-circuit with zero span allocation, and threshold-filtered events are dropped before adding spans to the transaction recorder.
 
+## Mountable Dashboard (`Oxiscope::Web` / `Oxiscope::Rails::Web`)
+
+Mount the Oxiscope Studio dashboard inside your Rails router behind your existing admin authentication (`Devise`, `warden`, `HTTP Basic`, etc.) so your Oxiscope server never needs public exposure or per-browser `api_token` prompts:
+
+```ruby
+# Environment:
+#   OXISCOPE_URL=http://oxiscope.internal:8080   # or inferred from OXISCOPE_DSN
+#   OXISCOPE_API_TOKEN=<api_token>               # stays server-side only
+
+# config/routes.rb
+authenticate :user, ->(u) { u.admin? } do
+  mount Oxiscope::Web => "/oxiscope"
+end
+```
+
+Reads only (`GET /api/v1/*`, `/ui/`, `/ui/*`) are proxied by default with `ingest_key` redacted and `/mcp` / ingest endpoints blocked. To allow issue status mutations (`Resolve` / `Ignore` / `Reopen`), pass `Oxiscope::Web.new(allow_writes: true)` or set `OXISCOPE_WEB_ALLOW_WRITES=true`.
+
 ## Disabling & overhead guard
 
 Set `OXISCOPE_ENABLED=false` (or `Oxiscope.configure { |c| c.enabled = false }`) to skip middleware/subscriber installation completely. SQL call-stack capture only walks `caller_locations` when an active sampled `Sentry` transaction contains a matching SQL span, and `OXISCOPE_SQL_STACKTRACE_THRESHOLD_MS` sets the minimum query duration in milliseconds (default `0.0`).

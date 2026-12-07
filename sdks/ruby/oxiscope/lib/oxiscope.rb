@@ -10,6 +10,7 @@ end
 
 module Oxiscope
   autoload :SentrySplitTransport, "oxiscope/sentry_split_transport"
+  autoload :Web, "oxiscope/web"
 
   unless const_defined?(:NativeAllocations, false)
     module NativeAllocations
@@ -50,7 +51,10 @@ module Oxiscope
                   :dsn,
                   :upstream_traces_sample_rate,
                   :mirror_errors,
-                  :native_allocations
+                  :native_allocations,
+                  :url,
+                  :api_token,
+                  :web_allow_writes
 
     def initialize
       @enabled = env_bool("OXISCOPE_ENABLED", default: true)
@@ -85,9 +89,34 @@ module Oxiscope
 
       @mirror_errors = env_bool("OXISCOPE_MIRROR_ERRORS", default: false)
       @native_allocations = env_bool("OXISCOPE_NATIVE_ALLOCATIONS", default: true)
+
+      raw_url = ENV["OXISCOPE_URL"].to_s.strip
+      @url = if !raw_url.empty?
+               raw_url.sub(%r{/+\z}, "")
+             else
+               infer_origin_from_dsn(@dsn)
+             end
+
+      raw_token = ENV["OXISCOPE_API_TOKEN"].to_s.strip
+      @api_token = raw_token.empty? ? nil : raw_token
+      @web_allow_writes = env_bool("OXISCOPE_WEB_ALLOW_WRITES", default: false)
     end
 
     private
+
+    def infer_origin_from_dsn(dsn)
+      return nil if dsn.nil? || dsn.empty?
+
+      require "uri"
+      uri = URI.parse(dsn)
+      return nil unless %w[http https].include?(uri.scheme) && uri.host && !uri.host.empty?
+
+      default_port = (uri.scheme == "http" && uri.port == 80) || (uri.scheme == "https" && uri.port == 443)
+      port_part = (uri.port && !default_port) ? ":#{uri.port}" : ""
+      "#{uri.scheme}://#{uri.host}#{port_part}"
+    rescue URI::InvalidURIError
+      nil
+    end
 
     def env_bool(key, default:)
       raw = ENV[key].to_s.strip.downcase

@@ -55,7 +55,7 @@
 </head>
 <body>
 <header>
-  <div class="brand">Oxiscope <span class="badge">Apache-2.0</span> <span class="badge">OTel + Sentry APM</span></div>
+  <div class="brand">Oxiscope <span class="badge">Apache-2.0</span> <span class="badge">OTel + Sentry APM</span> <span id="uiModeBadge" class="badge n1">Embedded Fallback UI</span></div>
   <div class="controls">
     <select id="projectSel"></select>
     <select id="windowSel">
@@ -85,6 +85,10 @@
   <button data-tab="monitors">Cron Monitors</button>
 </nav>
 <main>
+  <div id="fallbackNotice" class="card" style="padding:10px 14px;border-color:rgba(255,176,32,.35)">
+    <strong>Embedded Fallback UI</strong> — <span class="muted">You are viewing the single-page fallback UI compiled into the binary (without interactive Aggregate Trace drill-down or Stack Flamegraph). For the full <strong>Oxiscope Studio</strong> UI, run the official container image (<code>ghcr.io/oxiscope/oxiscope</code>), unpack a GitHub Release archive with its <code>ui/</code> folder, or pass <code>--ui-dir</code> / <code>OXISCOPE_UI_DIR</code>.</span>
+  </div>
+
   <div id="authGate" class="card hidden">
     <h3>API Read Token Required</h3>
     <p class="muted">Run <code>oxiscope config</code> on your server and paste <code>api_token</code> here (stored only in this browser tab's sessionStorage).</p>
@@ -198,16 +202,41 @@
 </main>
 <script>
 const $ = id => document.getElementById(id);
-let token = sessionStorage.getItem('oxiscope_api_token') || '';
+const hostCfg = (() => {
+  try {
+    const el = document.getElementById('nsh-params');
+    return el ? JSON.parse(el.textContent || '{}') : {};
+  } catch {
+    return {};
+  }
+})();
+const apiBase = String(hostCfg.apiBase || '').replace(/\/+$/, '');
+const proxyAuth = hostCfg.proxyAuth === true;
+const allowWrites = hostCfg.allowWrites !== false;
+let token = proxyAuth ? '' : (sessionStorage.getItem('oxiscope_api_token') || '');
 let currentTab = 'endpoints';
+
+if (proxyAuth) {
+  $('tokenBtn').classList.add('hidden');
+  $('authGate').classList.add('hidden');
+  const brand = document.querySelector('.brand');
+  if (brand) {
+    const badge = document.createElement('span');
+    badge.className = 'badge ok';
+    badge.textContent = allowWrites ? 'Host Auth' : 'Host Auth · Read-Only';
+    brand.appendChild(badge);
+  }
+}
 
 function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
 async function api(path, opts = {}) {
-  const res = await fetch(path, { ...opts, headers: { 'Authorization': 'Bearer ' + token, ...(opts.headers || {}) } });
+  const headers = { ...(opts.headers || {}) };
+  if (!proxyAuth) headers['Authorization'] = 'Bearer ' + token;
+  const res = await fetch(apiBase + path, { ...opts, headers });
   if (res.status === 401) {
-    $('authGate').classList.remove('hidden');
+    if (!proxyAuth) $('authGate').classList.remove('hidden');
     throw new Error('Unauthorized');
   }
   if (!res.ok) throw new Error(await res.text());
@@ -312,6 +341,7 @@ async function loadEndpointDetail(txName) {
         <td><div class="mono">${esc(s.sample_sql)}</div>${s.source_location ? `<div class="muted mono">${esc(s.source_location)}</div>` : ''}</td>
       </tr>`).join('') || '<tr><td colspan="4" class="muted">No SQL spans recorded.</td></tr>'}
     </tbody></table>
+    ${d.aggregate_trace && d.aggregate_trace.tree_text ? `<h4>Aggregate Trace</h4><pre>${esc(d.aggregate_trace.tree_text)}</pre>` : ''}
   </div>`;
   el.querySelectorAll('tr[data-ev]').forEach(tr => tr.onclick = () => loadTrace(tr.dataset.ev));
 }
@@ -382,9 +412,9 @@ async function loadIssues() {
     <td>${i.count}</td>
     <td class="muted">${new Date(i.last_seen).toISOString()}</td>
     <td onclick="event.stopPropagation()">
-      ${i.status!=='resolved'?`<button class="sm" onclick="setIssueStatus('${esc(i.id)}','resolved')">Resolve</button>`:''}
-      ${i.status!=='ignored'?`<button class="sm" onclick="setIssueStatus('${esc(i.id)}','ignored')">Ignore</button>`:''}
-      ${i.status!=='unresolved'?`<button class="sm" onclick="setIssueStatus('${esc(i.id)}','unresolved')">Reopen</button>`:''}
+      ${allowWrites && i.status!=='resolved'?`<button class="sm" onclick="setIssueStatus('${esc(i.id)}','resolved')">Resolve</button>`:''}
+      ${allowWrites && i.status!=='ignored'?`<button class="sm" onclick="setIssueStatus('${esc(i.id)}','ignored')">Ignore</button>`:''}
+      ${allowWrites && i.status!=='unresolved'?`<button class="sm" onclick="setIssueStatus('${esc(i.id)}','unresolved')">Reopen</button>`:''}
     </td>
   </tr>`).join('') || '<tr><td colspan="6" class="muted">No matching issues recorded.</td></tr>';
   document.querySelectorAll('#issuesBody tr.click').forEach(tr => tr.onclick = async () => {
@@ -466,7 +496,7 @@ async function loadLogs() {
   });
 }
 async function refresh() {
-  if (!token) { $('authGate').classList.remove('hidden'); return; }
+  if (!proxyAuth && !token) { $('authGate').classList.remove('hidden'); return; }
   $('authGate').classList.add('hidden');
   await loadProjects();
   if (currentTab === 'endpoints') await loadEndpoints();

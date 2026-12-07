@@ -67,3 +67,22 @@ export function createSentrySplitTransport(options: SentrySplitTransportOptions)
   send(envelope: unknown): Promise<unknown>;
   flush(timeout?: number): Promise<boolean>;
 };
+
+export interface OxiscopeWebOptions {
+  url?: string;
+  apiToken?: string;
+  basePath?: string;
+  allowWrites?: boolean;
+  timeoutMs?: number;
+  allowUnmountedInProduction?: boolean;
+  authorize?: (request: Request) => boolean | Promise<boolean>;
+  fetchImpl?: typeof globalThis.fetch;
+}
+
+export function createOxiscopeFetchHandler(
+  options?: OxiscopeWebOptions
+): (request: Request) => Promise<Response>;
+
+export function createOxiscopeWebHandler(
+  options?: OxiscopeWebOptions
+): (req: unknown, res: unknown) => Promise<void>;

@@ -9,6 +9,7 @@ module Oxiscope
     RackMiddleware = ::Oxiscope::RackMiddleware
     SidekiqMiddleware = ::Oxiscope::SidekiqMiddleware
     OtelSpanProcessor = ::Oxiscope::OtelSpanProcessor
+    Web = ::Oxiscope::Web
 
     class NotificationSubscriber
       STACK_KEY = :oxiscope_rails_notif_stack
@@ -69,12 +70,14 @@ module Oxiscope
                   else
                     @handler.call(args, self_allocs)
                   end
+        a2 = a1 ? ::Oxiscope.current_thread_allocations : nil
+        handler_allocs = (a1 && a2) ? [a2 - a1, 0].max : 0
 
         if stack && (parent = stack.last)
           if emitted && total_allocs
-            parent[:child_allocs] += total_allocs
+            parent[:child_allocs] += total_allocs + handler_allocs
           else
-            parent[:child_allocs] += frame[:child_allocs]
+            parent[:child_allocs] += frame[:child_allocs] + handler_allocs
           end
         end
       end

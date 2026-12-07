@@ -7,3 +7,4 @@ oxiscope-data
 *.sqlite*
 tests
 docs
+apps/oxiscope-app/.nsh

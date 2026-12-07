@@ -373,4 +373,186 @@ class OxiscopeTest < Minitest::Test
   ensure
     saved&.each { |k, v| ENV[k] = v }
   end
+
+  def with_mock_http_server
+    require "socket"
+    require "stringio"
+    server = TCPServer.new("127.0.0.1", 0)
+    port = server.addr[1]
+    requests = []
+    mutex = Mutex.new
+    running = true
+    slow_delay = 0.0
+
+    thread = Thread.new do
+      while running
+        begin
+          sock = server.accept_nonblock
+        rescue IO::WaitReadable, Errno::EAGAIN
+          break unless running
+
+          begin
+            IO.select([server], nil, nil, 0.02)
+          rescue IOError, Errno::EBADF
+            break
+          end
+          next
+        rescue IOError, Errno::EBADF
+          break
+        end
+
+        begin
+          request_line = sock.gets("\r\n")
+          next unless request_line
+
+          method, target, = request_line.split(" ", 3)
+          headers = {}
+          while (line = sock.gets("\r\n")) && line != "\r\n"
+            k, v = line.split(":", 2)
+            headers[k.strip.downcase] = v.to_s.strip if k
+          end
+          len = headers["content-length"].to_i
+          body = len > 0 ? sock.read(len) : ""
+          mutex.synchronize { requests << { method: method, path: target, headers: headers, body: body } }
+
+          sleep(slow_delay) if slow_delay > 0
+
+          status, ctype, resp_body = yield(method, target, headers, body)
+          reason = status == 200 ? "OK" : (status == 401 ? "Unauthorized" : "Not Found")
+          sock.write("HTTP/1.1 #{status} #{reason}\r\nContent-Type: #{ctype}\r\nContent-Length: #{resp_body.bytesize}\r\nConnection: close\r\n\r\n#{resp_body}")
+        ensure
+          sock.close unless sock.closed?
+        end
+      end
+    end
+
+    yield_api = Struct.new(:url, :requests, :set_delay).new(
+      "http://127.0.0.1:#{port}",
+      requests,
+      ->(d) { slow_delay = d }
+    )
+    [yield_api, -> { running = false; server.close rescue nil; thread.join(1) }]
+  end
+
+  def test_web_rack_dashboard_proxy_prefix_redaction_csrf_and_fail_closed
+    require "stringio"
+    srv, stop = with_mock_http_server do |method, target, headers, body|
+      if target == "/ui/"
+        [200, "text/html; charset=utf-8", %(<!doctype html><html><head><link rel="manifest" href="/ui/manifest.webmanifest"><script id="nsh-app">{"wasm":"/ui/nsh.wasm","base":"/ui/"}</script></head><body>OK</body></html>)]
+      elsif target == "/ui/nsh.wasm"
+        [200, "application/wasm", "\0asm"]
+      elsif target.start_with?("/api/v1/projects")
+        if headers["authorization"] == "Bearer secret-tok"
+          [200, "application/json", '{"items":[{"id":1,"slug":"default","name":"Default","ingest_key":"super-secret-ingest"}]}']
+        else
+          [401, "application/json", '{"error":"unauthorized"}']
+        end
+      elsif method == "PATCH" && target == "/api/v1/issues/iss_1"
+        [200, "application/json", body]
+      else
+        [404, "application/json", '{"error":"not found"}']
+      end
+    end
+
+    web_ro = Oxiscope::Web.new(url: srv.url, api_token: "secret-tok")
+
+    # 1. Production guard refuses unmounted `/` without explicit opt-in
+    prev_rack_env = ENV["RACK_ENV"]
+    ENV["RACK_ENV"] = "production"
+    status, = web_ro.call("REQUEST_METHOD" => "GET", "SCRIPT_NAME" => "", "PATH_INFO" => "/")
+    assert_equal 403, status
+    ENV["RACK_ENV"] = prev_rack_env
+
+    # 2. Mounted index rewrites `/ui/` and injects safe `#nsh-params`
+    st, hdrs, body = web_ro.call("REQUEST_METHOD" => "GET", "SCRIPT_NAME" => "/oxiscope", "PATH_INFO" => "/")
+    assert_equal 200, st
+    html = body.join
+    assert_includes html, 'href="/oxiscope/ui/manifest.webmanifest"'
+    assert_includes html, '"base":"/oxiscope/ui/"'
+    assert_includes html, '<script type="application/json" id="nsh-params">{"apiBase":"/oxiscope","proxyAuth":true,"allowWrites":false}</script>'
+    assert_equal "no-store", hdrs["cache-control"]
+    assert_equal "SAMEORIGIN", hdrs["x-frame-options"]
+
+    # 3. Asset proxy + traversal block
+    st_wasm, wasm_hdrs, wasm_body = web_ro.call("REQUEST_METHOD" => "GET", "SCRIPT_NAME" => "/oxiscope", "PATH_INFO" => "/ui/nsh.wasm")
+    assert_equal 200, st_wasm
+    assert_equal "application/wasm", wasm_hdrs["content-type"]
+    assert_equal "\0asm", wasm_body.join
+
+    st_trav, = web_ro.call("REQUEST_METHOD" => "GET", "SCRIPT_NAME" => "/oxiscope", "PATH_INFO" => "/ui/..%2fsecret")
+    assert_equal 400, st_trav
+
+    # 4. Read-only API allow-list attaches bearer token server-side & strips ingest_key
+    st_proj, _, proj_body = web_ro.call("REQUEST_METHOD" => "GET", "SCRIPT_NAME" => "/oxiscope", "PATH_INFO" => "/api/v1/projects")
+    assert_equal 200, st_proj
+    refute_includes proj_body.join, "super-secret-ingest"
+
+    # 5. Disallowed /mcp, ingest routes, and non-enabled writes
+    %w[/mcp /v1/traces /api/1/envelope/ /api/v1/unknown].each do |blocked|
+      st_blk, = web_ro.call("REQUEST_METHOD" => "GET", "SCRIPT_NAME" => "/oxiscope", "PATH_INFO" => blocked)
+      assert_equal 404, st_blk
+    end
+    st_post_proj, = web_ro.call("REQUEST_METHOD" => "POST", "SCRIPT_NAME" => "/oxiscope", "PATH_INFO" => "/api/v1/projects")
+    assert_equal 404, st_post_proj
+
+    st_write_denied, = web_ro.call(
+      "REQUEST_METHOD" => "PATCH",
+      "SCRIPT_NAME" => "/oxiscope",
+      "PATH_INFO" => "/api/v1/issues/iss_1",
+      "CONTENT_TYPE" => "application/json",
+      "rack.input" => StringIO.new('{"status":"resolved"}')
+    )
+    assert_equal 403, st_write_denied
+
+    # 6. allow_writes checks Origin/Sec-Fetch-Site/JSON and forwards when valid
+    web_rw = Oxiscope::Web.new(url: srv.url, api_token: "secret-tok", allow_writes: true)
+    st_csrf, = web_rw.call(
+      "REQUEST_METHOD" => "PATCH",
+      "SCRIPT_NAME" => "/oxiscope",
+      "PATH_INFO" => "/api/v1/issues/iss_1",
+      "CONTENT_TYPE" => "application/json",
+      "HTTP_ORIGIN" => "https://evil.example",
+      "HTTP_HOST" => "app.example.com",
+      "rack.input" => StringIO.new('{"status":"resolved"}')
+    )
+    assert_equal 403, st_csrf
+
+    st_ok_rw, _, ok_rw_body = web_rw.call(
+      "REQUEST_METHOD" => "PATCH",
+      "SCRIPT_NAME" => "/oxiscope",
+      "PATH_INFO" => "/api/v1/issues/iss_1",
+      "CONTENT_TYPE" => "application/json",
+      "HTTP_SEC_FETCH_SITE" => "same-origin",
+      "HTTP_ORIGIN" => "https://app.example.com",
+      "HTTP_HOST" => "app.example.com",
+      "rack.input" => StringIO.new('{"status":"resolved"}')
+    )
+    assert_equal 200, st_ok_rw
+    assert_includes ok_rw_body.join, "resolved"
+
+    # 7. Unreachable / timed-out upstream fails gracefully with 503 without leaking token
+    web_down = Oxiscope::Web.new(url: "http://127.0.0.1:1", api_token: "secret-tok", open_timeout: 0.2, read_timeout: 0.2)
+    st_down_html, _, down_html = web_down.call("REQUEST_METHOD" => "GET", "SCRIPT_NAME" => "/oxiscope", "PATH_INFO" => "/")
+    assert_equal 503, st_down_html
+    refute_includes down_html.join, "secret-tok"
+    st_down_api, _, down_api = web_down.call("REQUEST_METHOD" => "GET", "SCRIPT_NAME" => "/oxiscope", "PATH_INFO" => "/api/v1/projects")
+    assert_equal 503, st_down_api
+    assert_includes down_api.join, "upstream_unavailable"
+  ensure
+    ENV["RACK_ENV"] = prev_rack_env if defined?(prev_rack_env)
+    stop&.call
+  end
+
+  def test_config_derives_url_from_dsn_when_oxiscope_url_unset
+    saved_url = ENV["OXISCOPE_URL"]
+    saved_dsn = ENV["OXISCOPE_DSN"]
+    ENV.delete("OXISCOPE_URL")
+    ENV["OXISCOPE_DSN"] = "http://ingestkey@oxiscope.internal:8080/1"
+    Oxiscope.reset!
+    assert_equal "http://oxiscope.internal:8080", Oxiscope.config.url
+  ensure
+    saved_url ? ENV["OXISCOPE_URL"] = saved_url : ENV.delete("OXISCOPE_URL")
+    saved_dsn ? ENV["OXISCOPE_DSN"] = saved_dsn : ENV.delete("OXISCOPE_DSN")
+    Oxiscope.reset!
+  end
 end

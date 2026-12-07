@@ -49,3 +49,27 @@ Failures reaching Oxiscope are counted in `Oxiscope::SentrySplitTransport.stats`
 ## Disabling via configuration
 
 Set `OXISCOPE_ENABLED=false` (or `0`/`no`/`off`) in the environment or `Oxiscope.configure { |c| c.enabled = false }` to make all middlewares, stack capture, and span processors inert. Unsampled requests short-circuit before walking `caller_locations`.
+
+## Mountable Dashboard Proxy (`Oxiscope::Web`)
+
+Keep the Oxiscope server private inside your cluster and mount `Oxiscope::Web` behind your host application's authentication:
+
+```ruby
+# Environment:
+#   OXISCOPE_URL=http://oxiscope.internal:8080   # optional if OXISCOPE_DSN is set
+#   OXISCOPE_API_TOKEN=<api_token>               # from `oxiscope config`
+
+# Rack (config.ru)
+map "/oxiscope" do
+  use MyAdminAuthMiddleware
+  run Oxiscope::Web
+end
+
+# Sinatra / Hanami
+map "/oxiscope" do
+  use AdminAuth
+  run Oxiscope::Web.new
+end
+```
+
+By default, `Oxiscope::Web` exposes **only** read-only `GET /api/v1/*` routes and strips `ingest_key` from project responses. Issue status writes (`Resolve` / `Ignore` / `Reopen`) remain disabled unless `allow_writes: true` (or `OXISCOPE_WEB_ALLOW_WRITES=true`) is explicitly enabled, and it refuses to run unmounted at `/` in production.

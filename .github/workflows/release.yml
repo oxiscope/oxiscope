@@ -28,10 +28,12 @@ jobs:
           gem_core=$(grep -m1 'VERSION = ' sdks/ruby/oxiscope/lib/oxiscope/version.rb | cut -d'"' -f2)
           gem_rails=$(grep -m1 'VERSION = ' sdks/ruby/oxiscope-rails/lib/oxiscope/rails/version.rb | cut -d'"' -f2)
           npm_ver=$(node -p 'require("./sdks/js/oxiscope-otel/package.json").version')
+          ui_ver=$(node -p 'require("./apps/oxiscope-app/nsh.json").version')
           test "$tag" = "$crate" || { echo "::error::tag $tag != Cargo.toml $crate"; exit 1; }
           test "$tag" = "$gem_core" || { echo "::error::tag $tag != oxiscope gem $gem_core"; exit 1; }
           test "$tag" = "$gem_rails" || { echo "::error::tag $tag != oxiscope-rails gem $gem_rails"; exit 1; }
           test "$tag" = "$npm_ver" || { echo "::error::tag $tag != @oxiscope/otel $npm_ver"; exit 1; }
+          test "$tag" = "$ui_ver" || { echo "::error::tag $tag != apps/oxiscope-app/nsh.json $ui_ver"; exit 1; }
       - name: Run Rust workspace tests
         run: cargo test --locked --workspace
       - name: Run @oxiscope/otel tests
@@ -145,8 +147,36 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "oxiscope ${GITHUB_REF_NAME#v}" --notes-file notes.md
 
+  ui-bundle:
+    needs: test
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Oxiscope Studio web bundle
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://github.com/longbridge/nsh/releases/download/v0.8.0/nsh-linux-x86_64.tar.gz" -o /tmp/nsh.tar.gz
+          echo "fe6790b05448eae72c31638d998022c11053e5eeca8d01f3a846088e8d266f8c  /tmp/nsh.tar.gz" | sha256sum -c -
+          mkdir -p /opt/nsh
+          tar -xzf /tmp/nsh.tar.gz --strip-components=1 -C /opt/nsh
+          /opt/nsh/bin/nsh component add web
+          /opt/nsh/bin/nsh package --target web -o /tmp/ui-out apps/oxiscope-app
+          node -e '
+            const v = require("./apps/oxiscope-app/nsh.json").version;
+            require("fs").writeFileSync("/tmp/ui-out/Oxiscope/version.json", JSON.stringify({ version: v }) + "\n");
+          '
+      - uses: actions/upload-artifact@v4
+        with:
+          name: oxiscope-ui-bundle
+          path: /tmp/ui-out/Oxiscope
+          if-no-files-found: error
+          retention-days: 1
+
   binaries:
-    needs: github-release
+    needs: [github-release, ui-bundle]
     if: github.ref_type == 'tag'
     strategy:
       matrix:
@@ -172,6 +202,10 @@ jobs:
           ./target/release/oxiscope --version
           ./target/release/oxi --version
           ./target/release/oxi schema >/dev/null
+      - uses: actions/download-artifact@v4
+        with:
+          name: oxiscope-ui-bundle
+          path: ui-bundle
       - name: Package and upload
         env:
           GH_TOKEN: ${{ github.token }}
@@ -185,13 +219,14 @@ jobs:
           fi
           mkdir "$name"
           cp target/release/oxiscope target/release/oxi LICENSE README.md "$name/"
+          cp -r ui-bundle "$name/ui"
           tar czf "$name.tar.gz" "$name"
           shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
           gh release upload "$GITHUB_REF_NAME" "$name.tar.gz" "$name.tar.gz.sha256" \
             --repo "$GITHUB_REPOSITORY" --clobber
 
   binaries-musl:
-    needs: github-release
+    needs: [github-release, ui-bundle]
     if: github.ref_type == 'tag'
     strategy:
       matrix:
@@ -220,6 +255,10 @@ jobs:
             ./target/release/oxiscope --version
             ./target/release/oxi --version
             ./target/release/oxi schema >/dev/null'
+      - uses: actions/download-artifact@v4
+        with:
+          name: oxiscope-ui-bundle
+          path: ui-bundle
       - name: Package and upload
         env:
           GH_TOKEN: ${{ github.token }}
@@ -228,6 +267,7 @@ jobs:
           name="oxiscope-${GITHUB_REF_NAME}-${{ matrix.target }}"
           mkdir "$name"
           cp target/release/oxiscope target/release/oxi LICENSE README.md "$name/"
+          cp -r ui-bundle "$name/ui"
           tar czf "$name.tar.gz" "$name"
           shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
           gh release upload "$GITHUB_REF_NAME" "$name.tar.gz" "$name.tar.gz.sha256" \

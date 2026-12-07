@@ -387,3 +387,53 @@ receipt contract: success must still follow the backend inbox commit.
 Sources: [Sentry production guidance](https://develop.sentry.dev/self-hosted/),
 [Sentry Nginx configuration](https://github.com/getsentry/self-hosted/blob/master/nginx.conf),
 [Caddy automatic HTTPS](https://caddyserver.com/docs/automatic-https).
+
+## Web UI (`/ui`) Across Distributions
+
+`oxiscope serve` serves `/ui` in one of two modes, reported in `GET /api/v1/capabilities` (`ui_mode`, `ui_version`, and `ui_info`):
+
+| Distribution | `/ui` Mode | Where assets live | Notes |
+| --- | --- | --- | --- |
+| `ghcr.io/oxiscope/oxiscope` container image | `bundle` (full **Oxiscope Studio**) | `/usr/share/oxiscope/ui` (`OXISCOPE_UI_DIR`) | Multi-arch (`amd64` / `arm64`), includes interactive Aggregate Trace drill-down and Stack Flamegraph |
+| GitHub Release archives (`oxiscope-v*.tar.gz`) | `bundle` (full **Oxiscope Studio**) | `./ui/` next to `oxiscope` binary | Automatically detected via sibling `ui/` directory beside executable |
+| Source checkout | `bundle` after `cd apps/oxiscope-app && nsh package --target web` | `apps/oxiscope-app/.nsh/out/Oxiscope` | Automatically detected when started from repo root, or pass `--ui-dir` |
+| `cargo install oxiscope` | `embedded` fallback unless `--ui-dir` / `OXISCOPE_UI_DIR` is set | Compiled into binary (`ui.html`) | Displays an **Embedded Fallback UI** banner with instructions to load a Studio bundle |
+
+## Host-Mounted Dashboard Proxy (`Oxiscope::Web` & `@oxiscope/otel`)
+
+Instead of exposing Oxiscope publicly with its own TLS, hostname, and per-user browser tokens, you can keep `oxiscope serve` on a private cluster network and mount the dashboard behind your application's own sign-in:
+
+### Rails / Rack (`oxiscope` / `oxiscope-rails`)
+
+```ruby
+# Environment on app host:
+#   OXISCOPE_URL=http://oxiscope.internal:8080   # or derived from OXISCOPE_DSN
+#   OXISCOPE_API_TOKEN=<api_token>               # stays server-side only
+
+# config/routes.rb (Rails with Devise/warden)
+authenticate :user, ->(u) { u.admin? } do
+  mount Oxiscope::Web => "/oxiscope"
+end
+```
+
+### Express / Fastify / Next.js (`@oxiscope/otel`)
+
+```js
+// Express / Connect
+import { createOxiscopeWebHandler } from "@oxiscope/otel";
+app.use("/oxiscope", requireAdmin, createOxiscopeWebHandler());
+```
+
+```ts
+// Next.js App Router (app/admin/oxiscope/[[...path]]/route.ts)
+import { createOxiscopeFetchHandler } from "@oxiscope/otel";
+const handler = createOxiscopeFetchHandler({ basePath: "/admin/oxiscope" });
+export const GET = withAdminAuth(handler);
+```
+
+Security properties of both host proxies:
+- Read-only allow-list (`GET /api/v1/*`, `/ui/`, `/ui/*`) by default; `/mcp` and all ingest endpoints (`/api/*/envelope/`, `/v1/traces`, `/v1/logs`, etc.) are blocked.
+- `ingest_key` is stripped from `GET /api/v1/projects`.
+- `api_token` never leaves the host backend (`proxyAuth: true` hides the token prompt in both Oxiscope Studio and the fallback page).
+- Issue status mutations (`Resolve` / `Ignore` / `Reopen`) require explicit `allow_writes: true` / `allowWrites: true` (`OXISCOPE_WEB_ALLOW_WRITES=true`) and enforce `application/json` + same-origin CSRF checks.
+- Refuses unmounted `/` execution in production unless explicitly opted in.

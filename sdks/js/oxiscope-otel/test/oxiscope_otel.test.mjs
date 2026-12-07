@@ -1,8 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import http from "node:http";
 import {
   OxiscopeSpanProcessor,
   annotateGraphqlSpan,
+  createOxiscopeFetchHandler,
+  createOxiscopeWebHandler,
   createSentrySplitTransport,
   extractInAppStack,
   inferSpanCategory,
@@ -196,4 +199,156 @@ test("createSentrySplitTransport splits APM to Oxiscope, isolates failures, and 
   assert.equal(st.dropped, 1);
   assert.equal(st.upstreamForwardedTransactions, 1);
   assert.equal(st.upstreamDroppedTransactions, 2);
+});
+
+test("createOxiscopeFetchHandler & createOxiscopeWebHandler proxy UI/API safely and strip ingest keys", async () => {
+  const upstream = http.createServer((req, res) => {
+    const reqUrl = new URL(req.url, "http://127.0.0.1");
+    if (reqUrl.pathname === "/ui/") {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end(
+        '<!doctype html><html><head><link rel="manifest" href="/ui/manifest.webmanifest"><script id="nsh-app">{"wasm":"/ui/nsh.wasm","base":"/ui/"}</script></head><body>UI</body></html>',
+      );
+      return;
+    }
+    if (reqUrl.pathname === "/ui/nsh.wasm") {
+      res.writeHead(200, { "content-type": "application/wasm" });
+      res.end(Buffer.from("\0asm"));
+      return;
+    }
+    if (reqUrl.pathname === "/api/v1/projects") {
+      if (req.headers.authorization !== "Bearer secret-tok") {
+        res.writeHead(401, { "content-type": "application/json" });
+        res.end('{"error":"unauthorized"}');
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end('{"items":[{"id":1,"slug":"default","name":"Default","ingest_key":"secret-ingest-key"}]}');
+      return;
+    }
+    if (req.method === "PATCH" && reqUrl.pathname === "/api/v1/issues/iss_1") {
+      const chunks = [];
+      req.on("data", (c) => chunks.push(c));
+      req.on("end", () => {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(Buffer.concat(chunks));
+      });
+      return;
+    }
+    res.writeHead(404, { "content-type": "application/json" });
+    res.end('{"error":"not found"}');
+  });
+
+  await new Promise((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+  const addr = upstream.address();
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    const fetchHandler = createOxiscopeFetchHandler({
+      url: baseUrl,
+      apiToken: "secret-tok",
+      basePath: "/oxiscope",
+    });
+
+    // 1. HTML rewriting & proxyAuth injection
+    const idxRes = await fetchHandler(new Request("https://app.example.com/oxiscope"));
+    assert.equal(idxRes.status, 200);
+    assert.equal(idxRes.headers.get("cache-control"), "no-store");
+    const html = await idxRes.text();
+    assert.ok(html.includes('href="/oxiscope/ui/manifest.webmanifest"'));
+    assert.ok(html.includes('"base":"/oxiscope/ui/"'));
+    assert.ok(
+      html.includes(
+        '<script type="application/json" id="nsh-params">{"apiBase":"/oxiscope","proxyAuth":true,"allowWrites":false}</script>',
+      ),
+    );
+
+    // 2. UI asset proxy & traversal protection
+    const wasmRes = await fetchHandler(new Request("https://app.example.com/oxiscope/ui/nsh.wasm"));
+    assert.equal(wasmRes.status, 200);
+    assert.equal(wasmRes.headers.get("content-type"), "application/wasm");
+    const travRes = await fetchHandler(new Request("https://app.example.com/oxiscope/ui/..%5csecret"));
+    assert.equal(travRes.status, 400);
+    const dotNormRes = await fetchHandler(new Request("https://app.example.com/oxiscope/ui/%2e%2e/secret"));
+    assert.equal(dotNormRes.status, 404);
+
+    // 3. Projects allow-list injects server Bearer & strips ingest_key
+    const projRes = await fetchHandler(new Request("https://app.example.com/oxiscope/api/v1/projects"));
+    assert.equal(projRes.status, 200);
+    const projText = await projRes.text();
+    assert.ok(!projText.includes("secret-ingest-key"));
+
+    // 4. Disallowed routes (/mcp, ingest, writes when allowWrites=false)
+    for (const blocked of ["/oxiscope/mcp", "/oxiscope/v1/traces", "/oxiscope/api/1/envelope/"]) {
+      const r = await fetchHandler(new Request(`https://app.example.com${blocked}`));
+      assert.equal(r.status, 404);
+    }
+    const deniedPatch = await fetchHandler(
+      new Request("https://app.example.com/oxiscope/api/v1/issues/iss_1", {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: '{"status":"resolved"}',
+      }),
+    );
+    assert.equal(deniedPatch.status, 403);
+
+    // 5. Express-style Node middleware adapter (req.baseUrl) & allowWrites + CSRF
+    const nodeHandler = createOxiscopeWebHandler({
+      url: baseUrl,
+      apiToken: "secret-tok",
+      allowWrites: true,
+    });
+    const hostSrv = http.createServer((req, res) => {
+      if (req.url === "/oxiscope" || req.url.startsWith("/oxiscope/")) {
+        req.baseUrl = "/oxiscope";
+        req.url = req.url.slice("/oxiscope".length) || "/";
+      }
+      nodeHandler(req, res);
+    });
+    await new Promise((resolve) => hostSrv.listen(0, "127.0.0.1", resolve));
+    const hAddr = hostSrv.address();
+    const hBase = `http://127.0.0.1:${hAddr.port}`;
+    try {
+      const hProj = await fetch(`${hBase}/oxiscope/api/v1/projects`);
+      assert.equal(hProj.status, 200);
+      assert.ok(!(await hProj.text()).includes("secret-ingest-key"));
+
+      const csrfBlocked = await fetch(`${hBase}/oxiscope/api/v1/issues/iss_1`, {
+        method: "PATCH",
+        headers: {
+          "content-type": "application/json",
+          origin: "https://evil.example",
+        },
+        body: '{"status":"resolved"}',
+      });
+      assert.equal(csrfBlocked.status, 403);
+
+      const csrfAllowed = await fetch(`${hBase}/oxiscope/api/v1/issues/iss_1`, {
+        method: "PATCH",
+        headers: {
+          "content-type": "application/json",
+          "sec-fetch-site": "same-origin",
+          origin: hBase,
+        },
+        body: '{"status":"resolved"}',
+      });
+      assert.equal(csrfAllowed.status, 200);
+      assert.equal(await csrfAllowed.text(), '{"status":"resolved"}');
+    } finally {
+      await new Promise((resolve) => hostSrv.close(resolve));
+    }
+
+    // 6. Unreachable upstream returns 503 cleanly without leaking token
+    const downHandler = createOxiscopeFetchHandler({
+      url: "http://127.0.0.1:1",
+      apiToken: "secret-tok",
+      basePath: "/oxiscope",
+      timeoutMs: 300,
+    });
+    const downRes = await downHandler(new Request("https://app.example.com/oxiscope"));
+    assert.equal(downRes.status, 503);
+    assert.ok(!(await downRes.text()).includes("secret-tok"));
+  } finally {
+    await new Promise((resolve) => upstream.close(resolve));
+  }
 });

@@ -2,7 +2,7 @@ export interface Project {
   id: number;
   slug: string;
   name: string;
-  ingest_key: string;
+  ingest_key?: string;
   created_at: number;
 }
 
@@ -93,6 +93,65 @@ export interface TraceSummary {
   platform: string;
 }
 
+export interface AggregateTraceNode {
+  node_id: number;
+  parent_id: number | null;
+  depth: number;
+  category: string;
+  op: string;
+  label: string;
+  description: string;
+  avg_duration_ms: number;
+  avg_self_ms: number;
+  pct_of_trace: number;
+  occurrence_pct: number;
+  avg_reps: number;
+  max_reps: number;
+  avg_allocations: number;
+  is_n_plus_one: boolean;
+  has_children: boolean;
+  source_location: string | null;
+  call_stack: string[];
+}
+
+export interface AggregateTracePayload {
+  latency_range: string;
+  pinned_until_ms: number;
+  population_count: number;
+  population_estimated_count: number;
+  trace_count: number;
+  weighted_trace_count: number;
+  total_nodes: number;
+  hidden_nodes?: number;
+  tree_text: string;
+  nodes: AggregateTraceNode[];
+}
+
+export interface TraceNodeDetail {
+  node_id: number;
+  parent_id: number | null;
+  endpoint: string;
+  latency_range: string;
+  trace_count: number;
+  occurrence_count: number;
+  occurrence_pct: number;
+  category: string;
+  op: string;
+  label: string;
+  description: string;
+  avg_duration_ms: number;
+  avg_self_ms: number;
+  avg_when_present_ms: number;
+  pct_of_trace: number;
+  avg_reps: number;
+  max_reps: number;
+  avg_allocations: number;
+  is_n_plus_one: boolean;
+  source_location: string | null;
+  call_stack: string[];
+  summary_text: string;
+}
+
 export interface EndpointDetail {
   project_id: number;
   transaction: string;
@@ -115,6 +174,7 @@ export interface EndpointDetail {
   traces: TraceSummary[];
   profile_count?: number;
   top_functions?: TopFunctionItem[];
+  aggregate_trace?: AggregateTracePayload;
 }
 
 export interface EventSequenceNode {

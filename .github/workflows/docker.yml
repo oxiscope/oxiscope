@@ -4,9 +4,9 @@ on:
   push:
     branches: [main]
     tags: ["v*"]
-    paths-ignore: ["docs/**", "apps/**", "sdks/**"]
+    paths-ignore: ["docs/**", "sdks/**"]
   pull_request:
-    paths-ignore: ["docs/**", "apps/**", "sdks/**"]
+    paths-ignore: ["docs/**", "sdks/**"]
 
 jobs:
   image:
@@ -44,6 +44,8 @@ jobs:
           docker exec oxi-smoke oxiscope healthcheck
           docker exec oxi-smoke oxi --version
           curl -sf http://127.0.0.1:18080/api/v1/capabilities | grep -q '"otlp_traces"'
+          curl -sf http://127.0.0.1:18080/api/v1/capabilities | grep -q '"ui_mode":"bundle"'
+          curl -sf http://127.0.0.1:18080/ui/ | grep -q 'id="nsh-app"'
           start=$(date +%s)
           docker stop oxi-smoke >/dev/null
           elapsed=$(( $(date +%s) - start ))

@@ -522,6 +522,7 @@ pub fn router(app: App) -> Router {
         .route(
             "/api/v1/capabilities",
             get(|State(app): State<App>| async move {
+                let (ui_mode, ui_version) = resolve_ui_status(app.apm_config.ui_dir.as_deref());
                 Json(json!({
                     "schema_version": 9,
                     "signals": ["errors","transactions","profiles","sessions","deploys","check_ins","client_reports","logs","otlp_traces","otlp_logs"],
@@ -535,6 +536,13 @@ pub fn router(app: App) -> Router {
                     "mcp": "stdio+streamable-http",
                     "mcp_endpoint": "/mcp",
                     "ui": "/ui",
+                    "ui_mode": ui_mode,
+                    "ui_version": ui_version,
+                    "ui_info": {
+                        "endpoint": "/ui",
+                        "mode": ui_mode,
+                        "version": ui_version,
+                    },
                     "max_event_bytes": oxi_ingest::MAX_EVENT,
                     "max_transaction_bytes": oxi_ingest::MAX_TRANSACTION,
                     "trace_retention_days": app.apm_config.trace_retention_days,
@@ -579,6 +587,29 @@ async fn mcp_auth(State(app): State<App>, request: Request, next: Next) -> Respo
     next.run(request).await
 }
 
+fn resolve_ui_status(ui_dir: Option<&std::path::Path>) -> (&'static str, String) {
+    let fallback_version = env!("CARGO_PKG_VERSION").to_owned();
+    let Some(dir) = ui_dir else {
+        return ("embedded", fallback_version);
+    };
+    if !dir.join("index.html").is_file() {
+        return ("embedded", fallback_version);
+    }
+    let read_ver = |path: std::path::PathBuf| -> Option<String> {
+        let raw = std::fs::read_to_string(path).ok()?;
+        let val: Value = serde_json::from_str(&raw).ok()?;
+        val["version"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    let version = read_ver(dir.join("version.json"))
+        .or_else(|| read_ver(dir.join("../../../nsh.json")))
+        .unwrap_or(fallback_version);
+    ("bundle", version)
+}
+
 async fn serve_ui_index(State(app): State<App>) -> Response {
     if let Some(dir) = app.apm_config.ui_dir.as_ref()
         && let Ok(bytes) = tokio::fs::read(dir.join("index.html")).await
@@ -593,7 +624,11 @@ async fn serve_ui_index(State(app): State<App>) -> Response {
     Html(include_str!("ui.html")).into_response()
 }
 
-async fn serve_ui_asset(State(app): State<App>, Path(path): Path<String>) -> Response {
+async fn serve_ui_asset(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Path(path): Path<String>,
+) -> Response {
     let Some(dir) = app.apm_config.ui_dir.as_ref() else {
         return ApiError(StatusCode::NOT_FOUND, "ui asset not found").into_response();
     };
@@ -609,9 +644,12 @@ async fn serve_ui_asset(State(app): State<App>, Path(path): Path<String>) -> Res
         return ApiError(StatusCode::BAD_REQUEST, "invalid ui asset path").into_response();
     }
     let target = dir.join(rel);
-    let Ok(bytes) = tokio::fs::read(&target).await else {
+    if !tokio::fs::metadata(&target)
+        .await
+        .is_ok_and(|m| m.is_file())
+    {
         return ApiError(StatusCode::NOT_FOUND, "ui asset not found").into_response();
-    };
+    }
     let mime = match rel.extension().and_then(|e| e.to_str()).unwrap_or("") {
         "html" => "text/html; charset=utf-8",
         "js" | "mjs" => "application/javascript; charset=utf-8",
@@ -625,7 +663,43 @@ async fn serve_ui_asset(State(app): State<App>, Path(path): Path<String>) -> Res
         "woff2" => "font/woff2",
         _ => "application/octet-stream",
     };
-    (StatusCode::OK, [(header::CONTENT_TYPE, mime)], bytes).into_response()
+    let accept_enc = headers
+        .get(header::ACCEPT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let encoded_candidate = if accept_enc.contains("br") {
+        Some(("br", format!("{}.br", target.display())))
+    } else if accept_enc.contains("gzip") {
+        Some(("gzip", format!("{}.gz", target.display())))
+    } else {
+        None
+    };
+    if let Some((enc, enc_path)) = encoded_candidate
+        && let Ok(bytes) = tokio::fs::read(&enc_path).await
+    {
+        return (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, mime),
+                (header::CONTENT_ENCODING, enc),
+                (header::VARY, "accept-encoding"),
+            ],
+            bytes,
+        )
+            .into_response();
+    }
+    let Ok(bytes) = tokio::fs::read(&target).await else {
+        return ApiError(StatusCode::NOT_FOUND, "ui asset not found").into_response();
+    };
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, mime),
+            (header::VARY, "accept-encoding"),
+        ],
+        bytes,
+    )
+        .into_response()
 }
 
 // Normalize framework rejections as well as application errors. Keep status and

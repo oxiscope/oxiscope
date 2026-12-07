@@ -430,3 +430,557 @@ export function createSentrySplitTransport(options = {}) {
     },
   };
 }
+
+const MAX_WEB_WRITE_BYTES = 16_384;
+
+const WEB_READ_EXACT_PATHS = new Set([
+  "/api/v1/capabilities",
+  "/api/v1/queue",
+  "/api/v1/diagnose",
+  "/api/v1/projects",
+  "/api/v1/issues",
+  "/api/v1/logs",
+  "/api/v1/logs/patterns",
+  "/api/v1/logs/stats",
+  "/api/v1/apm/endpoints",
+  "/api/v1/apm/endpoints/detail",
+  "/api/v1/apm/endpoints/trace-node",
+  "/api/v1/apm/n-plus-one",
+  "/api/v1/apm/trends",
+  "/api/v1/deploys",
+  "/api/v1/releases",
+  "/api/v1/monitors",
+]);
+
+const WEB_READ_PARAM_PATTERNS = [
+  /^\/api\/v1\/issues\/([^/]+)$/,
+  /^\/api\/v1\/issues\/([^/]+)\/context$/,
+  /^\/api\/v1\/events\/([^/]+)$/,
+  /^\/api\/v1\/apm\/traces\/([^/]+)$/,
+];
+
+const WEB_WRITE_PARAM_PATTERNS = [
+  /^\/api\/v1\/issues\/([^/]+)$/,
+  /^\/api\/v1\/issues\/([^/]+)\/status$/,
+];
+
+function normalizeMountPrefix(raw) {
+  const s = String(raw ?? "").trim().replace(/\/+$/, "");
+  if (!s) return "";
+  return s.startsWith("/") ? s : `/${s}`;
+}
+
+function escapeHtml(s) {
+  return String(s ?? "").replace(
+    /[&<>"']/g,
+    (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]),
+  );
+}
+
+function jsonErrorResponse(status, code, message) {
+  return new Response(
+    JSON.stringify({ error: message, code, retryable: status === 503 }),
+    {
+      status,
+      headers: {
+        "content-type": "application/json",
+        "cache-control": "no-store",
+        "x-content-type-options": "nosniff",
+      },
+    },
+  );
+}
+
+function webErrorResponse(status, message, asHtml) {
+  if (!asHtml) {
+    return jsonErrorResponse(
+      status,
+      status === 503 ? "upstream_unavailable" : "forbidden",
+      message,
+    );
+  }
+  const html = `<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Oxiscope Unavailable</title>
+<style>body{margin:0;background:#0b0e14;color:#edf2f7;font-family:-apple-system,BlinkMacSystemFont,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh}.card{max-width:520px;background:#121722;border:1px solid #252f42;border-radius:10px;padding:22px}h2{margin:0 0 8px}p{margin:0;color:#8b9bb4;line-height:1.5}</style>
+</head>
+<body><div class="card"><h2>Oxiscope Dashboard Unavailable (${status})</h2><p>${escapeHtml(message)}</p></div></body>
+</html>`;
+  return new Response(html, {
+    status,
+    headers: {
+      "content-type": "text/html; charset=utf-8",
+      "cache-control": "no-store",
+      "x-content-type-options": "nosniff",
+    },
+  });
+}
+
+function validateUiAssetPath(rel) {
+  if (!rel || rel.includes("\\") || rel.includes("\0")) return null;
+  let decoded;
+  try {
+    decoded = decodeURIComponent(rel);
+  } catch {
+    return null;
+  }
+  if (!decoded || decoded.includes("\\") || decoded.includes("\0") || decoded.startsWith("/")) {
+    return null;
+  }
+  const parts = decoded.split("/");
+  if (parts.some((seg) => seg === "" || seg === "." || seg === "..")) {
+    return null;
+  }
+  return rel;
+}
+
+function safeParamSegment(seg) {
+  if (!seg || seg.includes("\\") || seg.includes("\0")) return false;
+  let decoded;
+  try {
+    decoded = decodeURIComponent(seg);
+  } catch {
+    return false;
+  }
+  if (
+    !decoded ||
+    decoded === "." ||
+    decoded === ".." ||
+    decoded.includes("/") ||
+    decoded.includes("\\") ||
+    decoded.includes("\0")
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function isAllowedReadApi(method, path) {
+  if (method !== "GET" && method !== "HEAD") return false;
+  if (WEB_READ_EXACT_PATHS.has(path)) return true;
+  return WEB_READ_PARAM_PATTERNS.some((re) => {
+    const m = re.exec(path);
+    return m && safeParamSegment(m[1]);
+  });
+}
+
+function isWriteApi(method, path) {
+  if (method === "PATCH") {
+    const m = WEB_WRITE_PARAM_PATTERNS[0].exec(path);
+    return Boolean(m && safeParamSegment(m[1]));
+  }
+  if (method === "POST") {
+    const m = WEB_WRITE_PARAM_PATTERNS[1].exec(path);
+    return Boolean(m && safeParamSegment(m[1]));
+  }
+  return false;
+}
+
+function resolveOxiscopeUrl(explicitUrl) {
+  const envUrl = typeof process !== "undefined" ? process?.env?.OXISCOPE_URL : "";
+  const envDsn = typeof process !== "undefined" ? process?.env?.OXISCOPE_DSN : "";
+  let raw = String(explicitUrl ?? envUrl ?? "").trim().replace(/\/+$/, "");
+  if (!raw && envDsn) {
+    try {
+      const u = new URL(String(envDsn).trim());
+      if (u.protocol === "http:" || u.protocol === "https:") {
+        raw = u.origin;
+      }
+    } catch {
+      raw = "";
+    }
+  }
+  if (!raw) return null;
+  try {
+    const parsed = new URL(raw);
+    if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || !parsed.host) {
+      return null;
+    }
+    return parsed.toString().replace(/\/+$/, "");
+  } catch {
+    return null;
+  }
+}
+
+function resolveApiToken(explicitToken) {
+  const envTok = typeof process !== "undefined" ? process?.env?.OXISCOPE_API_TOKEN : "";
+  const tok = String(explicitToken ?? envTok ?? "").trim();
+  return tok || null;
+}
+
+function isProductionEnv() {
+  return typeof process !== "undefined" && process?.env?.NODE_ENV === "production";
+}
+
+function sameOriginJsonRequest(request, reqUrl) {
+  const ct = String(request.headers.get("content-type") ?? "").toLowerCase();
+  if (!ct.startsWith("application/json")) return false;
+
+  const secFetchSite = String(request.headers.get("sec-fetch-site") ?? "")
+    .trim()
+    .toLowerCase();
+  if (secFetchSite && secFetchSite !== "same-origin" && secFetchSite !== "none") {
+    return false;
+  }
+
+  const origin = String(request.headers.get("origin") ?? "").trim();
+  if (origin) {
+    let originHost;
+    try {
+      originHost = new URL(origin).host.toLowerCase();
+    } catch {
+      return false;
+    }
+    const xfHost = String(request.headers.get("x-forwarded-host") ?? "")
+      .split(",")[0]
+      .trim()
+      .toLowerCase();
+    const hostHdr = String(request.headers.get("host") ?? "").trim().toLowerCase();
+    const expectedHost = xfHost || hostHdr || reqUrl.host.toLowerCase();
+    if (!expectedHost || originHost !== expectedHost) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function rewriteDashboardHtml(html, basePath, allowWrites) {
+  let out = String(html);
+  if (basePath) {
+    const prefix = `${basePath}/ui/`;
+    out = out.replaceAll('"/ui/', `"${prefix}`).replaceAll("'/ui/", `'${prefix}`);
+  }
+  out = out.replace(/<script[^>]*id=["']nsh-params["'][^>]*>[\s\S]*?<\/script>/gi, "");
+  const safeJson = JSON.stringify({
+    apiBase: basePath,
+    proxyAuth: true,
+    allowWrites: Boolean(allowWrites),
+  })
+    .replace(/</g, "\\u003c")
+    .replace(/>/g, "\\u003e")
+    .replace(/&/g, "\\u0026");
+  const tag = `<script type="application/json" id="nsh-params">${safeJson}</script>`;
+  if (/<\/head>/i.test(out)) {
+    return out.replace(/<\/head>/i, `${tag}</head>`);
+  }
+  return `${tag}${out}`;
+}
+
+function redactProjectKeys(text) {
+  try {
+    const parsed = JSON.parse(text);
+    if (parsed && Array.isArray(parsed.items)) {
+      for (const item of parsed.items) {
+        if (item && typeof item === "object") {
+          delete item.ingest_key;
+        }
+      }
+      return JSON.stringify(parsed);
+    }
+  } catch {
+    // Fall through with original response text if non-JSON.
+  }
+  return text;
+}
+
+/**
+ * Create a Web Fetch handler (`(request: Request) => Promise<Response>`) that
+ * serves the Oxiscope UI under a host-authenticated route (e.g. Next.js App
+ * Router `/admin/oxiscope/[[...path]]/route.ts`), attaching `OXISCOPE_API_TOKEN`
+ * server-side and enforcing a read-only allow-list by default.
+ * @param {import("./index").OxiscopeWebOptions} [options]
+ */
+export function createOxiscopeFetchHandler(options = {}) {
+  const fetchFn = options.fetchImpl ?? globalThis.fetch;
+  const timeoutMs = Number.isFinite(options.timeoutMs) && options.timeoutMs > 0 ? options.timeoutMs : 5000;
+  const fixedBasePath = normalizeMountPrefix(options.basePath ?? "");
+  const allowWrites =
+    options.allowWrites ??
+    (typeof process !== "undefined" &&
+      String(process?.env?.OXISCOPE_WEB_ALLOW_WRITES ?? "").trim().toLowerCase() === "true");
+  const allowUnmounted =
+    Boolean(options.allowUnmountedInProduction) ||
+    (typeof process !== "undefined" &&
+      String(process?.env?.OXISCOPE_WEB_ALLOW_UNMOUNTED ?? "").trim().toLowerCase() === "true");
+
+  async function upstreamFetch(targetPath, init, { bearer = false, asHtml = false } = {}) {
+    const baseUrl = resolveOxiscopeUrl(options.url);
+    const token = resolveApiToken(options.apiToken);
+    if (!baseUrl) {
+      return {
+        error: webErrorResponse(
+          503,
+          "Oxiscope URL is not configured (set OXISCOPE_URL or options.url).",
+          asHtml,
+        ),
+      };
+    }
+    if (bearer && !token) {
+      return {
+        error: webErrorResponse(
+          503,
+          "Oxiscope API token is not configured (set OXISCOPE_API_TOKEN or options.apiToken).",
+          false,
+        ),
+      };
+    }
+    if (typeof fetchFn !== "function") {
+      return { error: webErrorResponse(503, "fetch is unavailable in this runtime.", asHtml) };
+    }
+
+    const headers = new Headers(init?.headers ?? {});
+    headers.set("accept-encoding", "identity");
+    if (bearer && token) {
+      headers.set("authorization", `Bearer ${token}`);
+    }
+    const signal =
+      init?.signal ??
+      (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
+        ? AbortSignal.timeout(timeoutMs)
+        : undefined);
+
+    try {
+      const resp = await fetchFn(`${baseUrl}${targetPath}`, {
+        ...init,
+        headers,
+        signal,
+      });
+      return { resp };
+    } catch {
+      return { error: webErrorResponse(503, "Oxiscope server unreachable.", asHtml) };
+    }
+  }
+
+  return async function oxiscopeFetchHandler(request) {
+    const reqUrl = new URL(request.url);
+    const basePath = fixedBasePath;
+
+    if (isProductionEnv() && !basePath && !allowUnmounted) {
+      return webErrorResponse(
+        403,
+        "Oxiscope dashboard refuses to run unmounted at '/' in production. Set basePath (e.g. '/oxiscope') behind host authentication or allowUnmountedInProduction: true.",
+        reqUrl.pathname === "/" || String(request.headers.get("accept") ?? "").includes("text/html"),
+      );
+    }
+
+    if (typeof options.authorize === "function") {
+      const ok = await options.authorize(request);
+      if (!ok) {
+        return jsonErrorResponse(403, "forbidden", "Forbidden");
+      }
+    }
+
+    let subpath = reqUrl.pathname || "/";
+    if (basePath) {
+      if (subpath === basePath) {
+        subpath = "/";
+      } else if (subpath.startsWith(`${basePath}/`)) {
+        subpath = subpath.slice(basePath.length) || "/";
+      } else {
+        return jsonErrorResponse(404, "not_found", "not found");
+      }
+    }
+
+    const method = String(request.method || "GET").toUpperCase();
+
+    if (subpath === "/") {
+      if (method !== "GET" && method !== "HEAD") {
+        return jsonErrorResponse(405, "method_not_allowed", "method not allowed");
+      }
+      const { resp, error } = await upstreamFetch("/ui/", { method: "GET" }, { asHtml: true });
+      if (error) return error;
+      if (resp.status !== 200) {
+        return webErrorResponse(
+          resp.status === 401 ? 503 : 502,
+          `Unexpected response from Oxiscope UI (${resp.status}).`,
+          true,
+        );
+      }
+      const html = rewriteDashboardHtml(await resp.text(), basePath, allowWrites);
+      return new Response(method === "HEAD" ? null : html, {
+        status: 200,
+        headers: {
+          "content-type": "text/html; charset=utf-8",
+          "cache-control": "no-store",
+          "x-content-type-options": "nosniff",
+          "x-frame-options": "SAMEORIGIN",
+          "referrer-policy": "no-referrer",
+        },
+      });
+    }
+
+    if (subpath.startsWith("/ui/")) {
+      if (method !== "GET" && method !== "HEAD") {
+        return jsonErrorResponse(405, "method_not_allowed", "method not allowed");
+      }
+      const rel = validateUiAssetPath(subpath.slice("/ui/".length));
+      if (!rel) {
+        return jsonErrorResponse(400, "invalid_request", "invalid ui asset path");
+      }
+      const extraHeaders = {};
+      const inm = request.headers.get("if-none-match");
+      if (inm) extraHeaders["if-none-match"] = inm;
+      const { resp, error } = await upstreamFetch(`/ui/${rel}`, {
+        method: "GET",
+        headers: extraHeaders,
+      });
+      if (error) return error;
+      const outHeaders = {
+        "x-content-type-options": "nosniff",
+        "cache-control": resp.headers.get("cache-control") || "public, max-age=300",
+      };
+      const ct = resp.headers.get("content-type");
+      if (ct) outHeaders["content-type"] = ct;
+      const etag = resp.headers.get("etag");
+      if (etag) outHeaders.etag = etag;
+      const buf = method === "HEAD" ? null : await resp.arrayBuffer();
+      return new Response(buf, { status: resp.status, headers: outHeaders });
+    }
+
+    if (isWriteApi(method, subpath)) {
+      if (!allowWrites) {
+        return jsonErrorResponse(
+          403,
+          "forbidden",
+          "Issue status updates are disabled (enable allowWrites: true or OXISCOPE_WEB_ALLOW_WRITES=true).",
+        );
+      }
+      if (!sameOriginJsonRequest(request, reqUrl)) {
+        return jsonErrorResponse(403, "forbidden", "Cross-origin or non-JSON mutation rejected.");
+      }
+      const rawBytes = new Uint8Array(await request.arrayBuffer());
+      if (rawBytes.byteLength > MAX_WEB_WRITE_BYTES) {
+        return jsonErrorResponse(413, "payload_too_large", "request body too large");
+      }
+      const { resp, error } = await upstreamFetch(
+        `${subpath}${reqUrl.search}`,
+        {
+          method,
+          headers: { "content-type": "application/json" },
+          body: rawBytes,
+        },
+        { bearer: true },
+      );
+      if (error) return error;
+      return new Response(await resp.text(), {
+        status: resp.status,
+        headers: {
+          "content-type": resp.headers.get("content-type") || "application/json",
+          "cache-control": "no-store",
+          "x-content-type-options": "nosniff",
+        },
+      });
+    }
+
+    if (isAllowedReadApi(method, subpath)) {
+      const { resp, error } = await upstreamFetch(
+        `${subpath}${reqUrl.search}`,
+        { method: "GET" },
+        { bearer: true },
+      );
+      if (error) return error;
+      let text = method === "HEAD" ? "" : await resp.text();
+      if (resp.status === 200 && method !== "HEAD" && subpath === "/api/v1/projects") {
+        text = redactProjectKeys(text);
+      }
+      return new Response(method === "HEAD" ? null : text, {
+        status: resp.status,
+        headers: {
+          "content-type": resp.headers.get("content-type") || "application/json",
+          "cache-control": "no-store",
+          "x-content-type-options": "nosniff",
+        },
+      });
+    }
+
+    return jsonErrorResponse(404, "not_found", "not found");
+  };
+}
+
+/**
+ * Create a Node HTTP / Express / Fastify middleware handler `(req, res) => Promise<void>`
+ * mounting the Oxiscope dashboard behind host authentication.
+ * @param {import("./index").OxiscopeWebOptions} [options]
+ */
+export function createOxiscopeWebHandler(options = {}) {
+  const fixedBase = normalizeMountPrefix(options.basePath ?? "");
+
+  return async function oxiscopeNodeWebHandler(req, res) {
+    const expressBase = normalizeMountPrefix(req?.baseUrl ?? "");
+    const effectiveBase = expressBase || fixedBase;
+    const handler =
+      effectiveBase === fixedBase
+        ? createOxiscopeFetchHandler(options)
+        : createOxiscopeFetchHandler({ ...options, basePath: effectiveBase });
+
+    const proto = String(req?.headers?.["x-forwarded-proto"] ?? "")
+      .split(",")[0]
+      .trim() || (req?.socket?.encrypted ? "https" : "http");
+    const host = String(req?.headers?.["x-forwarded-host"] ?? req?.headers?.host ?? "127.0.0.1")
+      .split(",")[0]
+      .trim();
+    const rawUrl = String(req?.url ?? "/");
+    const pathAndQuery =
+      expressBase && rawUrl !== expressBase && !rawUrl.startsWith(`${expressBase}/`)
+        ? `${expressBase}${rawUrl.startsWith("/") ? rawUrl : `/${rawUrl}`}`
+        : rawUrl;
+    const fullUrl = `${proto}://${host}${pathAndQuery.startsWith("/") ? pathAndQuery : `/${pathAndQuery}`}`;
+
+    const headers = new Headers();
+    for (const [k, v] of Object.entries(req?.headers ?? {})) {
+      if (Array.isArray(v)) {
+        for (const item of v) headers.append(k, String(item));
+      } else if (v !== undefined) {
+        headers.set(k, String(v));
+      }
+    }
+
+    const method = String(req?.method ?? "GET").toUpperCase();
+    let body;
+    if (method !== "GET" && method !== "HEAD" && method !== "OPTIONS") {
+      if (req?.body !== undefined && req?.body !== null) {
+        const serialized =
+          typeof req.body === "string" || req.body instanceof Uint8Array
+            ? req.body
+            : JSON.stringify(req.body);
+        if (Buffer.byteLength(serialized) > MAX_WEB_WRITE_BYTES) {
+          const tooLarge = jsonErrorResponse(413, "payload_too_large", "request body too large");
+          res.statusCode = tooLarge.status;
+          tooLarge.headers.forEach((v, k) => res.setHeader(k, v));
+          res.end(await tooLarge.text());
+          return;
+        }
+        body = serialized;
+      } else if (typeof req?.[Symbol.asyncIterator] === "function") {
+        const chunks = [];
+        let total = 0;
+        for await (const chunk of req) {
+          const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
+          total += buf.length;
+          if (total > MAX_WEB_WRITE_BYTES) {
+            const tooLarge = jsonErrorResponse(413, "payload_too_large", "request body too large");
+            res.statusCode = tooLarge.status;
+            tooLarge.headers.forEach((v, k) => res.setHeader(k, v));
+            res.end(await tooLarge.text());
+            return;
+          }
+          chunks.push(buf);
+        }
+        body = chunks.length ? Buffer.concat(chunks) : undefined;
+      }
+    }
+
+    const webReq = new Request(fullUrl, { method, headers, body });
+    const webRes = await handler(webReq);
+    res.statusCode = webRes.status;
+    webRes.headers.forEach((value, key) => {
+      res.setHeader(key, value);
+    });
+    if (method === "HEAD") {
+      res.end();
+    } else {
+      const outBuf = Buffer.from(await webRes.arrayBuffer());
+      res.end(outBuf);
+    }
+  };
+}

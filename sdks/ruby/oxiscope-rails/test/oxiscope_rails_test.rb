@@ -708,6 +708,7 @@ class OxiscopeRailsTest < Minitest::Test
     assert_includes middlewares, late_middleware
     assert_equal true, mw_listening_at_build
     assert Oxiscope::Rails.installed?
+    assert_same Oxiscope::Web, Oxiscope::Rails::Web
     assert_operator executed.index("late_railtie.set_autoload_paths"), :<, executed.index(:load_config_initializers)
     assert_operator executed.index("late_railtie.add_middleware"), :<, executed.index(:load_config_initializers)
   ensure
