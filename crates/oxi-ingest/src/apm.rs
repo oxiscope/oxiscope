@@ -220,6 +220,8 @@ pub struct ExtractedTransaction {
     pub app_us: u64,
     pub span_count: u32,
     pub allocations: u64,
+    pub allocations_approximate: bool,
+    pub gc_us: u64,
     pub has_n_plus_one: bool,
     pub sql_groups: Vec<SqlGroupSummary>,
     pub raw_payload: Vec<u8>,
@@ -712,6 +714,25 @@ pub fn extract_transaction(
         .max(tag_allocs)
         .max(trace_ctx_allocs)
         .max(metrics.span_allocations);
+    let allocations_approximate = dialect::extract_allocations_approximate_from_hashmap(&raw.tags)
+        || trace_ctx
+            .and_then(|t| t.data.as_ref())
+            .is_some_and(dialect::extract_allocations_approximate_from_json_map);
+    let measurement_gc_us = raw
+        .measurements
+        .as_ref()
+        .and_then(|m| dialect::GC_TIME_MS_KEYS.iter().find_map(|k| m.get(*k)))
+        .and_then(|v| v.value)
+        .filter(|ms| ms.is_finite() && *ms >= 0.0)
+        .map(|ms| (ms * 1000.0).round() as u64);
+    let gc_us = measurement_gc_us
+        .or_else(|| dialect::extract_gc_us_from_hashmap(&raw.tags))
+        .or_else(|| {
+            trace_ctx
+                .and_then(|t| t.data.as_ref())
+                .and_then(dialect::extract_gc_us_from_json_map)
+        })
+        .unwrap_or(0);
     let span_count = raw.spans.len().min(u32::MAX as usize) as u32;
 
     let raw_payload = if transaction_name != raw_tx_name {
@@ -750,6 +771,8 @@ pub fn extract_transaction(
         app_us: metrics.app_us,
         span_count,
         allocations,
+        allocations_approximate,
+        gc_us,
         has_n_plus_one: metrics.has_n_plus_one,
         sql_groups: metrics.sql_groups,
         raw_payload,
@@ -1167,6 +1190,10 @@ pub fn extract_span_v2_transactions(
             allocations: dialect::extract_allocations_from_json_map(&root.attributes)
                 .unwrap_or(0)
                 .max(metrics.span_allocations),
+            allocations_approximate: dialect::extract_allocations_approximate_from_json_map(
+                &root.attributes,
+            ),
+            gc_us: dialect::extract_gc_us_from_json_map(&root.attributes).unwrap_or(0),
             has_n_plus_one: metrics.has_n_plus_one,
             sql_groups: metrics.sql_groups,
             raw_payload: synthesized.to_string().into_bytes(),

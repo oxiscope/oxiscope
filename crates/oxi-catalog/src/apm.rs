@@ -48,6 +48,8 @@ pub struct ApmRollupDelta {
     pub sum_http_us: u64,
     pub sum_app_us: u64,
     pub sum_allocations: u64,
+    pub approx_alloc_count: u64,
+    pub sum_gc_us: u64,
     pub histogram: LatencyHistogram,
 }
 
@@ -88,6 +90,8 @@ pub struct ApmTraceRecord {
     pub app_us: u64,
     pub span_count: u32,
     pub allocations: u64,
+    pub allocations_approximate: bool,
+    pub gc_us: u64,
     pub has_n_plus_one: bool,
     pub sample_reason: String,
     pub payload_zstd: Vec<u8>,
@@ -317,8 +321,8 @@ impl Store {
                     project_id, environment, transaction_name, op, platform, bucket_minute,
                     count, error_count, n_plus_one_count,
                     sum_duration_us, sum_db_us, sum_view_us, sum_cache_us, sum_http_us, sum_app_us,
-                    sum_allocations, histogram
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+                    sum_allocations, approx_alloc_count, sum_gc_us, histogram
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
                 ON CONFLICT(project_id, environment, transaction_name, op, bucket_minute) DO UPDATE SET
                     platform = CASE WHEN apm_rollups_1m.platform = 'unknown' THEN excluded.platform ELSE apm_rollups_1m.platform END,
                     count = count + excluded.count,
@@ -331,6 +335,8 @@ impl Store {
                     sum_http_us = sum_http_us + excluded.sum_http_us,
                     sum_app_us = sum_app_us + excluded.sum_app_us,
                     sum_allocations = sum_allocations + excluded.sum_allocations,
+                    approx_alloc_count = approx_alloc_count + excluded.approx_alloc_count,
+                    sum_gc_us = sum_gc_us + excluded.sum_gc_us,
                     histogram = excluded.histogram",
             )?;
             for r in &batch.rollups {
@@ -370,9 +376,12 @@ impl Store {
                     r.sum_http_us as i64,
                     r.sum_app_us as i64,
                     r.sum_allocations as i64,
+                    r.approx_alloc_count as i64,
+                    r.sum_gc_us as i64,
                     hist_bytes.as_slice(),
                 ])?;
-                if r.count > 0 && r.transaction_name != "<other>" {
+                if r.count > 0 && r.approx_alloc_count < r.count && r.transaction_name != "<other>"
+                {
                     let avg_allocs = r.sum_allocations / r.count;
                     if self.high_allocations_warn > 0 && avg_allocs >= self.high_allocations_warn {
                         let perf_id = blake3::hash(
@@ -554,8 +563,8 @@ impl Store {
                 "INSERT OR IGNORE INTO apm_traces (
                     event_id, project_id, trace_id, transaction_name, segment, environment, release_name,
                     platform, op, status, timestamp_ms, duration_us, db_us, view_us, cache_us, http_us,
-                    app_us, span_count, allocations, has_n_plus_one, sample_reason, payload_zstd
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
+                    app_us, span_count, allocations, allocations_approximate, gc_us, has_n_plus_one, sample_reason, payload_zstd
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
             )?;
             for t in &batch.traces {
                 let seg = if t.segment.trim().is_empty() {
@@ -583,6 +592,8 @@ impl Store {
                     t.app_us as i64,
                     i64::from(t.span_count),
                     t.allocations as i64,
+                    i64::from(t.allocations_approximate),
+                    t.gc_us as i64,
                     i64::from(t.has_n_plus_one),
                     t.sample_reason,
                     t.payload_zstd.as_slice(),
@@ -826,7 +837,7 @@ impl Store {
         let mut stmt = self.conn.prepare(
             "SELECT transaction_name, op, platform, count, error_count, n_plus_one_count,
                     sum_duration_us, sum_db_us, sum_view_us, sum_cache_us, sum_http_us, sum_app_us,
-                    sum_allocations, histogram
+                    sum_allocations, approx_alloc_count, sum_gc_us, histogram
              FROM apm_rollups_1m
              WHERE project_id = ?1 AND bucket_minute >= ?2 AND bucket_minute <= ?3
                AND (?4 IS NULL OR environment = ?4)",
@@ -847,6 +858,8 @@ impl Store {
             sum_http_us: u64,
             sum_app_us: u64,
             sum_allocations: u64,
+            approx_alloc_count: u64,
+            sum_gc_us: u64,
             hist: LatencyHistogram,
         }
 
@@ -870,7 +883,9 @@ impl Store {
             let sum_http_us = row.get::<_, i64>(10)?.max(0) as u64;
             let sum_app_us = row.get::<_, i64>(11)?.max(0) as u64;
             let sum_allocations = row.get::<_, i64>(12)?.max(0) as u64;
-            let hist_blob: Vec<u8> = row.get(13)?;
+            let approx_alloc_count = row.get::<_, i64>(13)?.max(0) as u64;
+            let sum_gc_us = row.get::<_, i64>(14)?.max(0) as u64;
+            let hist_blob: Vec<u8> = row.get(15)?;
 
             grand_total_us = grand_total_us.saturating_add(sum_duration_us);
             let entry = grouped.entry((tx_name, op)).or_default();
@@ -887,6 +902,8 @@ impl Store {
             entry.sum_http_us = entry.sum_http_us.saturating_add(sum_http_us);
             entry.sum_app_us = entry.sum_app_us.saturating_add(sum_app_us);
             entry.sum_allocations = entry.sum_allocations.saturating_add(sum_allocations);
+            entry.approx_alloc_count = entry.approx_alloc_count.saturating_add(approx_alloc_count);
+            entry.sum_gc_us = entry.sum_gc_us.saturating_add(sum_gc_us);
             if let Some(h) = LatencyHistogram::from_bytes(&hist_blob) {
                 entry.hist.merge(&h);
             }
@@ -918,8 +935,11 @@ impl Store {
                 let error_rate = round4(agg.error_count as f64 / cnt);
                 let n_plus_one_rate = round4(agg.n_plus_one_count as f64 / cnt);
                 let avg_allocations = (agg.sum_allocations as f64 / cnt).round() as u64;
-                let high_allocations =
-                    self.high_allocations_warn > 0 && avg_allocations >= self.high_allocations_warn;
+                let allocations_approximate = agg.count > 0 && agg.approx_alloc_count >= agg.count;
+                let avg_gc_ms = round2((agg.sum_gc_us as f64 / cnt) / 1000.0);
+                let high_allocations = !allocations_approximate
+                    && self.high_allocations_warn > 0
+                    && avg_allocations >= self.high_allocations_warn;
                 let segments = seg_map.remove(&tx_name).unwrap_or_default();
                 let sort_key = match q.sort.as_str() {
                     "rpm" | "count" => agg.count as f64,
@@ -949,6 +969,8 @@ impl Store {
                     "apdex": apdex,
                     "total_time_pct": total_time_pct,
                     "avg_allocations": avg_allocations,
+                    "allocations_approximate": allocations_approximate,
+                    "avg_gc_ms": avg_gc_ms,
                     "high_allocations": high_allocations,
                     "segments": segments,
                     "breakdown_ms": {
@@ -957,6 +979,7 @@ impl Store {
                         "cache": round2((agg.sum_cache_us as f64 / cnt) / 1000.0),
                         "http": round2((agg.sum_http_us as f64 / cnt) / 1000.0),
                         "app": round2((agg.sum_app_us as f64 / cnt) / 1000.0),
+                        "gc": avg_gc_ms,
                     }
                 });
                 (sort_key, obj)
@@ -1066,7 +1089,7 @@ impl Store {
         let mut stmt = self.conn.prepare(
             "SELECT bucket_minute, op, platform, count, error_count, n_plus_one_count,
                     sum_duration_us, sum_db_us, sum_view_us, sum_cache_us, sum_http_us, sum_app_us,
-                    sum_allocations, histogram
+                    sum_allocations, approx_alloc_count, sum_gc_us, histogram
              FROM apm_rollups_1m
              WHERE project_id = ?1 AND transaction_name = ?2
                AND bucket_minute >= ?3 AND bucket_minute <= ?4
@@ -1091,6 +1114,8 @@ impl Store {
         let mut sum_http_us = 0u64;
         let mut sum_app_us = 0u64;
         let mut sum_allocations = 0u64;
+        let mut approx_alloc_count = 0u64;
+        let mut sum_gc_us = 0u64;
         let mut op = String::from("http.server");
         let mut platform = String::from("unknown");
         let mut total_hist = LatencyHistogram::default();
@@ -1126,7 +1151,9 @@ impl Store {
             let http = row.get::<_, i64>(10)?.max(0) as u64;
             let app = row.get::<_, i64>(11)?.max(0) as u64;
             let allocs = row.get::<_, i64>(12)?.max(0) as u64;
-            let hist_blob: Vec<u8> = row.get(13)?;
+            let approx = row.get::<_, i64>(13)?.max(0) as u64;
+            let gc = row.get::<_, i64>(14)?.max(0) as u64;
+            let hist_blob: Vec<u8> = row.get(15)?;
 
             count += c;
             error_count += err;
@@ -1138,6 +1165,8 @@ impl Store {
             sum_http_us += http;
             sum_app_us += app;
             sum_allocations += allocs;
+            approx_alloc_count += approx;
+            sum_gc_us += gc;
 
             let m = series.entry(minute).or_default();
             m.count += c;
@@ -1222,7 +1251,7 @@ impl Store {
 
         let mut trace_stmt = self.conn.prepare(
             "SELECT event_id, trace_id, status, segment, timestamp_ms, duration_us, db_us, view_us,
-                    cache_us, http_us, app_us, span_count, allocations, has_n_plus_one, sample_reason, release_name, platform,
+                    cache_us, http_us, app_us, span_count, allocations, allocations_approximate, gc_us, has_n_plus_one, sample_reason, release_name, platform,
                     EXISTS(
                         SELECT 1 FROM apm_profiles p
                         WHERE p.transaction_id = apm_traces.event_id
@@ -1261,11 +1290,13 @@ impl Store {
                         "app_ms": round2(r.get::<_, i64>(10)? as f64 / 1000.0),
                         "span_count": r.get::<_, i64>(11)?,
                         "allocations": r.get::<_, i64>(12)?.max(0) as u64,
-                        "has_n_plus_one": r.get::<_, i64>(13)? != 0,
-                        "sample_reason": r.get::<_, String>(14)?,
-                        "release": r.get::<_, Option<String>>(15)?,
-                        "platform": r.get::<_, String>(16)?,
-                        "has_profile": r.get::<_, i64>(17)? != 0,
+                        "allocations_approximate": r.get::<_, i64>(13)? != 0,
+                        "gc_ms": round2(r.get::<_, i64>(14)?.max(0) as f64 / 1000.0),
+                        "has_n_plus_one": r.get::<_, i64>(15)? != 0,
+                        "sample_reason": r.get::<_, String>(16)?,
+                        "release": r.get::<_, Option<String>>(17)?,
+                        "platform": r.get::<_, String>(18)?,
+                        "has_profile": r.get::<_, i64>(19)? != 0,
                     }))
                 },
             )?
@@ -1293,6 +1324,8 @@ impl Store {
         let user_misery = round4(total_hist.user_misery(1_200_000));
         let apdex = round4(total_hist.apdex(300_000));
         let avg_allocations = (sum_allocations as f64 / cnt).round() as u64;
+        let allocations_approximate = count > 0 && approx_alloc_count >= count;
+        let avg_gc_ms = round2((sum_gc_us as f64 / cnt) / 1000.0);
 
         Ok(Some(json!({
             "project_id": q.project_id,
@@ -1311,7 +1344,9 @@ impl Store {
             "user_misery": user_misery,
             "apdex": apdex,
             "avg_allocations": avg_allocations,
-            "high_allocations": self.high_allocations_warn > 0 && avg_allocations >= self.high_allocations_warn,
+            "allocations_approximate": allocations_approximate,
+            "avg_gc_ms": avg_gc_ms,
+            "high_allocations": !allocations_approximate && self.high_allocations_warn > 0 && avg_allocations >= self.high_allocations_warn,
             "segments": segments,
             "breakdown_ms": {
                 "db": round2((sum_db_us as f64 / cnt) / 1000.0),
@@ -1319,6 +1354,7 @@ impl Store {
                 "cache": round2((sum_cache_us as f64 / cnt) / 1000.0),
                 "http": round2((sum_http_us as f64 / cnt) / 1000.0),
                 "app": round2((sum_app_us as f64 / cnt) / 1000.0),
+                "gc": avg_gc_ms,
             },
             "histogram": total_hist.distribution(),
             "timeseries": timeseries,
@@ -1394,7 +1430,7 @@ impl Store {
             .query_row(
                 "SELECT event_id, project_id, trace_id, transaction_name, segment, environment, release_name,
                         platform, op, status, timestamp_ms, duration_us, db_us, view_us, cache_us, http_us,
-                        app_us, span_count, allocations, has_n_plus_one, sample_reason, payload_zstd
+                        app_us, span_count, allocations, allocations_approximate, gc_us, has_n_plus_one, sample_reason, payload_zstd
                  FROM apm_traces
                  WHERE event_id = ?1 OR trace_id = ?1
                  ORDER BY timestamp_ms DESC
@@ -1421,9 +1457,11 @@ impl Store {
                         app_us: r.get::<_, i64>(16)?.max(0) as u64,
                         span_count: r.get::<_, i64>(17)?.max(0) as u32,
                         allocations: r.get::<_, i64>(18)?.max(0) as u64,
-                        has_n_plus_one: r.get::<_, i64>(19)? != 0,
-                        sample_reason: r.get(20)?,
-                        payload_zstd: r.get(21)?,
+                        allocations_approximate: r.get::<_, i64>(19)? != 0,
+                        gc_us: r.get::<_, i64>(20)?.max(0) as u64,
+                        has_n_plus_one: r.get::<_, i64>(21)? != 0,
+                        sample_reason: r.get(22)?,
+                        payload_zstd: r.get(23)?,
                     })
                 },
             )
@@ -1497,9 +1535,12 @@ impl Store {
                 "cache": round2(trace.cache_us as f64 / 1000.0),
                 "http": round2(trace.http_us as f64 / 1000.0),
                 "app": round2(trace.app_us as f64 / 1000.0),
+                "gc": round2(trace.gc_us as f64 / 1000.0),
             },
             "span_count": trace.span_count,
             "allocations": trace.allocations,
+            "allocations_approximate": trace.allocations_approximate,
+            "gc_ms": round2(trace.gc_us as f64 / 1000.0),
             "has_n_plus_one": trace.has_n_plus_one,
             "sample_reason": trace.sample_reason,
             "linked_errors": linked_errors,

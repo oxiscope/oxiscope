@@ -26,6 +26,13 @@ pub struct OtlpDecoded {
     pub span_count: usize,
 }
 
+#[derive(Debug, Default)]
+pub struct OtlpRawBatch {
+    pub spans: Vec<OtlpSpan>,
+    pub events: Vec<Value>,
+    pub span_count: usize,
+}
+
 pub fn encode_otlp_response_proto(rejected_spans: i64) -> Vec<u8> {
     let resp = wire::ExportTraceServiceResponse {
         partial_success: if rejected_spans > 0 {
@@ -179,6 +186,20 @@ pub fn decode_otlp_traces(
     encoding: &str,
     content_type: &str,
 ) -> Result<OtlpDecoded, DecodeError> {
+    let raw = decode_otlp_trace_batch(body, encoding, content_type)?;
+    let transactions = assemble_transactions(raw.spans);
+    Ok(OtlpDecoded {
+        transactions,
+        events: raw.events,
+        span_count: raw.span_count,
+    })
+}
+
+pub fn decode_otlp_trace_batch(
+    body: &[u8],
+    encoding: &str,
+    content_type: &str,
+) -> Result<OtlpRawBatch, DecodeError> {
     let decoded = decompress_if_needed(
         body,
         encoding,
@@ -194,13 +215,18 @@ pub fn decode_otlp_traces(
     let is_json =
         ct.contains("json") || (ct.is_empty() && decoded.trim_ascii_start().starts_with(b"{"));
 
-    let normalized_spans = if is_json {
+    let mut spans = if is_json {
         parse_json_otlp(&decoded)?
     } else {
         parse_proto_otlp(&decoded)?
     };
-
-    build_transactions_and_events(normalized_spans)
+    let span_count = spans.len();
+    let events = extract_span_events(&mut spans);
+    Ok(OtlpRawBatch {
+        spans,
+        events,
+        span_count,
+    })
 }
 
 pub fn decode_otlp_logs(
@@ -364,17 +390,17 @@ fn parse_json_otlp_logs(bytes: &[u8]) -> Result<Vec<ExtractedLog>, DecodeError> 
     Ok(out)
 }
 
-#[derive(Clone)]
-struct NormSpan {
-    trace_id: String,
-    span_id: String,
-    parent_span_id: String,
+#[derive(Clone, Debug)]
+pub struct OtlpSpan {
+    pub trace_id: String,
+    pub span_id: String,
+    pub parent_span_id: String,
     name: String,
-    kind: i32,
+    pub kind: i32,
     start_ns: u64,
     end_ns: u64,
     status_code: i32,
-    service_name: String,
+    pub service_name: String,
     environment: String,
     release: Option<String>,
     platform: String,
@@ -382,14 +408,14 @@ struct NormSpan {
     events: Vec<NormEvent>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct NormEvent {
     time_ns: u64,
     name: String,
     attrs: HashMap<String, Value>,
 }
 
-fn parse_proto_otlp(bytes: &[u8]) -> Result<Vec<NormSpan>, DecodeError> {
+fn parse_proto_otlp(bytes: &[u8]) -> Result<Vec<OtlpSpan>, DecodeError> {
     let req = wire::ExportTraceServiceRequest::decode(bytes)
         .map_err(|_| DecodeError("invalid OTLP protobuf"))?;
     let mut out = Vec::new();
@@ -418,7 +444,7 @@ fn parse_proto_otlp(bytes: &[u8]) -> Result<Vec<NormSpan>, DecodeError> {
                         attrs: kvs_to_map(ev.attributes),
                     })
                     .collect();
-                out.push(NormSpan {
+                out.push(OtlpSpan {
                     trace_id,
                     span_id,
                     parent_span_id,
@@ -440,7 +466,7 @@ fn parse_proto_otlp(bytes: &[u8]) -> Result<Vec<NormSpan>, DecodeError> {
     Ok(out)
 }
 
-fn parse_json_otlp(bytes: &[u8]) -> Result<Vec<NormSpan>, DecodeError> {
+fn parse_json_otlp(bytes: &[u8]) -> Result<Vec<OtlpSpan>, DecodeError> {
     let req: json_wire::ExportTraceServiceRequest =
         serde_json::from_slice(bytes).map_err(|_| DecodeError("invalid OTLP JSON"))?;
     let mut out = Vec::new();
@@ -479,7 +505,7 @@ fn parse_json_otlp(bytes: &[u8]) -> Result<Vec<NormSpan>, DecodeError> {
                         attrs: json_kvs_to_map(ev.attributes),
                     })
                     .collect();
-                out.push(NormSpan {
+                out.push(OtlpSpan {
                     trace_id,
                     span_id,
                     parent_span_id,
@@ -501,13 +527,18 @@ fn parse_json_otlp(bytes: &[u8]) -> Result<Vec<NormSpan>, DecodeError> {
     Ok(out)
 }
 
-fn build_transactions_and_events(spans: Vec<NormSpan>) -> Result<OtlpDecoded, DecodeError> {
-    let span_count = spans.len();
-    let mut by_trace: HashMap<String, Vec<NormSpan>> = HashMap::new();
-    let mut error_events = Vec::new();
+pub fn span_is_local_root_candidate(spans: &[OtlpSpan]) -> bool {
+    let span_ids: HashSet<&str> = spans.iter().map(|s| s.span_id.as_str()).collect();
+    spans.iter().any(|s| {
+        s.parent_span_id.is_empty()
+            || (matches!(s.kind, 2 | 5) && !span_ids.contains(s.parent_span_id.as_str()))
+    })
+}
 
+fn extract_span_events(spans: &mut [OtlpSpan]) -> Vec<Value> {
+    let mut error_events = Vec::new();
     for span in spans {
-        for ev in &span.events {
+        for ev in std::mem::take(&mut span.events) {
             if ev.name == "exception" {
                 let exc_type = attr_str(&ev.attrs, "exception.type").unwrap_or("OtelException");
                 let exc_val = attr_str(&ev.attrs, "exception.message").unwrap_or(&span.name);
@@ -519,12 +550,12 @@ fn build_transactions_and_events(spans: Vec<NormSpan>) -> Result<OtlpDecoded, De
                     "platform": span.platform,
                     "environment": span.environment,
                     "release": span.release,
-                    "transaction": transaction_name_for_span(&span),
+                    "transaction": transaction_name_for_span(span),
                     "contexts": {
                         "trace": {
                             "trace_id": span.trace_id,
                             "span_id": span.span_id,
-                            "op": sentry_op_for_span(&span),
+                            "op": sentry_op_for_span(span),
                         }
                     },
                     "tags": {
@@ -545,6 +576,13 @@ fn build_transactions_and_events(spans: Vec<NormSpan>) -> Result<OtlpDecoded, De
                 error_events.push(err_ev);
             }
         }
+    }
+    error_events
+}
+
+pub fn assemble_transactions(spans: Vec<OtlpSpan>) -> Vec<ExtractedTransaction> {
+    let mut by_trace: HashMap<String, Vec<OtlpSpan>> = HashMap::new();
+    for span in spans {
         by_trace
             .entry(span.trace_id.clone())
             .or_default()
@@ -552,7 +590,17 @@ fn build_transactions_and_events(spans: Vec<NormSpan>) -> Result<OtlpDecoded, De
     }
 
     let mut transactions = Vec::with_capacity(by_trace.len());
-    for (trace_id, mut group) in by_trace {
+    for (trace_id, raw_group) in by_trace {
+        let mut dedup: HashMap<String, usize> = HashMap::with_capacity(raw_group.len());
+        let mut group: Vec<OtlpSpan> = Vec::with_capacity(raw_group.len());
+        for span in raw_group {
+            if let Some(&idx) = dedup.get(&span.span_id) {
+                group[idx] = span;
+            } else {
+                dedup.insert(span.span_id.clone(), group.len());
+                group.push(span);
+            }
+        }
         let span_ids: HashSet<&str> = group.iter().map(|s| s.span_id.as_str()).collect();
         // Choose a root span in priority: no parent_span_id (or external parent),
         // preferring SERVER/CONSUMER spans, falling back to earliest start time.
@@ -740,17 +788,17 @@ fn build_transactions_and_events(spans: Vec<NormSpan>) -> Result<OtlpDecoded, De
             allocations: dialect::extract_allocations_from_hashmap(&root.attrs)
                 .unwrap_or(0)
                 .max(metrics.span_allocations),
+            allocations_approximate: dialect::extract_allocations_approximate_from_hashmap(
+                &root.attrs,
+            ),
+            gc_us: dialect::extract_gc_us_from_hashmap(&root.attrs).unwrap_or(0),
             has_n_plus_one: metrics.has_n_plus_one,
             sql_groups: metrics.sql_groups,
             raw_payload: synthesized.to_string().into_bytes(),
         });
     }
 
-    Ok(OtlpDecoded {
-        transactions,
-        events: error_events,
-        span_count,
-    })
+    transactions
 }
 
 fn extract_resource_meta(
@@ -777,7 +825,7 @@ fn extract_resource_meta(
     (service_name, environment, release, platform)
 }
 
-fn transaction_name_for_span(span: &NormSpan) -> String {
+fn transaction_name_for_span(span: &OtlpSpan) -> String {
     if let Some(route) = attr_str(&span.attrs, "http.route") {
         let method = attr_str(&span.attrs, "http.request.method")
             .or_else(|| attr_str(&span.attrs, "http.method"))
@@ -805,7 +853,7 @@ fn transaction_name_for_span(span: &NormSpan) -> String {
     }
 }
 
-fn sentry_op_for_span(span: &NormSpan) -> String {
+fn sentry_op_for_span(span: &OtlpSpan) -> String {
     if attr_str(&span.attrs, "http.request.method").is_some()
         || attr_str(&span.attrs, "http.method").is_some()
         || attr_str(&span.attrs, "http.route").is_some()
@@ -836,7 +884,7 @@ fn db_system_attr(attrs: &HashMap<String, Value>) -> Option<&str> {
     attr_str(attrs, "db.system").or_else(|| attr_str(attrs, "db.system.name"))
 }
 
-fn child_op_for_span(span: &NormSpan) -> String {
+fn child_op_for_span(span: &OtlpSpan) -> String {
     let db_system = db_system_attr(&span.attrs);
     let has_db_attr = db_system.is_some()
         || attr_str(&span.attrs, "db.query.text").is_some()

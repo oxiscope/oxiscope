@@ -14,15 +14,16 @@ use oxi_catalog::{
 use oxi_ingest::{
     apm::{ClientReport, ExtractedCheckIn, ExtractedTransaction, LatencyHistogram, SessionBucket},
     logs::ExtractedLog,
+    otlp::{OtlpSpan, assemble_transactions, span_is_local_root_candidate},
     profile::ExtractedProfile,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex, Weak,
+        atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
         mpsc,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -45,6 +46,7 @@ pub struct ApmConfig {
     pub high_allocations_warn: u64,
     pub high_allocations_critical: u64,
     pub max_logs_per_sec: usize,
+    pub otlp_trace_idle: Duration,
     pub ui_dir: Option<std::path::PathBuf>,
     pub mcp_allow_writes: bool,
 }
@@ -66,6 +68,7 @@ impl Default for ApmConfig {
             high_allocations_warn: HIGH_ALLOCATIONS_WARN,
             high_allocations_critical: HIGH_ALLOCATIONS_CRITICAL,
             max_logs_per_sec: 2000,
+            otlp_trace_idle: Duration::from_millis(5000),
             ui_dir: None,
             mcp_allow_writes: false,
         }
@@ -231,6 +234,8 @@ struct RollupAcc {
     sum_http_us: u64,
     sum_app_us: u64,
     sum_allocations: u64,
+    approx_alloc_count: u64,
+    sum_gc_us: u64,
     histogram: LatencyHistogram,
 }
 
@@ -613,6 +618,10 @@ impl ApmAggregator {
                 entry.sum_http_us = entry.sum_http_us.saturating_add(tx.http_us);
                 entry.sum_app_us = entry.sum_app_us.saturating_add(tx.app_us);
                 entry.sum_allocations = entry.sum_allocations.saturating_add(tx.allocations);
+                if tx.allocations_approximate {
+                    entry.approx_alloc_count = entry.approx_alloc_count.saturating_add(1);
+                }
+                entry.sum_gc_us = entry.sum_gc_us.saturating_add(tx.gc_us);
                 entry.histogram.record_us(tx.duration_us);
                 entry.count
             };
@@ -734,6 +743,8 @@ impl ApmAggregator {
                     app_us: tx.app_us,
                     span_count: tx.span_count,
                     allocations: tx.allocations,
+                    allocations_approximate: tx.allocations_approximate,
+                    gc_us: tx.gc_us,
                     has_n_plus_one: tx.has_n_plus_one,
                     sample_reason: reason.to_owned(),
                     payload_zstd,
@@ -844,7 +855,8 @@ fn choose_sample_reason(
         "error"
     } else if tx.has_n_plus_one {
         "n_plus_one"
-    } else if shared.config.high_allocations_warn > 0
+    } else if !tx.allocations_approximate
+        && shared.config.high_allocations_warn > 0
         && tx.allocations >= shared.config.high_allocations_warn
     {
         "high_allocations"
@@ -897,6 +909,8 @@ fn flush_once(store: &mut Store, shared: &SharedState) -> anyhow::Result<ApmFlus
                 sum_http_us: acc.sum_http_us,
                 sum_app_us: acc.sum_app_us,
                 sum_allocations: acc.sum_allocations,
+                approx_alloc_count: acc.approx_alloc_count,
+                sum_gc_us: acc.sum_gc_us,
                 histogram: acc.histogram,
             });
         }
@@ -1048,13 +1062,140 @@ fn now_millis() -> i64 {
         .unwrap_or(0)
 }
 
+const FORWARD_OUTBOX_MAX_BYTES: u64 = 64 * 1024 * 1024;
+const FORWARD_OUTBOX_MAX_ATTEMPTS: u32 = 8;
+
+struct ForwardWork {
+    body: String,
+    event_count: usize,
+}
+
+#[derive(Default)]
+struct ForwarderCounters {
+    forwarded: AtomicU64,
+    retried: AtomicU64,
+    failed: AtomicU64,
+    dropped: AtomicU64,
+    pending: AtomicU64,
+    pending_bytes: AtomicU64,
+    rate_limited_until_ms: AtomicI64,
+    in_failure_streak: AtomicBool,
+}
+
+impl ForwarderCounters {
+    fn log_streak_failure(&self, detail: &str) {
+        if !self.in_failure_streak.swap(true, Ordering::Relaxed) {
+            eprintln!("error-forwarder delivery failed: {detail}");
+        }
+    }
+
+    fn clear_streak(&self) {
+        self.in_failure_streak.store(false, Ordering::Relaxed);
+    }
+
+    fn set_pending(&self, events: u64, bytes: u64) {
+        self.pending.store(events, Ordering::Relaxed);
+        self.pending_bytes.store(bytes, Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn parse_sentry_rate_limit_header(raw: &str) -> Option<u64> {
+    let mut max_sec: Option<u64> = None;
+    for entry in raw.split(',') {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.split(':');
+        let Some(secs_str) = parts.next() else {
+            continue;
+        };
+        let Ok(secs) = secs_str.trim().parse::<u64>() else {
+            continue;
+        };
+        let cats = parts.next().unwrap_or("").trim();
+        let applies = cats.is_empty()
+            || cats.split(';').any(|cat| {
+                let c = cat.trim().to_ascii_lowercase();
+                c.is_empty() || c == "error" || c == "default"
+            });
+        if applies && secs > 0 {
+            max_sec = Some(max_sec.map_or(secs, |m| m.max(secs)));
+        }
+    }
+    max_sec.map(|s| s.saturating_mul(1000))
+}
+
+fn parse_retry_delay_ms(
+    headers: &reqwest::header::HeaderMap,
+    default_on_429_ms: Option<u64>,
+) -> Option<u64> {
+    if let Some(rl) = headers
+        .get("x-sentry-rate-limits")
+        .and_then(|v| v.to_str().ok())
+        && let Some(ms) = parse_sentry_rate_limit_header(rl)
+    {
+        return Some(ms);
+    }
+    if let Some(ra) = headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        && let Ok(secs) = ra.trim().parse::<u64>()
+        && secs > 0
+    {
+        return Some(secs.saturating_mul(1000));
+    }
+    default_on_429_ms
+}
+
+fn build_forward_envelope_body(events: &[Value]) -> String {
+    let mut body = String::from("{}\n");
+    for ev in events {
+        let line = ev.to_string();
+        body.push_str(&format!(
+            "{{\"type\":\"event\",\"length\":{}}}\n{}\n",
+            line.len(),
+            line
+        ));
+    }
+    body
+}
+
 #[derive(Clone)]
 pub struct ErrorForwarder {
-    tx: tokio::sync::mpsc::Sender<Vec<Value>>,
+    tx: tokio::sync::mpsc::Sender<ForwardWork>,
+    counters: Arc<ForwarderCounters>,
 }
 
 impl ErrorForwarder {
-    pub fn start(dsn_str: &str) -> anyhow::Result<Self> {
+    pub fn disabled_stats() -> Value {
+        json!({
+            "enabled": false,
+            "forwarded": 0,
+            "retried": 0,
+            "failed": 0,
+            "dropped": 0,
+            "pending": 0,
+            "pending_bytes": 0,
+            "rate_limited": false,
+        })
+    }
+
+    pub fn stats(&self) -> Value {
+        let until_ms = self.counters.rate_limited_until_ms.load(Ordering::Relaxed);
+        json!({
+            "enabled": true,
+            "forwarded": self.counters.forwarded.load(Ordering::Relaxed),
+            "retried": self.counters.retried.load(Ordering::Relaxed),
+            "failed": self.counters.failed.load(Ordering::Relaxed),
+            "dropped": self.counters.dropped.load(Ordering::Relaxed),
+            "pending": self.counters.pending.load(Ordering::Relaxed),
+            "pending_bytes": self.counters.pending_bytes.load(Ordering::Relaxed),
+            "rate_limited": now_millis() < until_ms,
+        })
+    }
+
+    pub fn start(dsn_str: &str, store: Option<Store>) -> anyhow::Result<Self> {
         let dsn = url::Url::parse(dsn_str)?;
         anyhow::ensure!(
             matches!(dsn.scheme(), "http" | "https") && !dsn.username().is_empty(),
@@ -1076,37 +1217,480 @@ impl ErrorForwarder {
             .timeout(Duration::from_secs(5))
             .build()?;
 
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<Value>>(256);
+        let counters = Arc::new(ForwarderCounters::default());
+        let shared_store = if let Some(s) = store {
+            let (ev, bytes) = s.forward_outbox_counts()?;
+            counters.set_pending(ev, bytes);
+            Some(Arc::new(Mutex::new(s)))
+        } else {
+            None
+        };
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<ForwardWork>(512);
+        let worker_counters = counters.clone();
         tokio::spawn(async move {
-            while let Some(events) = rx.recv().await {
-                if events.is_empty() {
-                    continue;
+            let mut retry_tick = tokio::time::interval(Duration::from_millis(200));
+            retry_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+            loop {
+                let mut incoming = Vec::new();
+                tokio::select! {
+                    maybe_work = rx.recv() => {
+                        match maybe_work {
+                            Some(first) => {
+                                incoming.push(first);
+                                while incoming.len() < 16 {
+                                    match rx.try_recv() {
+                                        Ok(w) => incoming.push(w),
+                                        Err(_) => break,
+                                    }
+                                }
+                            }
+                            None => break,
+                        }
+                    }
+                    _ = retry_tick.tick() => {}
                 }
-                let mut body = String::from("{}\n");
-                for ev in &events {
-                    let line = ev.to_string();
-                    body.push_str(&format!(
-                        "{{\"type\":\"event\",\"length\":{}}}\n{}\n",
-                        line.len(),
-                        line
-                    ));
+
+                if let Some(ref db) = shared_store {
+                    if !incoming.is_empty() {
+                        let c = worker_counters.clone();
+                        let db_cl = db.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            if let Ok(mut guard) = db_cl.lock() {
+                                let now = now_millis();
+                                for w in incoming {
+                                    match guard.forward_outbox_enqueue(
+                                        &w.body,
+                                        w.event_count,
+                                        now,
+                                        FORWARD_OUTBOX_MAX_BYTES,
+                                    ) {
+                                        Ok((true, ev, bytes)) => c.set_pending(ev, bytes),
+                                        Ok((false, ev, bytes)) => {
+                                            c.set_pending(ev, bytes);
+                                            c.dropped
+                                                .fetch_add(w.event_count as u64, Ordering::Relaxed);
+                                            c.log_streak_failure("outbox capacity exceeded");
+                                        }
+                                        Err(e) => {
+                                            c.dropped
+                                                .fetch_add(w.event_count as u64, Ordering::Relaxed);
+                                            c.log_streak_failure(&format!(
+                                                "outbox enqueue failed: {e}"
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        })
+                        .await;
+                    }
+
+                    let now = now_millis();
+                    if now
+                        < worker_counters
+                            .rate_limited_until_ms
+                            .load(Ordering::Relaxed)
+                    {
+                        continue;
+                    }
+
+                    let db_due = db.clone();
+                    let due = tokio::task::spawn_blocking(move || {
+                        db_due
+                            .lock()
+                            .ok()
+                            .and_then(|g| g.forward_outbox_due(now, 8).ok())
+                            .unwrap_or_default()
+                    })
+                    .await
+                    .unwrap_or_default();
+
+                    for row in due {
+                        let attempt_now = now_millis();
+                        if attempt_now
+                            < worker_counters
+                                .rate_limited_until_ms
+                                .load(Ordering::Relaxed)
+                        {
+                            break;
+                        }
+                        let resp = client
+                            .post(&target_url)
+                            .header("content-type", "application/x-sentry-envelope")
+                            .header("x-sentry-auth", &auth_header)
+                            .body(row.payload)
+                            .send()
+                            .await;
+
+                        match resp {
+                            Ok(r) if r.status().is_success() => {
+                                if let Some(ms) = parse_retry_delay_ms(r.headers(), None) {
+                                    worker_counters
+                                        .rate_limited_until_ms
+                                        .fetch_max(now_millis() + ms as i64, Ordering::Relaxed);
+                                }
+                                let db_done = db.clone();
+                                let row_id = row.id;
+                                if let Ok(Ok((ev, bytes))) =
+                                    tokio::task::spawn_blocking(move || {
+                                        db_done
+                                            .lock()
+                                            .map_err(|_| anyhow::anyhow!("store mutex poisoned"))
+                                            .and_then(|mut g| g.forward_outbox_complete(&[row_id]))
+                                    })
+                                    .await
+                                {
+                                    worker_counters.set_pending(ev, bytes);
+                                }
+                                worker_counters
+                                    .forwarded
+                                    .fetch_add(row.event_count, Ordering::Relaxed);
+                                worker_counters.clear_streak();
+                            }
+                            Ok(r) if r.status() == reqwest::StatusCode::TOO_MANY_REQUESTS => {
+                                let delay_ms = parse_retry_delay_ms(r.headers(), Some(60_000))
+                                    .unwrap_or(60_000)
+                                    .clamp(100, 300_000);
+                                let until_ms = now_millis() + delay_ms as i64;
+                                worker_counters
+                                    .rate_limited_until_ms
+                                    .fetch_max(until_ms, Ordering::Relaxed);
+                                Self::handle_retryable_failure(
+                                    db,
+                                    &worker_counters,
+                                    row.id,
+                                    row.event_count,
+                                    row.attempts,
+                                    until_ms,
+                                    "HTTP 429 rate limited",
+                                )
+                                .await;
+                                break;
+                            }
+                            Ok(r)
+                                if r.status().is_client_error()
+                                    && r.status() != reqwest::StatusCode::REQUEST_TIMEOUT =>
+                            {
+                                let status_code = r.status().as_u16();
+                                let db_done = db.clone();
+                                let row_id = row.id;
+                                if let Ok(Ok((ev, bytes))) =
+                                    tokio::task::spawn_blocking(move || {
+                                        db_done
+                                            .lock()
+                                            .map_err(|_| anyhow::anyhow!("store mutex poisoned"))
+                                            .and_then(|mut g| g.forward_outbox_complete(&[row_id]))
+                                    })
+                                    .await
+                                {
+                                    worker_counters.set_pending(ev, bytes);
+                                }
+                                worker_counters
+                                    .failed
+                                    .fetch_add(row.event_count, Ordering::Relaxed);
+                                worker_counters
+                                    .dropped
+                                    .fetch_add(row.event_count, Ordering::Relaxed);
+                                worker_counters
+                                    .log_streak_failure(&format!("permanent HTTP {status_code}"));
+                            }
+                            Ok(r) => {
+                                let status_code = r.status().as_u16();
+                                let backoff_ms = 250u64
+                                    .saturating_mul(1u64 << row.attempts.min(8))
+                                    .min(60_000);
+                                Self::handle_retryable_failure(
+                                    db,
+                                    &worker_counters,
+                                    row.id,
+                                    row.event_count,
+                                    row.attempts,
+                                    now_millis() + backoff_ms as i64,
+                                    &format!("upstream HTTP {status_code}"),
+                                )
+                                .await;
+                            }
+                            Err(err) => {
+                                let backoff_ms = 250u64
+                                    .saturating_mul(1u64 << row.attempts.min(8))
+                                    .min(60_000);
+                                Self::handle_retryable_failure(
+                                    db,
+                                    &worker_counters,
+                                    row.id,
+                                    row.event_count,
+                                    row.attempts,
+                                    now_millis() + backoff_ms as i64,
+                                    &format!("transport error: {err}"),
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                } else {
+                    for w in incoming {
+                        match client
+                            .post(&target_url)
+                            .header("content-type", "application/x-sentry-envelope")
+                            .header("x-sentry-auth", &auth_header)
+                            .body(w.body)
+                            .send()
+                            .await
+                        {
+                            Ok(r) if r.status().is_success() => {
+                                worker_counters
+                                    .forwarded
+                                    .fetch_add(w.event_count as u64, Ordering::Relaxed);
+                                worker_counters.clear_streak();
+                            }
+                            Ok(r) => {
+                                worker_counters
+                                    .failed
+                                    .fetch_add(w.event_count as u64, Ordering::Relaxed);
+                                worker_counters
+                                    .dropped
+                                    .fetch_add(w.event_count as u64, Ordering::Relaxed);
+                                worker_counters
+                                    .log_streak_failure(&format!("HTTP {}", r.status().as_u16()));
+                            }
+                            Err(err) => {
+                                worker_counters
+                                    .failed
+                                    .fetch_add(w.event_count as u64, Ordering::Relaxed);
+                                worker_counters
+                                    .dropped
+                                    .fetch_add(w.event_count as u64, Ordering::Relaxed);
+                                worker_counters.log_streak_failure(&err.to_string());
+                            }
+                        }
+                    }
                 }
-                let _ = client
-                    .post(&target_url)
-                    .header("content-type", "application/x-sentry-envelope")
-                    .header("x-sentry-auth", &auth_header)
-                    .body(body)
-                    .send()
-                    .await;
             }
         });
 
-        Ok(Self { tx })
+        Ok(Self { tx, counters })
+    }
+
+    async fn handle_retryable_failure(
+        db: &Arc<Mutex<Store>>,
+        counters: &Arc<ForwarderCounters>,
+        row_id: i64,
+        event_count: u64,
+        attempts: u32,
+        next_attempt_ms: i64,
+        reason: &str,
+    ) {
+        counters.log_streak_failure(reason);
+        let db_cl = db.clone();
+        let next_attempts = attempts.saturating_add(1);
+        let res = tokio::task::spawn_blocking(move || {
+            db_cl
+                .lock()
+                .map_err(|_| anyhow::anyhow!("store mutex poisoned"))
+                .and_then(|mut g| {
+                    g.forward_outbox_reschedule_or_drop(
+                        row_id,
+                        next_attempts,
+                        FORWARD_OUTBOX_MAX_ATTEMPTS,
+                        next_attempt_ms,
+                    )
+                })
+        })
+        .await;
+        match res {
+            Ok(Ok((true, ev, bytes))) => {
+                counters.set_pending(ev, bytes);
+                counters.failed.fetch_add(event_count, Ordering::Relaxed);
+                counters.dropped.fetch_add(event_count, Ordering::Relaxed);
+            }
+            Ok(Ok((false, ev, bytes))) => {
+                counters.set_pending(ev, bytes);
+                counters.retried.fetch_add(event_count, Ordering::Relaxed);
+            }
+            _ => {}
+        }
     }
 
     pub fn forward(&self, events: Vec<Value>) {
-        if !events.is_empty() {
-            let _ = self.tx.try_send(events);
+        if events.is_empty() {
+            return;
+        }
+        let event_count = events.len();
+        let body = build_forward_envelope_body(&events);
+        if self.tx.try_send(ForwardWork { body, event_count }).is_err() {
+            self.counters
+                .dropped
+                .fetch_add(event_count as u64, Ordering::Relaxed);
+            self.counters
+                .log_streak_failure("forwarder channel saturated or closed");
+        }
+    }
+}
+
+const MAX_BUFFERED_OTLP_TRACES: usize = 4096;
+const MAX_BUFFERED_OTLP_SPANS: usize = 65536;
+const MAX_SPANS_PER_BUFFERED_TRACE: usize = 1024;
+
+type TraceBufferKey = (i64, String, String);
+
+struct BufferedOtlpTrace {
+    spans: Vec<OtlpSpan>,
+    last_seen: Instant,
+}
+
+#[derive(Default)]
+struct OtlpAssemblyState {
+    traces: HashMap<TraceBufferKey, BufferedOtlpTrace>,
+    total_spans: usize,
+}
+
+struct OtlpAssemblerInner {
+    idle: Duration,
+    apm: ApmAggregator,
+    state: Mutex<OtlpAssemblyState>,
+}
+
+#[derive(Clone)]
+pub struct OtlpTraceAssembler {
+    inner: Arc<OtlpAssemblerInner>,
+}
+
+impl OtlpTraceAssembler {
+    pub fn start(idle: Duration, apm: ApmAggregator) -> Self {
+        let inner = Arc::new(OtlpAssemblerInner {
+            idle,
+            apm,
+            state: Mutex::new(OtlpAssemblyState::default()),
+        });
+        if !idle.is_zero() {
+            let weak: Weak<OtlpAssemblerInner> = Arc::downgrade(&inner);
+            let tick = (idle / 2).clamp(Duration::from_millis(20), Duration::from_millis(250));
+            tokio::spawn(async move {
+                let mut interval = tokio::time::interval(tick);
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    interval.tick().await;
+                    let Some(strong) = weak.upgrade() else {
+                        break;
+                    };
+                    Self::flush_expired(&strong);
+                }
+            });
+        }
+        Self { inner }
+    }
+
+    pub fn ingest_spans(&self, project_id: i64, spans: Vec<OtlpSpan>) -> Result<(), ApmOverload> {
+        if spans.is_empty() {
+            return Ok(());
+        }
+        if self.inner.idle.is_zero() {
+            let txs = assemble_transactions(spans);
+            return self.inner.apm.record_telemetry(
+                project_id,
+                txs,
+                vec![],
+                vec![],
+                vec![],
+                vec![],
+            );
+        }
+
+        let mut grouped: HashMap<TraceBufferKey, Vec<OtlpSpan>> = HashMap::new();
+        for span in spans {
+            grouped
+                .entry((project_id, span.service_name.clone(), span.trace_id.clone()))
+                .or_default()
+                .push(span);
+        }
+
+        let now = Instant::now();
+        let mut ready: HashMap<i64, Vec<OtlpSpan>> = HashMap::new();
+        {
+            let mut state = self.inner.state.lock().expect("otlp assembler lock");
+            for (key, incoming) in grouped {
+                let (added, ready_now) = {
+                    let entry =
+                        state
+                            .traces
+                            .entry(key.clone())
+                            .or_insert_with(|| BufferedOtlpTrace {
+                                spans: Vec::new(),
+                                last_seen: now,
+                            });
+                    entry.last_seen = now;
+                    let prev_len = entry.spans.len();
+                    for s in incoming {
+                        if let Some(pos) = entry.spans.iter().position(|e| e.span_id == s.span_id) {
+                            entry.spans[pos] = s;
+                        } else {
+                            entry.spans.push(s);
+                        }
+                    }
+                    let added = entry.spans.len().saturating_sub(prev_len);
+                    let ready_now = span_is_local_root_candidate(&entry.spans)
+                        || entry.spans.len() >= MAX_SPANS_PER_BUFFERED_TRACE;
+                    (added, ready_now)
+                };
+                state.total_spans += added;
+                if ready_now && let Some(removed) = state.traces.remove(&key) {
+                    state.total_spans = state.total_spans.saturating_sub(removed.spans.len());
+                    ready.entry(key.0).or_default().extend(removed.spans);
+                }
+            }
+
+            while state.traces.len() > MAX_BUFFERED_OTLP_TRACES
+                || state.total_spans > MAX_BUFFERED_OTLP_SPANS
+            {
+                let Some(oldest_key) = state
+                    .traces
+                    .iter()
+                    .min_by_key(|(_, v)| v.last_seen)
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                if let Some(removed) = state.traces.remove(&oldest_key) {
+                    state.total_spans = state.total_spans.saturating_sub(removed.spans.len());
+                    ready.entry(oldest_key.0).or_default().extend(removed.spans);
+                }
+            }
+        }
+
+        for (pid, batch_spans) in ready {
+            let txs = assemble_transactions(batch_spans);
+            self.inner
+                .apm
+                .record_telemetry(pid, txs, vec![], vec![], vec![], vec![])?;
+        }
+        Ok(())
+    }
+
+    fn flush_expired(inner: &OtlpAssemblerInner) {
+        let now = Instant::now();
+        let mut expired: HashMap<i64, Vec<OtlpSpan>> = HashMap::new();
+        {
+            let mut state = inner.state.lock().expect("otlp assembler lock");
+            let keys: Vec<TraceBufferKey> = state
+                .traces
+                .iter()
+                .filter(|(_, v)| now.duration_since(v.last_seen) >= inner.idle)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for key in keys {
+                if let Some(removed) = state.traces.remove(&key) {
+                    state.total_spans = state.total_spans.saturating_sub(removed.spans.len());
+                    expired.entry(key.0).or_default().extend(removed.spans);
+                }
+            }
+        }
+        for (pid, spans) in expired {
+            let txs = assemble_transactions(spans);
+            let _ = inner
+                .apm
+                .record_telemetry(pid, txs, vec![], vec![], vec![], vec![]);
         }
     }
 }
@@ -1114,6 +1698,22 @@ impl ErrorForwarder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_sentry_rate_limit_headers() {
+        assert_eq!(
+            parse_sentry_rate_limit_header("60:error:organization"),
+            Some(60_000)
+        );
+        assert_eq!(
+            parse_sentry_rate_limit_header("10:transaction:project, 25::organization"),
+            Some(25_000)
+        );
+        assert_eq!(
+            parse_sentry_rate_limit_header("30:transaction:project"),
+            None
+        );
+    }
 
     #[test]
     fn computes_rfc2104_hmac_sha256_hex() {

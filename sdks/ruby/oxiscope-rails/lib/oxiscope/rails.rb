@@ -10,6 +10,28 @@ module Oxiscope
     SidekiqMiddleware = ::Oxiscope::SidekiqMiddleware
     OtelSpanProcessor = ::Oxiscope::OtelSpanProcessor
 
+    class NotificationSubscriber
+      STACK_KEY = :oxiscope_rails_notif_stack
+
+      def initialize(&block)
+        @handler = block
+      end
+
+      def start(_name, _id, _payload)
+        stack = (Thread.current[STACK_KEY] ||= [])
+        stack << [Process.clock_gettime(Process::CLOCK_MONOTONIC), ::Oxiscope.current_thread_allocations]
+      end
+
+      def finish(name, id, payload)
+        stack = Thread.current[STACK_KEY]
+        t0, a0 = stack&.pop
+        t1 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        a1 = a0 ? ::Oxiscope.current_thread_allocations : nil
+        alloc_delta = (a0 && a1) ? [a1 - a0, 0].max : nil
+        @handler.call([name, t0 || t1, t1, id, payload], alloc_delta)
+      end
+    end
+
     ::Oxiscope.register_internal_root(File.expand_path("..", __dir__))
     ::Oxiscope.on_request_start { Oxiscope::Rails.inject_rails_event_trace_context! }
 
@@ -29,14 +51,16 @@ module Oxiscope
 
         if defined?(::ActiveSupport::Notifications)
           @subscriptions ||= []
-          @sql_subscription = ::ActiveSupport::Notifications.subscribe("sql.active_record") do |*args|
-            handle_sql_notification(args)
+          @sql_subscriber = NotificationSubscriber.new do |args, alloc_delta|
+            handle_sql_notification(args, alloc_delta: alloc_delta)
           end
+          @sql_subscription = ::ActiveSupport::Notifications.subscribe("sql.active_record", @sql_subscriber)
           @subscriptions << @sql_subscription
           if config.capture_instantiation
-            @subscriptions << ::ActiveSupport::Notifications.subscribe("instantiation.active_record") do |*args|
-              handle_instantiation_notification(args)
+            inst_subscriber = NotificationSubscriber.new do |args, alloc_delta|
+              handle_instantiation_notification(args, alloc_delta: alloc_delta)
             end
+            @subscriptions << ::ActiveSupport::Notifications.subscribe("instantiation.active_record", inst_subscriber)
           end
         end
 
@@ -87,7 +111,7 @@ module Oxiscope
 
       private
 
-      def handle_sql_notification(args)
+      def handle_sql_notification(args, alloc_delta: nil)
         return unless config.enabled && config.capture_sql_stacktrace
 
         tx = ::Oxiscope.sentry_recording_transaction
@@ -116,6 +140,7 @@ module Oxiscope
         span.set_data("call_stack", frames)
         span.set_data("code.stacktrace", frames.join("\n"))
         span.set_data("oxiscope.category", "db")
+        span.set_data("oxiscope.allocations", alloc_delta) if alloc_delta
         if (top = ::Oxiscope.parse_top_frame(frames.first))
           cur_data = span.respond_to?(:data) && span.data.is_a?(Hash) ? span.data : {}
           span.set_data("code.filepath", top[0]) unless cur_data["code.filepath"]
@@ -146,14 +171,13 @@ module Oxiscope
           ::ActiveSupport::Notifications.unsubscribe(@sql_subscription)
           @subscriptions&.delete(@sql_subscription)
         end
-        @sql_subscription = ::ActiveSupport::Notifications.subscribe("sql.active_record") do |*args|
-          handle_sql_notification(args)
-        end
+        subscriber = @sql_subscriber || NotificationSubscriber.new { |args, alloc_delta| handle_sql_notification(args, alloc_delta: alloc_delta) }
+        @sql_subscription = ::ActiveSupport::Notifications.subscribe("sql.active_record", subscriber)
         @subscriptions ||= []
         @subscriptions << @sql_subscription
       end
 
-      def handle_instantiation_notification(args)
+      def handle_instantiation_notification(args, alloc_delta: nil)
         return unless config.enabled && config.capture_instantiation
 
         payload = args.last
@@ -164,6 +188,7 @@ module Oxiscope
           span = spans&.reverse_each&.find { |s| s.op.to_s == "instantiation.active_record" }
           span&.set_data("oxiscope.category", "db")
           span&.set_data("db.orm.record_count", payload[:record_count].to_i)
+          span&.set_data("oxiscope.allocations", alloc_delta) if alloc_delta
         end
       end
     end

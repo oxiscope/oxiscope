@@ -252,3 +252,181 @@ export class OxiscopeSpanProcessor {
     return Promise.resolve();
   }
 }
+
+const APM_ITEM_TYPES = new Set(["transaction", "profile", "span"]);
+
+function parseSentryDsn(dsnStr) {
+  const url = new URL(String(dsnStr));
+  const projectId = url.pathname.replace(/^\/+|\/+$/g, "");
+  const publicKey = url.username;
+  if (!projectId || !publicKey) {
+    throw new Error("oxiscopeDsn must be a valid Sentry DSN containing public key and project ID");
+  }
+  const basePath = `${url.protocol}//${url.host}`;
+  return {
+    dsn: String(dsnStr),
+    publicKey,
+    endpoint: `${basePath}/api/${projectId}/envelope/`,
+    authHeader: `Sentry sentry_version=7, sentry_key=${publicKey}`,
+  };
+}
+
+function serializeJsEnvelope(headers, items) {
+  const lines = [JSON.stringify(headers || {})];
+  for (const [itemHeaders, payload] of items) {
+    lines.push(JSON.stringify(itemHeaders || {}));
+    if (typeof payload === "string") {
+      lines.push(payload);
+    } else if (payload instanceof Uint8Array) {
+      lines.push(new TextDecoder().decode(payload));
+    } else {
+      lines.push(JSON.stringify(payload ?? {}));
+    }
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+/**
+ * Create a Sentry-compatible split transport that routes APM items
+ * (`transaction`, `profile`, `span`) to Oxiscope best-effort while keeping error
+ * events and other telemetry flowing untouched to the primary Sentry DSN.
+ */
+export function createSentrySplitTransport(options = {}) {
+  const {
+    oxiscopeDsn,
+    upstreamTransport,
+    upstreamTracesSampleRate = 0,
+    mirrorErrors = false,
+    enabled = isEnabledByDefault(),
+    fetchImpl = globalThis.fetch,
+  } = options;
+
+  if (!upstreamTransport || typeof upstreamTransport.send !== "function") {
+    throw new Error("createSentrySplitTransport requires an upstreamTransport with send(envelope)");
+  }
+
+  const parsedDsn = oxiscopeDsn ? parseSentryDsn(oxiscopeDsn) : null;
+  const stats = {
+    sent: 0,
+    failed: 0,
+    dropped: 0,
+    upstreamForwardedTransactions: 0,
+    upstreamDroppedTransactions: 0,
+    lastError: null,
+  };
+  const pendingOxiscope = new Set();
+
+  function trackOxiscopeSend(promise) {
+    const p = Promise.resolve(promise).finally(() => pendingOxiscope.delete(p));
+    pendingOxiscope.add(p);
+  }
+
+  return {
+    getStats() {
+      return { ...stats };
+    },
+    async send(envelope) {
+      if (!enabled || !parsedDsn || typeof fetchImpl !== "function") {
+        return upstreamTransport.send(envelope);
+      }
+
+      const [headers = {}, items = []] = Array.isArray(envelope) ? envelope : [{}, []];
+      const apmItems = [];
+      const otherItems = [];
+      for (const item of items) {
+        const itemType = item?.[0]?.type || "event";
+        if (APM_ITEM_TYPES.has(itemType)) {
+          apmItems.push(item);
+        } else {
+          otherItems.push(item);
+        }
+      }
+
+      const oxiscopeItems = mirrorErrors
+        ? [...apmItems, ...otherItems.filter((item) => (item?.[0]?.type || "event") === "event")]
+        : apmItems;
+
+      if (oxiscopeItems.length > 0) {
+        const oxiHeaders = { ...headers, dsn: parsedDsn.dsn };
+        if (oxiHeaders.trace && typeof oxiHeaders.trace === "object") {
+          oxiHeaders.trace = { ...oxiHeaders.trace, public_key: parsedDsn.publicKey };
+        }
+        const body = serializeJsEnvelope(oxiHeaders, oxiscopeItems);
+        const sendPromise = Promise.resolve()
+          .then(() =>
+            fetchImpl(parsedDsn.endpoint, {
+              method: "POST",
+              headers: {
+                "content-type": "application/x-sentry-envelope",
+                "x-sentry-auth": parsedDsn.authHeader,
+              },
+              body,
+            })
+          )
+          .then((res) => {
+            if (res && typeof res.ok === "boolean" && !res.ok) {
+              stats.failed += 1;
+              stats.dropped += 1;
+              stats.lastError = `HTTP ${res.status ?? "error"}`;
+              return;
+            }
+            stats.sent += 1;
+          })
+          .catch((err) => {
+            stats.failed += 1;
+            stats.dropped += 1;
+            stats.lastError = err instanceof Error ? err.message : String(err);
+          });
+        trackOxiscopeSend(sendPromise);
+      }
+
+      let keepUpstreamApm = false;
+      let rewrittenTrace = null;
+      const hasTransaction = apmItems.some((item) => item?.[0]?.type === "transaction");
+      const rawTargetRate =
+        typeof upstreamTracesSampleRate === "function"
+          ? Number(upstreamTracesSampleRate(headers))
+          : Number(upstreamTracesSampleRate);
+      const targetRate = Number.isFinite(rawTargetRate)
+        ? Math.min(1, Math.max(0, rawTargetRate))
+        : 0;
+
+      if (apmItems.length > 0 && targetRate > 0) {
+        const trace = headers.trace && typeof headers.trace === "object" ? headers.trace : null;
+        const parsedSdkRate = trace?.sample_rate != null ? Number(trace.sample_rate) : 1;
+        const sdkRate = Number.isFinite(parsedSdkRate) && parsedSdkRate > 0 ? parsedSdkRate : 1;
+        const effectiveRate = Math.min(targetRate, sdkRate);
+        const sampleRand = trace?.sample_rand != null ? Number(trace.sample_rand) : null;
+        keepUpstreamApm =
+          sampleRand != null && Number.isFinite(sampleRand)
+            ? sampleRand < effectiveRate
+            : Math.random() < (sdkRate >= 1 ? effectiveRate : effectiveRate / sdkRate);
+        if (keepUpstreamApm && trace) {
+          rewrittenTrace = { ...trace, sample_rate: String(effectiveRate) };
+        }
+      }
+
+      if (hasTransaction) {
+        if (keepUpstreamApm) {
+          stats.upstreamForwardedTransactions += 1;
+        } else {
+          stats.upstreamDroppedTransactions += 1;
+        }
+      }
+
+      const primaryItems = keepUpstreamApm ? [...otherItems, ...apmItems] : otherItems;
+      if (primaryItems.length === 0) {
+        return { statusCode: 200 };
+      }
+      const primaryHeaders = rewrittenTrace ? { ...headers, trace: rewrittenTrace } : headers;
+      return upstreamTransport.send([primaryHeaders, primaryItems]);
+    },
+    async flush(timeout) {
+      await Promise.allSettled([...pendingOxiscope]);
+      if (typeof upstreamTransport.flush === "function") {
+        return upstreamTransport.flush(timeout);
+      }
+      return true;
+    },
+  };
+}

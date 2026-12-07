@@ -41,6 +41,9 @@ struct ServeOptions {
     /// Interval between APM rollup flushes to SQLite in milliseconds.
     #[arg(long, env = "OXISCOPE_APM_FLUSH_MS", default_value_t = 1000, value_parser = clap::value_parser!(u64).range(50..=60000))]
     apm_flush_ms: u64,
+    /// Idle window (ms) to buffer split-batch OTLP spans while waiting for the root span (0 disables buffering).
+    #[arg(long, env = "OXISCOPE_OTLP_TRACE_IDLE_MS", default_value_t = 5000, value_parser = clap::value_parser!(u64).range(0..=60000))]
+    otlp_trace_idle_ms: u64,
     /// Optional upstream Sentry DSN to mirror error events asynchronously during migration.
     #[arg(long, env = "OXISCOPE_FORWARD_ERRORS_DSN")]
     forward_errors_dsn: Option<String>,
@@ -145,6 +148,8 @@ async fn run_serve(global: GlobalArgs, options: ServeOptions) -> anyhow::Result<
                 alert_base_url: global.base_url.clone(),
                 high_allocations_warn: options.high_allocations_warn,
                 high_allocations_critical: options.high_allocations_critical,
+                max_logs_per_sec: oxi_server::ApmConfig::default().max_logs_per_sec,
+                otlp_trace_idle: Duration::from_millis(options.otlp_trace_idle_ms),
                 ui_dir: options.ui_dir.or_else(|| {
                     let default_ui =
                         std::path::PathBuf::from("apps/oxiscope-app/.nsh/out/Oxiscope");

@@ -20,6 +20,7 @@ Gem::Specification.new do |spec|
     "rubygems_mfa_required" => "true"
   }
 
-  spec.files = Dir["lib/**/*.rb"] + ["README.md"]
+  spec.files = Dir["lib/**/*.rb", "ext/**/*.{c,h,rb}"] + ["README.md"]
+  spec.extensions = ["ext/oxiscope_native/extconf.rb"]
   spec.require_paths = ["lib"]
 end

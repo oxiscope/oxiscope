@@ -2,9 +2,32 @@
 
 require_relative "oxiscope/version"
 
+begin
+  require "oxiscope/oxiscope_native"
+rescue LoadError
+  # Native CRuby NEWOBJ counter extension is optional; GC.stat fallback applies.
+end
+
 module Oxiscope
+  autoload :SentrySplitTransport, "oxiscope/sentry_split_transport"
+
+  unless const_defined?(:NativeAllocations, false)
+    module NativeAllocations
+      module_function
+
+      def available?
+        false
+      end
+
+      def active?
+        false
+      end
+    end
+  end
+
   class Configuration
     DISABLED_VALUES = %w[false 0 no off].freeze
+    TRUE_VALUES = %w[true 1 yes on].freeze
 
     attr_accessor :enabled,
                   :app_root,
@@ -14,7 +37,11 @@ module Oxiscope
                   :capture_sql_stacktrace,
                   :capture_allocations,
                   :capture_instantiation,
-                  :sql_stacktrace_threshold_ms
+                  :sql_stacktrace_threshold_ms,
+                  :dsn,
+                  :upstream_traces_sample_rate,
+                  :mirror_errors,
+                  :native_allocations
 
     def initialize
       raw_enabled = ENV["OXISCOPE_ENABLED"].to_s.strip.downcase
@@ -28,11 +55,28 @@ module Oxiscope
       @capture_instantiation = true
       raw_threshold = ENV["OXISCOPE_SQL_STACKTRACE_THRESHOLD_MS"].to_s.strip
       @sql_stacktrace_threshold_ms = raw_threshold.empty? ? 0.0 : raw_threshold.to_f
+
+      raw_dsn = ENV["OXISCOPE_DSN"].to_s.strip
+      @dsn = raw_dsn.empty? ? nil : raw_dsn
+
+      raw_upstream_rate = ENV["OXISCOPE_UPSTREAM_TRACES_SAMPLE_RATE"].to_s.strip
+      @upstream_traces_sample_rate =
+        if raw_upstream_rate.empty?
+          0.0
+        else
+          raw_upstream_rate.to_f.clamp(0.0, 1.0)
+        end
+
+      raw_mirror = ENV["OXISCOPE_MIRROR_ERRORS"].to_s.strip.downcase
+      @mirror_errors = TRUE_VALUES.include?(raw_mirror)
+
+      raw_native = ENV["OXISCOPE_NATIVE_ALLOCATIONS"].to_s.strip.downcase
+      @native_allocations = raw_native.empty? || !DISABLED_VALUES.include?(raw_native)
     end
   end
 
-  # Rack middleware that measures per-request Ruby object allocation deltas and
-  # captures canonical response content-type tags onto active Sentry / OTel spans.
+  # Rack middleware that measures per-request Ruby object allocation deltas,
+  # GC time deltas, and canonical response content-type tags onto active Sentry / OTel spans.
   class RackMiddleware
     def initialize(app)
       @app = app
@@ -43,17 +87,30 @@ module Oxiscope
 
       Oxiscope.notify_request_start!
       capture_allocs = Oxiscope.config.capture_allocations && Oxiscope.recording_trace?
-      alloc_start = capture_allocs ? ::GC.stat(:total_allocated_objects) : 0
+      use_native = capture_allocs && Oxiscope.native_allocations_enabled?
+      alloc_start = if capture_allocs
+                      use_native ? Oxiscope::NativeAllocations.start! : ::GC.stat(:total_allocated_objects)
+                    else
+                      0
+                    end
+      gc_start = capture_allocs ? Oxiscope.read_gc_time_ms : 0
       response_headers = nil
       status, response_headers, body = @app.call(env)
       [status, response_headers, body]
     ensure
       if capture_allocs
-        alloc_delta = [::GC.stat(:total_allocated_objects) - alloc_start, 0].max
+        alloc_delta = if use_native
+                        Oxiscope::NativeAllocations.finish!(alloc_start)
+                      else
+                        [::GC.stat(:total_allocated_objects) - alloc_start, 0].max
+                      end
+        gc_time_ms = [Oxiscope.read_gc_time_ms - gc_start, 0].max
         content_type = extract_content_type(response_headers)
         Oxiscope.annotate_request_telemetry(
           allocations: alloc_delta,
-          content_type: content_type
+          content_type: content_type,
+          allocations_approximate: !use_native,
+          gc_time_ms: gc_time_ms
         )
       end
     end
@@ -79,12 +136,27 @@ module Oxiscope
 
       Oxiscope.notify_request_start!
       capture_allocs = Oxiscope.config.capture_allocations && Oxiscope.recording_trace?
-      alloc_start = capture_allocs ? ::GC.stat(:total_allocated_objects) : 0
+      use_native = capture_allocs && Oxiscope.native_allocations_enabled?
+      alloc_start = if capture_allocs
+                      use_native ? Oxiscope::NativeAllocations.start! : ::GC.stat(:total_allocated_objects)
+                    else
+                      0
+                    end
+      gc_start = capture_allocs ? Oxiscope.read_gc_time_ms : 0
       yield
     ensure
       if capture_allocs
-        alloc_delta = [::GC.stat(:total_allocated_objects) - alloc_start, 0].max
-        Oxiscope.annotate_request_telemetry(allocations: alloc_delta)
+        alloc_delta = if use_native
+                        Oxiscope::NativeAllocations.finish!(alloc_start)
+                      else
+                        [::GC.stat(:total_allocated_objects) - alloc_start, 0].max
+                      end
+        gc_time_ms = [Oxiscope.read_gc_time_ms - gc_start, 0].max
+        Oxiscope.annotate_request_telemetry(
+          allocations: alloc_delta,
+          allocations_approximate: !use_native,
+          gc_time_ms: gc_time_ms
+        )
       end
     end
   end
@@ -140,6 +212,24 @@ module Oxiscope
 
     def enabled?
       config.enabled == true
+    end
+
+    def native_allocations_enabled?
+      config.native_allocations == true &&
+        defined?(NativeAllocations) &&
+        NativeAllocations.available?
+    end
+
+    def current_thread_allocations
+      return nil unless native_allocations_enabled? && NativeAllocations.active?
+
+      NativeAllocations.current
+    end
+
+    def read_gc_time_ms
+      ::GC.stat(:time).to_i
+    rescue StandardError
+      0
     end
 
     def sentry_recording_transaction
@@ -217,6 +307,10 @@ module Oxiscope
     end
 
     def reset!
+      NativeAllocations.reset! if defined?(NativeAllocations) && NativeAllocations.respond_to?(:reset!)
+      if !autoload?(:SentrySplitTransport) && const_defined?(:SentrySplitTransport, false)
+        SentrySplitTransport.reset_stats!
+      end
       @installed = false
       @config = Configuration.new
     end
@@ -255,19 +349,26 @@ module Oxiscope
       frames
     end
 
-    def annotate_request_telemetry(allocations:, content_type: nil)
+    def annotate_request_telemetry(allocations:, content_type: nil, allocations_approximate: false, gc_time_ms: nil)
       return unless enabled?
 
       if (tx = sentry_recording_transaction)
-        tx.set_measurement("oxiscope.allocations", allocations, "none") if tx.respond_to?(:set_measurement)
-        tx.set_data("oxiscope.allocations", allocations) if tx.respond_to?(:set_data)
-        if content_type && tx.respond_to?(:set_data)
-          tx.set_data("http.response.content_type", content_type)
+        if tx.respond_to?(:set_measurement)
+          tx.set_measurement("oxiscope.allocations", allocations, "none")
+          tx.set_measurement("oxiscope.gc_time_ms", gc_time_ms, "millisecond") if gc_time_ms
+        end
+        if tx.respond_to?(:set_data)
+          tx.set_data("oxiscope.allocations", allocations)
+          tx.set_data("oxiscope.allocations_approximate", allocations_approximate)
+          tx.set_data("oxiscope.gc_time_ms", gc_time_ms) if gc_time_ms
+          tx.set_data("http.response.content_type", content_type) if content_type
         end
       end
 
       if (span = otel_recording_span)
         span.set_attribute("oxiscope.allocations", allocations)
+        span.set_attribute("oxiscope.allocations_approximate", allocations_approximate)
+        span.set_attribute("oxiscope.gc_time_ms", gc_time_ms) if gc_time_ms
         span.set_attribute("http.response.content_type", content_type) if content_type
       end
     end
@@ -280,7 +381,14 @@ module Oxiscope
         if sentry_recording_transaction
           ::Sentry.with_child_span(op: "middleware.rack", description: name.to_s) do |sp|
             sp&.set_data("oxiscope.category", "mw")
-            block.call
+            s0 = current_thread_allocations
+            begin
+              block.call
+            ensure
+              if s0 && sp && (s1 = current_thread_allocations)
+                sp.set_data("oxiscope.allocations", [s1 - s0, 0].max)
+              end
+            end
           end
         else
           block.call
@@ -289,7 +397,16 @@ module Oxiscope
 
       if defined?(::OpenTelemetry::Trace) && otel_recording_span
         tracer = ::OpenTelemetry.tracer_provider.tracer("oxiscope", VERSION)
-        tracer.in_span(name.to_s, attributes: { "oxiscope.category" => "mw" }) { run.call }
+        tracer.in_span(name.to_s, attributes: { "oxiscope.category" => "mw" }) do |sp|
+          s0 = current_thread_allocations
+          begin
+            run.call
+          ensure
+            if s0 && sp && sp.respond_to?(:set_attribute) && (s1 = current_thread_allocations)
+              sp.set_attribute("oxiscope.allocations", [s1 - s0, 0].max)
+            end
+          end
+        end
       else
         run.call
       end
@@ -306,7 +423,14 @@ module Oxiscope
             sp.set_data("graphql.operation.name", operation_name.to_s) unless operation_name.to_s.empty?
             sp.set_data("graphql.document", document.to_s) unless document.to_s.empty?
           end
-          block.call
+          s0 = current_thread_allocations
+          begin
+            block.call
+          ensure
+            if s0 && sp && (s1 = current_thread_allocations)
+              sp.set_data("oxiscope.allocations", [s1 - s0, 0].max)
+            end
+          end
         end
       else
         block.call

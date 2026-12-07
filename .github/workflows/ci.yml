@@ -39,6 +39,10 @@ jobs:
         with:
           ruby-version: "3.4"
       - run: |
+          ruby -C sdks/ruby/oxiscope/ext/oxiscope_native extconf.rb
+          make -C sdks/ruby/oxiscope/ext/oxiscope_native
+          mkdir -p sdks/ruby/oxiscope/lib/oxiscope
+          find sdks/ruby/oxiscope/ext/oxiscope_native -maxdepth 1 -type f \( -name 'oxiscope_native.so' -o -name 'oxiscope_native.bundle' \) -exec cp -f {} sdks/ruby/oxiscope/lib/oxiscope/ \;
           ruby -I sdks/ruby/oxiscope/lib:sdks/ruby/oxiscope/test sdks/ruby/oxiscope/test/oxiscope_test.rb
           ruby -I sdks/ruby/oxiscope/lib:sdks/ruby/oxiscope-rails/lib:sdks/ruby/oxiscope-rails/test sdks/ruby/oxiscope-rails/test/oxiscope_rails_test.rb
       - uses: actions/upload-artifact@v4

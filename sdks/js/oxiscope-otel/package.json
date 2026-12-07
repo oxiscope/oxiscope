@@ -1,6 +1,6 @@
 {
   "name": "@oxiscope/otel",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Thin OpenTelemetry SpanProcessor enricher for Oxiscope (clean V8 in-app stack traces, framework categories, Next.js & GraphQL hints)",
   "license": "Apache-2.0",
   "repository": {

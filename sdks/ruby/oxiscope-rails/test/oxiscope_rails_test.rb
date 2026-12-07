@@ -233,4 +233,43 @@ class OxiscopeRailsTest < Minitest::Test
   ensure
     Oxiscope.define_singleton_method(:extract_in_app_stack, orig_extract) if orig_extract
   end
+
+  def test_notification_subscriber_attaches_per_span_native_allocations
+    skip "native extension not built in current load path" unless Oxiscope.native_allocations_enabled?
+
+    Oxiscope::Rails.configure do |c|
+      c.app_root = File.expand_path("..", __dir__)
+      c.ignored_files = []
+    end
+
+    sql_span = FakeSentrySpan.new("db.sql.active_record", {}, "SELECT * FROM users")
+    inst_span = FakeSentrySpan.new("instantiation.active_record", {}, "User")
+    tx = FakeSentryTx.new({}, {}, FakeRecorder.new([sql_span, inst_span]))
+    scope = Struct.new(:tx).new(tx)
+    scope.define_singleton_method(:get_transaction) { self.tx }
+    sentry_mod = Module.new
+    sentry_mod.define_singleton_method(:get_current_scope) { scope }
+    Object.const_set(:Sentry, sentry_mod)
+
+    alloc_start = Oxiscope::NativeAllocations.start!
+    sql_sub = Oxiscope::Rails::NotificationSubscriber.new do |args, alloc_delta|
+      Oxiscope::Rails.send(:handle_sql_notification, args, alloc_delta: alloc_delta)
+    end
+    sql_sub.start("sql.active_record", "1", {})
+    Array.new(50) { +"sql_row" }
+    sql_sub.finish("sql.active_record", "1", { name: "User Load", sql: "SELECT * FROM users" })
+
+    inst_sub = Oxiscope::Rails::NotificationSubscriber.new do |args, alloc_delta|
+      Oxiscope::Rails.send(:handle_instantiation_notification, args, alloc_delta: alloc_delta)
+    end
+    inst_sub.start("instantiation.active_record", "2", {})
+    Array.new(30) { +"model_obj" }
+    inst_sub.finish("instantiation.active_record", "2", { record_count: 4 })
+
+    Oxiscope::NativeAllocations.finish!(alloc_start)
+
+    assert_operator sql_span.data["oxiscope.allocations"], :>=, 50
+    assert_operator inst_span.data["oxiscope.allocations"], :>=, 30
+    assert_equal 4, inst_span.data["db.orm.record_count"]
+  end
 end

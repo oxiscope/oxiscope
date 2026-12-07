@@ -5,7 +5,8 @@ Thin Rails integration for [`oxiscope`](https://rubygems.org/gems/oxiscope) ([Gi
 Built on top of the framework-free `oxiscope` core gem, `oxiscope-rails` plugs into **`sentry-ruby` / `sentry-rails`** or **`opentelemetry-sdk`** to emit canonical Oxiscope & OpenTelemetry attributes:
 
 - Clean multi-frame `in_app` SQL call stacks (`code.stacktrace`, `call_stack`) stripping `vendor/` & SDK wrappers
-- Per-request object allocation deltas (`GC.stat(:total_allocated_objects)` -> `oxiscope.allocations`)
+- Per-request and per-SQL/instantiation-span CRuby object allocation deltas (`oxiscope.allocations`, with `GC.stat` approximate fallback) plus `oxiscope.gc_time_ms`
+- Optional `Oxiscope::SentrySplitTransport` support (inherited from `oxiscope`) for zero-risk parallel adoption
 - Response content-type inference (`http.response.content_type`) for `<segment>` rollups (`json` / `html` / `error`)
 - Canonical category markers (`oxiscope.category`: `mw`, `db`) & GraphQL helpers
 

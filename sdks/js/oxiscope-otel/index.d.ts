@@ -40,3 +40,30 @@ export class OxiscopeSpanProcessor {
   forceFlush(): Promise<void>;
   shutdown(): Promise<void>;
 }
+
+export interface SentrySplitTransportStats {
+  sent: number;
+  failed: number;
+  dropped: number;
+  upstreamForwardedTransactions: number;
+  upstreamDroppedTransactions: number;
+  lastError: string | null;
+}
+
+export interface SentrySplitTransportOptions {
+  oxiscopeDsn?: string;
+  upstreamTransport: {
+    send(envelope: unknown): Promise<unknown>;
+    flush?(timeout?: number): Promise<boolean>;
+  };
+  upstreamTracesSampleRate?: number | ((headers: Record<string, unknown>) => number);
+  mirrorErrors?: boolean;
+  enabled?: boolean;
+  fetchImpl?: typeof globalThis.fetch;
+}
+
+export function createSentrySplitTransport(options: SentrySplitTransportOptions): {
+  getStats(): SentrySplitTransportStats;
+  send(envelope: unknown): Promise<unknown>;
+  flush(timeout?: number): Promise<boolean>;
+};

@@ -76,6 +76,8 @@ fn seed_rich_store(dir: &Path) -> (String, String, String) {
                 sum_http_us: 0,
                 sum_app_us: 2_000_000,
                 sum_allocations: 1000,
+                approx_alloc_count: 0,
+                sum_gc_us: 0,
                 histogram: hist,
             }],
             sql_rollups: vec![ApmSqlRollupDelta {
@@ -112,6 +114,8 @@ fn seed_rich_store(dir: &Path) -> (String, String, String) {
                 app_us: 400_000,
                 span_count: 22,
                 allocations: 0,
+                allocations_approximate: false,
+                gc_us: 0,
                 has_n_plus_one: true,
                 sample_reason: "error".into(),
                 payload_zstd: zstd::bulk::compress(raw_tx.as_bytes(), 1).unwrap(),

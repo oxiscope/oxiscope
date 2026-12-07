@@ -1671,6 +1671,8 @@ mod tests {
                     sum_http_us: 0,
                     sum_app_us: 22_000,
                     sum_allocations: 100,
+                    approx_alloc_count: 0,
+                    sum_gc_us: 0,
                     histogram: hist,
                 }],
                 sql_rollups: vec![oxi_catalog::apm::ApmSqlRollupDelta {
@@ -1709,6 +1711,8 @@ mod tests {
                     app_us: 22_000,
                     span_count: 40,
                     allocations: 0,
+                    allocations_approximate: false,
+                    gc_us: 0,
                     has_n_plus_one: true,
                     sample_reason: "n_plus_one".into(),
                     payload_zstd: zstd::bulk::compress(raw_tx.as_bytes(), 1).unwrap(),

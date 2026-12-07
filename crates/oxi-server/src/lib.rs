@@ -45,6 +45,7 @@ pub struct App {
     decode_slots: Arc<Semaphore>,
     inbox: inbox::Inbox,
     apm: apm::ApmAggregator,
+    otlp_assembler: apm::OtlpTraceAssembler,
     ingest_config: IngestConfig,
     apm_config: ApmConfig,
     forwarder: Option<apm::ErrorForwarder>,
@@ -97,11 +98,16 @@ impl App {
             apm_config.high_allocations_critical,
         );
         let apm = apm::ApmAggregator::start(apm_store, apm_config.clone(), notifier)?;
+        let otlp_assembler =
+            apm::OtlpTraceAssembler::start(apm_config.otlp_trace_idle, apm.clone());
         let forwarder = apm_config
             .forward_errors_dsn
             .as_deref()
             .filter(|s| !s.trim().is_empty())
-            .map(apm::ErrorForwarder::start)
+            .map(|dsn| -> anyhow::Result<apm::ErrorForwarder> {
+                let fwd_store = Store::open(store.directory())?;
+                apm::ErrorForwarder::start(dsn, Some(fwd_store))
+            })
             .transpose()?;
         Ok(Self {
             store: Arc::new(Mutex::new(store)),
@@ -114,6 +120,7 @@ impl App {
             decode_slots: Arc::new(Semaphore::new(apm_config.decode_slots)),
             inbox,
             apm,
+            otlp_assembler,
             ingest_config,
             apm_config,
             forwarder,
@@ -283,6 +290,7 @@ pub fn router(app: App) -> Router {
                     "max_transaction_bytes": oxi_ingest::MAX_TRANSACTION,
                     "trace_retention_days": app.apm_config.trace_retention_days,
                     "rollup_retention_days": app.apm_config.rollup_retention_days,
+                    "otlp_trace_idle_ms": app.apm_config.otlp_trace_idle.as_millis() as u64,
                     "retention": {
                         "trace_retention_days": app.apm_config.trace_retention_days,
                         "rollup_retention_days": app.apm_config.rollup_retention_days,
@@ -516,6 +524,10 @@ async fn queue(State(app): State<App>, headers: HeaderMap) -> Result<Json<Value>
     stats["high_allocations_warn"] = json!(app.apm_config.high_allocations_warn);
     stats["high_allocations_critical"] = json!(app.apm_config.high_allocations_critical);
     stats["indexing_errors_since_start"] = json!(app.inbox.indexing_errors());
+    stats["error_forwarder"] = app.forwarder.as_ref().map_or_else(
+        apm::ErrorForwarder::disabled_stats,
+        apm::ErrorForwarder::stats,
+    );
     Ok(Json(stats))
 }
 
@@ -942,7 +954,7 @@ async fn ingest_otlp_traces(
     };
     let decoded = match tokio::task::spawn_blocking(move || {
         let _slot = decode_slot;
-        oxi_ingest::otlp::decode_otlp_traces(&body, &encoding, &content_type)
+        oxi_ingest::otlp::decode_otlp_trace_batch(&body, &encoding, &content_type)
     })
     .await
     {
@@ -970,15 +982,8 @@ async fn ingest_otlp_traces(
         }
     }
 
-    if !decoded.transactions.is_empty()
-        && let Err(apm::ApmOverload) = app.apm.record_telemetry(
-            project_id,
-            decoded.transactions,
-            vec![],
-            vec![],
-            vec![],
-            vec![],
-        )
+    if !decoded.spans.is_empty()
+        && let Err(apm::ApmOverload) = app.otlp_assembler.ingest_spans(project_id, decoded.spans)
     {
         return rate_limited_transactions_response();
     }

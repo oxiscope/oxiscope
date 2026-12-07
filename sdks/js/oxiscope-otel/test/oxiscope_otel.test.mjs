@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   OxiscopeSpanProcessor,
   annotateGraphqlSpan,
+  createSentrySplitTransport,
   extractInAppStack,
   inferSpanCategory,
   parseStackFrame,
@@ -126,4 +127,73 @@ test("OxiscopeSpanProcessor skips disabled instances, non-recording spans, and s
     if (originalEnv === undefined) delete process.env.OXISCOPE_ENABLED;
     else process.env.OXISCOPE_ENABLED = originalEnv;
   }
+});
+
+test("createSentrySplitTransport splits APM to Oxiscope, isolates failures, and thins upstream", async () => {
+  const upstreamEnvelopes = [];
+  const oxiRequests = [];
+  let failOxi = false;
+
+  const transport = createSentrySplitTransport({
+    oxiscopeDsn: "http://oxikey@oxi.local:8080/1",
+    upstreamTracesSampleRate: 0.05,
+    upstreamTransport: {
+      async send(env) {
+        upstreamEnvelopes.push(env);
+        return { statusCode: 200 };
+      },
+    },
+    async fetchImpl(url, init) {
+      if (failOxi) throw new Error("connect ECONNREFUSED");
+      oxiRequests.push({ url, init });
+      return { ok: true, status: 200 };
+    },
+  });
+
+  // 1. High sample_rand drops transaction upstream while keeping error untouched and sending APM to Oxiscope.
+  await transport.send([
+    { dsn: "https://up@sentry.io/42", trace: { sample_rate: "0.5", sample_rand: "0.4" } },
+    [
+      [{ type: "transaction" }, { event_id: "tx1" }],
+      [{ type: "event" }, { event_id: "err1" }],
+    ],
+  ]);
+  await transport.flush();
+
+  assert.equal(oxiRequests.length, 1);
+  assert.equal(oxiRequests[0].url, "http://oxi.local:8080/api/1/envelope/");
+  assert.match(oxiRequests[0].init.body, /"type":"transaction"/);
+  assert.doesNotMatch(oxiRequests[0].init.body, /"type":"event"/);
+  assert.equal(upstreamEnvelopes.length, 1);
+  assert.deepEqual(
+    upstreamEnvelopes[0][1].map(([h]) => h.type),
+    ["event"]
+  );
+
+  // 2. Low sample_rand retains transaction upstream and rewrites sample_rate.
+  await transport.send([
+    { dsn: "https://up@sentry.io/42", trace: { sample_rate: "0.5", sample_rand: "0.01" } },
+    [[{ type: "transaction" }, { event_id: "tx2" }]],
+  ]);
+  await transport.flush();
+  assert.equal(upstreamEnvelopes.length, 2);
+  assert.equal(upstreamEnvelopes[1][0].trace.sample_rate, "0.05");
+
+  // 3. Oxiscope network error increments dropped/failed without failing send().
+  failOxi = true;
+  await transport.send([
+    { dsn: "https://up@sentry.io/42" },
+    [[{ type: "event" }, { event_id: "err2" }]],
+  ]);
+  await transport.send([
+    { dsn: "https://up@sentry.io/42" },
+    [[{ type: "transaction" }, { event_id: "tx3" }]],
+  ]);
+  await transport.flush();
+  const st = transport.getStats();
+  assert.equal(st.sent, 2);
+  assert.equal(st.failed, 1);
+  assert.equal(st.dropped, 1);
+  assert.equal(st.upstreamForwardedTransactions, 1);
+  assert.equal(st.upstreamDroppedTransactions, 2);
 });

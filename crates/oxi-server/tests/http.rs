@@ -1803,6 +1803,8 @@ async fn mcp_streamable_http_enforces_bearer_auth_and_serves_tools_resources_pro
                 app_us: 40_000,
                 span_count: 1,
                 allocations: 0,
+                allocations_approximate: false,
+                gc_us: 0,
                 has_n_plus_one: false,
                 sample_reason: "profiled".into(),
                 payload_zstd: zstd::bulk::compress(raw_tx.as_bytes(), 1).unwrap(),
@@ -2467,4 +2469,482 @@ async fn capabilities_report_retention_and_otlp_non_sql_skips_n_plus_one() {
     )
     .unwrap();
     assert!(perf_json["items"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn forwarder_retries_503_and_429_honors_retry_after_and_reports_queue_counters() {
+    use axum::response::IntoResponse;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_cl = attempts.clone();
+    let accepted_bodies = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+    let accepted_cl = accepted_bodies.clone();
+
+    let mock_router = axum::Router::new().route(
+        "/api/1/envelope/",
+        axum::routing::post(move |body: axum::body::Bytes| {
+            let attempts = attempts_cl.clone();
+            let accepted = accepted_cl.clone();
+            async move {
+                let text = String::from_utf8_lossy(&body).to_string();
+                if text.contains("permanent-reject") {
+                    return (StatusCode::BAD_REQUEST, "bad event").into_response();
+                }
+                let n = attempts.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    (StatusCode::SERVICE_UNAVAILABLE, "transient").into_response()
+                } else if n == 1 {
+                    let mut resp = (StatusCode::TOO_MANY_REQUESTS, "slow down").into_response();
+                    resp.headers_mut()
+                        .insert(axum::http::header::RETRY_AFTER, "1".parse().unwrap());
+                    resp
+                } else {
+                    accepted.lock().await.push(text);
+                    (StatusCode::OK, "{}").into_response()
+                }
+            }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let upstream_handle = tokio::spawn(async move {
+        axum::serve(listener, mock_router).await.unwrap();
+    });
+
+    let primary_dir = tempfile::tempdir().unwrap();
+    let primary_store = Store::open(primary_dir.path()).unwrap();
+    let primary_keys = primary_store.credentials().unwrap();
+    let upstream_dsn = format!("http://upstreamkey@127.0.0.1:{}/1", addr.port());
+    let primary_app = oxi_server::router(
+        oxi_server::App::with_configs(
+            primary_store,
+            oxi_server::IngestConfig::default(),
+            oxi_server::ApmConfig {
+                forward_errors_dsn: Some(upstream_dsn),
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
+
+    for (ev_id, msg) in [
+        ("77777777777747778777777777777771", "retryable error"),
+        ("77777777777747778777777777777772", "permanent-reject"),
+    ] {
+        let res = primary_app
+            .clone()
+            .oneshot(
+                Request::post(format!(
+                    "/api/1/envelope/?sentry_key={}",
+                    primary_keys.ingest_key
+                ))
+                .body(Body::from(format!(
+                    "{{}}\n{{\"type\":\"event\"}}\n{}",
+                    json!({"event_id": ev_id, "message": msg})
+                )))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    let final_q = tokio::time::timeout(std::time::Duration::from_secs(6), async {
+        loop {
+            let r = primary_app
+                .clone()
+                .oneshot(
+                    Request::get("/api/v1/queue")
+                        .header(
+                            "authorization",
+                            format!("Bearer {}", primary_keys.api_token),
+                        )
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let q: Value = serde_json::from_slice(
+                &axum::body::to_bytes(r.into_body(), 1_048_576)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            let fwd = &q["error_forwarder"];
+            if fwd["forwarded"].as_u64().unwrap_or(0) >= 1
+                && fwd["dropped"].as_u64().unwrap_or(0) >= 1
+                && fwd["pending"].as_u64().unwrap_or(1) == 0
+            {
+                break q;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        }
+    })
+    .await
+    .expect("error forwarder must finish retries and update queue counters");
+
+    let fwd = &final_q["error_forwarder"];
+    assert_eq!(fwd["enabled"], true);
+    assert!(fwd["forwarded"].as_u64().unwrap() >= 1);
+    assert!(fwd["retried"].as_u64().unwrap() >= 2);
+    assert!(fwd["failed"].as_u64().unwrap() >= 1);
+    assert!(fwd["dropped"].as_u64().unwrap() >= 1);
+    assert_eq!(fwd["pending"], 0);
+    assert!(attempts.load(Ordering::SeqCst) >= 3);
+    let sent_text = accepted_bodies.lock().await.join("\n");
+    assert!(sent_text.contains("retryable error"));
+    upstream_handle.abort();
+}
+
+#[tokio::test]
+async fn otlp_trace_assembler_joins_split_batches_and_flushes_idle_orphans() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let keys = store.credentials().unwrap();
+    let app = oxi_server::router(
+        oxi_server::App::with_configs(
+            store,
+            oxi_server::IngestConfig::default(),
+            oxi_server::ApmConfig {
+                otlp_trace_idle: std::time::Duration::from_millis(80),
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
+
+    let now_ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as u64;
+
+    // Batch 1: 6 child SQL spans arrive before the enclosing SERVER root finishes.
+    let mut child_spans = Vec::new();
+    for idx in 0..6 {
+        child_spans.push(json!({
+            "traceId": "deadbeefdeadbeefdeadbeefdeadbeef",
+            "spanId": format!("22220000000000{:02}", idx + 1),
+            "parentSpanId": "1111000000000001",
+            "name": "SELECT",
+            "kind": 3,
+            "startTimeUnixNano": (now_ns + (idx as u64 + 1) * 1_000_000).to_string(),
+            "endTimeUnixNano": (now_ns + (idx as u64 + 1) * 1_000_000 + 700_000).to_string(),
+            "attributes": [
+                {"key": "db.system.name", "value": {"stringValue": "postgresql"}},
+                {"key": "db.query.text", "value": {"stringValue": "SELECT * FROM items WHERE id = 42"}}
+            ]
+        }));
+    }
+    let batch1 = json!({
+        "resourceSpans": [{
+            "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "shop-api"}}]},
+            "scopeSpans": [{"spans": child_spans}]
+        }]
+    });
+    let r1 = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/traces")
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {}", keys.ingest_key))
+                .body(Body::from(batch1.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+
+    // Flush immediately: incomplete trace should still be held waiting for SERVER root.
+    let _ = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/apm/flush")
+                .header("authorization", format!("Bearer {}", keys.api_token))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let ep_before = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/apm/endpoints?project_id=1")
+                .header("authorization", format!("Bearer {}", keys.api_token))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let ep_before_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(ep_before.into_body(), 1_048_576)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(ep_before_json["items"].as_array().unwrap().is_empty());
+
+    // Batch 2: SERVER root span arrives -> assembles both batches immediately into 1 transaction.
+    let batch2 = json!({
+        "resourceSpans": [{
+            "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "shop-api"}}]},
+            "scopeSpans": [{"spans": [{
+                "traceId": "deadbeefdeadbeefdeadbeefdeadbeef",
+                "spanId": "1111000000000001",
+                "parentSpanId": "0000999988887777",
+                "name": "GET /orders",
+                "kind": 2,
+                "startTimeUnixNano": now_ns.to_string(),
+                "endTimeUnixNano": (now_ns + 20_000_000).to_string(),
+                "attributes": [
+                    {"key": "http.request.method", "value": {"stringValue": "GET"}},
+                    {"key": "http.route", "value": {"stringValue": "/orders"}}
+                ]
+            }]}]
+        }]
+    });
+    let r2 = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/traces")
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {}", keys.ingest_key))
+                .body(Body::from(batch2.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::OK);
+
+    let _ = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/apm/flush")
+                .header("authorization", format!("Bearer {}", keys.api_token))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let ep_after = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/apm/endpoints?project_id=1")
+                .header("authorization", format!("Bearer {}", keys.api_token))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let ep_after_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(ep_after.into_body(), 1_048_576)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let items = ep_after_json["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["transaction"], "GET /orders");
+    assert_eq!(items[0]["count"], 1);
+    assert_eq!(items[0]["n_plus_one_count"], 1);
+
+    let trace_res = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/apm/traces/deadbeefdeadbeefdeadbeefdeadbeef")
+                .header("authorization", format!("Bearer {}", keys.api_token))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let trace_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(trace_res.into_body(), 1_048_576)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(trace_json["span_count"], 7);
+
+    // Orphan child span without a root eventually flushes on idle timeout (80ms).
+    let orphan = json!({
+        "resourceSpans": [{
+            "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "worker"}}]},
+            "scopeSpans": [{"spans": [{
+                "traceId": "cafecafecafecafecafecafecafecafe",
+                "spanId": "3333000000000001",
+                "parentSpanId": "9999000000000001",
+                "name": "POST https://hooks.test/ping",
+                "kind": 3,
+                "startTimeUnixNano": now_ns.to_string(),
+                "endTimeUnixNano": (now_ns + 5_000_000).to_string()
+            }]}]
+        }]
+    });
+    let r_orphan = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/traces")
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {}", keys.ingest_key))
+                .body(Body::from(orphan.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_orphan.status(), StatusCode::OK);
+
+    tokio::time::sleep(std::time::Duration::from_millis(160)).await;
+    let _ = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/apm/flush")
+                .header("authorization", format!("Bearer {}", keys.api_token))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let ep_orphan = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/apm/endpoints?project_id=1")
+                .header("authorization", format!("Bearer {}", keys.api_token))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let ep_orphan_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(ep_orphan.into_body(), 1_048_576)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        ep_orphan_json["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["transaction"] == "POST https://hooks.test/ping")
+    );
+}
+
+#[tokio::test]
+async fn approximate_allocations_suppress_findings_and_gc_time_appears_in_breakdown() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let keys = store.credentials().unwrap();
+    let app = oxi_server::router(
+        oxi_server::App::with_configs(
+            store,
+            oxi_server::IngestConfig::default(),
+            oxi_server::ApmConfig {
+                high_allocations_warn: 50_000,
+                high_allocations_critical: 100_000,
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
+
+    let now_s = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64();
+    let tx_payload = json!({
+        "event_id": "88888888888848888888888888888881",
+        "type": "transaction",
+        "platform": "ruby",
+        "environment": "production",
+        "transaction": "FallbackController#index",
+        "start_timestamp": now_s - 0.05,
+        "timestamp": now_s,
+        "tags": {
+            "oxiscope.allocations_approximate": "true"
+        },
+        "measurements": {
+            "oxiscope.allocations": {"value": 200_000, "unit": "none"},
+            "oxiscope.gc_time_ms": {"value": 12.0, "unit": "millisecond"}
+        },
+        "contexts": {
+            "trace": {
+                "trace_id": "abcd1234abcd1234abcd1234abcd1234",
+                "span_id": "1234abcd1234abcd",
+                "op": "http.server",
+                "status": "ok"
+            }
+        },
+        "spans": []
+    });
+    let env_body = format!("{{\"type\":\"transaction\"}}\n{}\n", tx_payload);
+    let post_res = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/1/envelope/?sentry_key={}", keys.ingest_key))
+                .body(Body::from(format!("{{}}\n{env_body}")))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(post_res.status(), StatusCode::OK);
+
+    let _ = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/apm/flush")
+                .header("authorization", format!("Bearer {}", keys.api_token))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let ep_res = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/apm/endpoints?project_id=1")
+                .header("authorization", format!("Bearer {}", keys.api_token))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let ep_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(ep_res.into_body(), 1_048_576)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let item = &ep_json["items"][0];
+    assert_eq!(item["transaction"], "FallbackController#index");
+    assert_eq!(item["avg_allocations"], 200_000);
+    assert_eq!(item["allocations_approximate"], true);
+    assert_eq!(item["high_allocations"], false);
+    assert_eq!(item["avg_gc_ms"], 12.0);
+    assert_eq!(item["breakdown_ms"]["gc"], 12.0);
+
+    let issues_res = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/issues?project_id=1&category=performance")
+                .header("authorization", format!("Bearer {}", keys.api_token))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let issues_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(issues_res.into_body(), 1_048_576)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(issues_json["items"].as_array().unwrap().is_empty());
 }

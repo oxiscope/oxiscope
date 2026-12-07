@@ -4,6 +4,17 @@ All notable changes to Oxiscope are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and releases adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-06
+
+### Added
+
+- **Additive Split Transport (`#13`)**:
+  - `oxiscope` (`0.2.0`): Added `Oxiscope::SentrySplitTransport` (selected via `config.transport.transport_class`) with `OXISCOPE_DSN`, `OXISCOPE_UPSTREAM_TRACES_SAMPLE_RATE` (plus deterministic `sample_rand` thinning & `trace.sample_rate` rewrite), and `OXISCOPE_MIRROR_ERRORS`. APM items (`transaction`, `profile`, `span`) route best-effort to Oxiscope without touching primary Sentry error delivery.
+  - `@oxiscope/otel` (`0.2.0`): Added zero-dependency `createSentrySplitTransport` helper with matching routing, error isolation, and upstream rate-limit/sample-rate thinning.
+- **Durable Error Forwarder (`#14`)**: Backed `--forward-errors-dsn` with the SQLite `forward_outbox` table, exponential backoff on `5xx`/network errors, `Retry-After` & `X-Sentry-Rate-Limits` enforcement on `2xx`/`429`, first-of-streak error logging, and `error_forwarder` counters in `GET /api/v1/queue` (`forwarded`, `retried`, `failed`, `dropped`, `pending`, `pending_bytes`, `rate_limited`). Mirrors `event` envelope items only (when evaluating alongside Sentry without dropping transactions/sessions/check-ins, prefer the SDK split transport).
+- **Split-Batch OTLP Trace Assembly (`#15`)**: Added `OtlpTraceAssembler` on the server (`--otlp-trace-idle-ms` / `OXISCOPE_OTLP_TRACE_IDLE_MS`, default `5000`) to reassemble traces split across `BatchSpanProcessor` export requests into one canonical transaction when their root `SERVER`/`CONSUMER` span completes or after the idle window.
+- **Exact Per-Thread Ruby Allocations & GC Time (`#19`)**: Added an optional CRuby C extension (`ext/oxiscope_native`) using `RUBY_INTERNAL_EVENT_NEWOBJ` (enabled only while a sampled request/job is active, with automatic no-op fallback on unsupported rubies), per-span `oxiscope.allocations` deltas (`trace_middleware`, `trace_graphql`, `oxiscope-rails` SQL/instantiation subscribers), `oxiscope.allocations_approximate` suppression of false-positive allocation findings, and `GC.stat(:time)` -> `avg_gc_ms` / `breakdown_ms.gc`.
+
 ## [0.1.1] - 2026-12-06
 
 ### Fixed

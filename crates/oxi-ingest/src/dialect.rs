@@ -12,11 +12,21 @@ use std::collections::HashMap;
 pub const ATTR_SEGMENT: &str = "oxiscope.segment";
 pub const ATTR_CATEGORY: &str = "oxiscope.category";
 pub const ATTR_ALLOCATIONS: &str = "oxiscope.allocations";
+pub const ATTR_ALLOCATIONS_APPROXIMATE: &str = "oxiscope.allocations_approximate";
+pub const ATTR_GC_TIME_MS: &str = "oxiscope.gc_time_ms";
 pub const ATTR_STACKTRACE: &str = "code.stacktrace";
 pub const ATTR_DB_QUERY: &str = "db.query.text";
 pub const ATTR_GRAPHQL_OP_NAME: &str = "graphql.operation.name";
 pub const ATTR_GRAPHQL_DOCUMENT: &str = "graphql.document";
 pub const ATTR_HTTP_RESPONSE_CONTENT_TYPE: &str = "http.response.content_type";
+
+/// Ordered span/measurement keys checked for runtime GC time in milliseconds.
+pub const GC_TIME_MS_KEYS: &[&str] = &[
+    ATTR_GC_TIME_MS,
+    "oxiscope_gc_time_ms",
+    "ruby.gc.time_ms",
+    "process.runtime.gc.duration_ms",
+];
 
 /// Ordered span attribute keys checked for runtime allocation / object counts.
 pub const ALLOCATION_ATTR_KEYS: &[&str] = &[
@@ -349,6 +359,58 @@ pub fn extract_allocations_from_hashmap<S: std::hash::BuildHasher>(
     ALLOCATION_ATTR_KEYS
         .iter()
         .find_map(|key| map.get(*key).and_then(value_as_u64))
+}
+
+pub fn value_as_bool(raw: &Value) -> Option<bool> {
+    let unwrapped = raw.get("value").unwrap_or(raw);
+    match unwrapped {
+        Value::Bool(b) => Some(*b),
+        Value::Number(n) => Some(n.as_i64().unwrap_or(0) != 0),
+        Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" => Some(true),
+            "false" | "0" | "no" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+pub fn value_ms_as_us(raw: &Value) -> Option<u64> {
+    let unwrapped = raw.get("value").unwrap_or(raw);
+    let ms = match unwrapped {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => s.trim().parse::<f64>().ok(),
+        _ => None,
+    }?;
+    (ms.is_finite() && ms >= 0.0).then_some((ms * 1000.0).round() as u64)
+}
+
+pub fn extract_allocations_approximate_from_json_map(map: &serde_json::Map<String, Value>) -> bool {
+    map.get(ATTR_ALLOCATIONS_APPROXIMATE)
+        .and_then(value_as_bool)
+        .unwrap_or(false)
+}
+
+pub fn extract_allocations_approximate_from_hashmap<S: std::hash::BuildHasher>(
+    map: &HashMap<String, Value, S>,
+) -> bool {
+    map.get(ATTR_ALLOCATIONS_APPROXIMATE)
+        .and_then(value_as_bool)
+        .unwrap_or(false)
+}
+
+pub fn extract_gc_us_from_json_map(map: &serde_json::Map<String, Value>) -> Option<u64> {
+    GC_TIME_MS_KEYS
+        .iter()
+        .find_map(|key| map.get(*key).and_then(value_ms_as_us))
+}
+
+pub fn extract_gc_us_from_hashmap<S: std::hash::BuildHasher>(
+    map: &HashMap<String, Value, S>,
+) -> Option<u64> {
+    GC_TIME_MS_KEYS
+        .iter()
+        .find_map(|key| map.get(*key).and_then(value_ms_as_us))
 }
 
 #[cfg(test)]

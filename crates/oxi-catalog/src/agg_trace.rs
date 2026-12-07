@@ -1290,6 +1290,8 @@ mod tests {
                 app_us: (dur_ms - db_ms) * 1000,
                 span_count: 10,
                 allocations: if i >= 7 { 14_000 } else { 500 },
+                allocations_approximate: false,
+                gc_us: 0,
                 has_n_plus_one: true,
                 sample_reason: "slow".into(),
                 payload_zstd: make_trace_payload(

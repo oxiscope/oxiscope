@@ -508,6 +508,30 @@ fn render_markdown(value: &Value, view: RenderView) -> String {
                 }
             }
         }
+        RenderView::Queue if value.get("pending_events").is_some() => {
+            let _ = writeln!(out, "## Ingestion Queue & Forwarder");
+            let _ = writeln!(
+                out,
+                "- Pending errors: {} ({} bytes), indexed: {}",
+                value["pending_events"].as_u64().unwrap_or(0),
+                value["pending_bytes"].as_u64().unwrap_or(0),
+                value["indexed_events"].as_u64().unwrap_or(0)
+            );
+            if let Some(fwd) = value.get("error_forwarder")
+                && fwd["enabled"].as_bool().unwrap_or(false)
+            {
+                let _ = writeln!(
+                    out,
+                    "- Error forwarder: forwarded={} retried={} failed={} dropped={} pending={} rate_limited={}",
+                    fwd["forwarded"].as_u64().unwrap_or(0),
+                    fwd["retried"].as_u64().unwrap_or(0),
+                    fwd["failed"].as_u64().unwrap_or(0),
+                    fwd["dropped"].as_u64().unwrap_or(0),
+                    fwd["pending"].as_u64().unwrap_or(0),
+                    fwd["rate_limited"].as_bool().unwrap_or(false),
+                );
+            }
+        }
         _ => {
             let _ = writeln!(
                 out,

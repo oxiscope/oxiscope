@@ -16,3 +16,10 @@ examples/nextjs-web/node_modules/
 examples/nextjs-web/.next/
 examples/nextjs-web/next-env.d.ts
 examples/nextjs-web/tsconfig.tsbuildinfo
+sdks/ruby/oxiscope/ext/**/Makefile
+sdks/ruby/oxiscope/ext/**/mkmf.log
+sdks/ruby/oxiscope/ext/**/*.o
+sdks/ruby/oxiscope/ext/**/*.so
+sdks/ruby/oxiscope/ext/**/*.bundle
+sdks/ruby/oxiscope/lib/**/*.so
+sdks/ruby/oxiscope/lib/**/*.bundle

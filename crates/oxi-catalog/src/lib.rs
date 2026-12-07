@@ -108,6 +108,14 @@ pub struct IssueAlert {
 }
 
 #[derive(Clone, Debug)]
+pub struct ForwardOutboxRow {
+    pub id: i64,
+    pub payload: String,
+    pub event_count: u64,
+    pub attempts: u32,
+}
+
+#[derive(Clone, Debug)]
 pub struct IssueListQuery {
     pub project_id: Option<i64>,
     pub status: Option<String>,
@@ -238,6 +246,8 @@ impl Store {
                 sum_http_us INTEGER NOT NULL,
                 sum_app_us INTEGER NOT NULL,
                 sum_allocations INTEGER NOT NULL,
+                approx_alloc_count INTEGER NOT NULL DEFAULT 0,
+                sum_gc_us INTEGER NOT NULL DEFAULT 0,
                 histogram BLOB NOT NULL,
                 PRIMARY KEY(project_id, environment, transaction_name, op, bucket_minute));
             CREATE INDEX IF NOT EXISTS apm_rollups_time ON apm_rollups_1m(project_id, bucket_minute DESC);
@@ -275,9 +285,20 @@ impl Store {
                 app_us INTEGER NOT NULL,
                 span_count INTEGER NOT NULL,
                 allocations INTEGER NOT NULL DEFAULT 0,
+                allocations_approximate INTEGER NOT NULL DEFAULT 0,
+                gc_us INTEGER NOT NULL DEFAULT 0,
                 has_n_plus_one INTEGER NOT NULL,
                 sample_reason TEXT NOT NULL,
                 payload_zstd BLOB NOT NULL);
+            CREATE TABLE IF NOT EXISTS forward_outbox (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                payload TEXT NOT NULL,
+                event_count INTEGER NOT NULL,
+                bytes INTEGER NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                next_attempt_ms INTEGER NOT NULL DEFAULT 0,
+                created_at_ms INTEGER NOT NULL);
+            CREATE INDEX IF NOT EXISTS forward_outbox_next ON forward_outbox(next_attempt_ms, id);
             CREATE INDEX IF NOT EXISTS apm_traces_lookup ON apm_traces(project_id, transaction_name, timestamp_ms DESC);
             CREATE INDEX IF NOT EXISTS apm_traces_trace_id ON apm_traces(trace_id) WHERE trace_id IS NOT NULL;
             CREATE TABLE IF NOT EXISTS apm_deploys (
@@ -431,6 +452,25 @@ impl Store {
                 &tx,
                 "apm_traces",
                 "allocations",
+                "INTEGER NOT NULL DEFAULT 0",
+            )?;
+            ensure_column(
+                &tx,
+                "apm_traces",
+                "allocations_approximate",
+                "INTEGER NOT NULL DEFAULT 0",
+            )?;
+            ensure_column(&tx, "apm_traces", "gc_us", "INTEGER NOT NULL DEFAULT 0")?;
+            ensure_column(
+                &tx,
+                "apm_rollups_1m",
+                "approx_alloc_count",
+                "INTEGER NOT NULL DEFAULT 0",
+            )?;
+            ensure_column(
+                &tx,
+                "apm_rollups_1m",
+                "sum_gc_us",
                 "INTEGER NOT NULL DEFAULT 0",
             )?;
             rename_column_if_exists(&tx, "apm_rollups_1m", "sum_ruby_us", "sum_app_us")?;
@@ -951,6 +991,118 @@ impl Store {
         payload
             .map(|p| serde_json::from_str(&p).map_err(Into::into))
             .transpose()
+    }
+
+    pub fn forward_outbox_counts(&self) -> Result<(u64, u64)> {
+        let (ev, bytes): (i64, i64) = self.conn.query_row(
+            "SELECT COALESCE(SUM(event_count), 0), COALESCE(SUM(bytes), 0) FROM forward_outbox",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok((ev.max(0) as u64, bytes.max(0) as u64))
+    }
+
+    pub fn forward_outbox_enqueue(
+        &mut self,
+        payload: &str,
+        event_count: usize,
+        now_ms: i64,
+        max_bytes: u64,
+    ) -> Result<(bool, u64, u64)> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let (cur_ev, cur_bytes): (i64, i64) = tx.query_row(
+            "SELECT COALESCE(SUM(event_count), 0), COALESCE(SUM(bytes), 0) FROM forward_outbox",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let payload_bytes = payload.len() as u64;
+        let cur_ev_u64 = cur_ev.max(0) as u64;
+        let cur_bytes_u64 = cur_bytes.max(0) as u64;
+        if cur_bytes_u64.saturating_add(payload_bytes) > max_bytes {
+            return Ok((false, cur_ev_u64, cur_bytes_u64));
+        }
+        tx.execute(
+            "INSERT INTO forward_outbox (payload, event_count, bytes, attempts, next_attempt_ms, created_at_ms)
+             VALUES (?1, ?2, ?3, 0, ?4, ?4)",
+            params![payload, event_count as i64, payload_bytes as i64, now_ms],
+        )?;
+        tx.commit()?;
+        Ok((
+            true,
+            cur_ev_u64.saturating_add(event_count as u64),
+            cur_bytes_u64.saturating_add(payload_bytes),
+        ))
+    }
+
+    pub fn forward_outbox_due(&self, now_ms: i64, limit: usize) -> Result<Vec<ForwardOutboxRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, payload, event_count, attempts
+             FROM forward_outbox
+             WHERE next_attempt_ms <= ?1
+             ORDER BY next_attempt_ms ASC, id ASC
+             LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![now_ms, limit.clamp(1, 128) as i64], |r| {
+                Ok(ForwardOutboxRow {
+                    id: r.get(0)?,
+                    payload: r.get(1)?,
+                    event_count: r.get::<_, i64>(2)?.max(0) as u64,
+                    attempts: r.get::<_, i64>(3)?.max(0) as u32,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn forward_outbox_complete(&mut self, ids: &[i64]) -> Result<(u64, u64)> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        {
+            let mut del = tx.prepare_cached("DELETE FROM forward_outbox WHERE id = ?1")?;
+            for id in ids {
+                del.execute([id])?;
+            }
+        }
+        let (ev, bytes): (i64, i64) = tx.query_row(
+            "SELECT COALESCE(SUM(event_count), 0), COALESCE(SUM(bytes), 0) FROM forward_outbox",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        tx.commit()?;
+        Ok((ev.max(0) as u64, bytes.max(0) as u64))
+    }
+
+    pub fn forward_outbox_reschedule_or_drop(
+        &mut self,
+        id: i64,
+        next_attempts: u32,
+        max_attempts: u32,
+        next_attempt_ms: i64,
+    ) -> Result<(bool, u64, u64)> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let dropped = if next_attempts >= max_attempts {
+            tx.execute("DELETE FROM forward_outbox WHERE id = ?1", [id])?;
+            true
+        } else {
+            tx.execute(
+                "UPDATE forward_outbox SET attempts = ?2, next_attempt_ms = ?3 WHERE id = ?1",
+                params![id, i64::from(next_attempts), next_attempt_ms],
+            )?;
+            false
+        };
+        let (ev, bytes): (i64, i64) = tx.query_row(
+            "SELECT COALESCE(SUM(event_count), 0), COALESCE(SUM(bytes), 0) FROM forward_outbox",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        tx.commit()?;
+        Ok((dropped, ev.max(0) as u64, bytes.max(0) as u64))
     }
 }
 
@@ -1912,6 +2064,8 @@ mod apm_tests {
                 sum_http_us: 15_000,
                 sum_app_us: 30_000,
                 sum_allocations: 5000,
+                approx_alloc_count: 0,
+                sum_gc_us: 0,
                 histogram: hist,
             }],
             sql_rollups: vec![ApmSqlRollupDelta {
@@ -1954,6 +2108,8 @@ mod apm_tests {
                 app_us: 28_000,
                 span_count: 16,
                 allocations: 0,
+                allocations_approximate: false,
+                gc_us: 0,
                 has_n_plus_one: true,
                 sample_reason: "error".into(),
                 payload_zstd,

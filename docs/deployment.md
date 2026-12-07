@@ -53,10 +53,13 @@ service is required. `oxiscope --help` lists commands.
 | `--base-url` | `OXISCOPE_BASE_URL` | `http://127.0.0.1:<port>` for generated DSN |
 | `--trace-retention-days` | `OXISCOPE_TRACE_RETENTION_DAYS` | `7` (prunes raw `apm_traces`, `apm_profiles`, `logs`, `cron_checkins`; errors never pruned) |
 | `--rollup-retention-days` | `OXISCOPE_ROLLUP_RETENTION_DAYS` | `90` (prunes 1m APM, SQL, segment, release-health, and log rollups + deploys) |
-| `--forward-errors-dsn` | `OXISCOPE_FORWARD_ERRORS_DSN` | Unset (async mirror of accepted error events to upstream DSN) |
+| `--otlp-trace-idle-ms` | `OXISCOPE_OTLP_TRACE_IDLE_MS` | `5000` (buffer window for OTLP spans split across export requests; `0` flushes each request immediately) |
+| `--forward-errors-dsn` | `OXISCOPE_FORWARD_ERRORS_DSN` | Unset (durable SQLite `forward_outbox` mirror of accepted `event` items to upstream DSN with retry + `Retry-After` / `X-Sentry-Rate-Limits`; status exposed under `/api/v1/queue` `error_forwarder`) |
 | `--alert-webhook-url` | `OXISCOPE_ALERT_WEBHOOK_URL` | Unset (issue.created & issue.regression webhooks) |
 | `--high-allocations-warn` | `OXISCOPE_HIGH_ALLOCATIONS_WARN` | `10000` (`0` disables allocation findings) |
 | `--high-allocations-critical` | `OXISCOPE_HIGH_ALLOCATIONS_CRITICAL` | `50000` |
+
+> **Tip (Zero-risk parallel evaluation):** When evaluating Oxiscope APM next to an existing Sentry project without placing Oxiscope in the primary error-delivery path, prefer `Oxiscope::SentrySplitTransport` (`oxiscope >= 0.2.0`) or `createSentrySplitTransport` (`@oxiscope/otel >= 0.2.0`) instead of re-pointing `SENTRY_DSN` and relying solely on `--forward-errors-dsn`. Note that `--forward-errors-dsn` mirrors `event` items only (sessions, check-ins, and transactions are not re-sent upstream).
 
 Base URL is an HTTP(S) origin without a path prefix, query or credentials. It
 controls the DSN printed by `config`, not the bind address. Use your externally

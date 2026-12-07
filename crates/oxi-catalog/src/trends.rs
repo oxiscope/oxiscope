@@ -674,6 +674,8 @@ mod tests {
             sum_http_us: 0,
             sum_app_us: (dur_us_each / 2) * count,
             sum_allocations: alloc_each * count,
+            approx_alloc_count: 0,
+            sum_gc_us: 0,
             histogram: hist,
         }
     }
