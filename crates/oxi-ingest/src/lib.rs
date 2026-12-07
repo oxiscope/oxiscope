@@ -6,6 +6,8 @@ pub mod logs;
 pub mod otlp;
 pub mod profile;
 
+pub use apm::EndpointNaming;
+
 use brotli::Decompressor;
 use flate2::read::{GzDecoder, ZlibDecoder};
 use serde_json::Value;
@@ -32,6 +34,30 @@ pub struct Envelope {
     pub client_reports: Vec<apm::ClientReport>,
     pub logs: Vec<logs::ExtractedLog>,
     pub ignored: Vec<String>,
+}
+
+impl Envelope {
+    pub fn apply_endpoint_naming(&mut self, naming: EndpointNaming) {
+        for tx in &mut self.transactions {
+            tx.apply_endpoint_naming(naming);
+        }
+        self.reconcile_profiles();
+    }
+
+    pub fn reconcile_profiles(&mut self) {
+        if self.profiles.is_empty() || self.transactions.is_empty() {
+            return;
+        }
+        for prof in &mut self.profiles {
+            let matched = self.transactions.iter().find(|tx| {
+                prof.transaction_id.as_deref() == Some(tx.event_id.as_str())
+                    || (prof.trace_id.is_some() && prof.trace_id == tx.trace_id)
+            });
+            if let Some(tx) = matched {
+                prof.reconcile_transaction_name(&tx.transaction_name);
+            }
+        }
+    }
 }
 
 fn decompress_if_needed<'a>(
@@ -230,17 +256,7 @@ fn parse(bytes: &[u8]) -> Result<Envelope, DecodeError> {
             }
         }
     }
-    if !envelope.profiles.is_empty() && !envelope.transactions.is_empty() {
-        for prof in &mut envelope.profiles {
-            let matched = envelope.transactions.iter().find(|tx| {
-                prof.transaction_id.as_deref() == Some(tx.event_id.as_str())
-                    || (prof.trace_id.is_some() && prof.trace_id == tx.trace_id)
-            });
-            if let Some(tx) = matched {
-                prof.reconcile_transaction_name(&tx.transaction_name);
-            }
-        }
-    }
+    envelope.reconcile_profiles();
     Ok(envelope)
 }
 

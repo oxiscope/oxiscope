@@ -1788,6 +1788,8 @@ async fn mcp_streamable_http_enforces_bearer_auth_and_serves_tools_resources_pro
                 project_id: 1,
                 trace_id: Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into()),
                 transaction_name: "OrdersController#show".into(),
+                handler_name: None,
+                route_name: None,
                 segment: "html".into(),
                 environment: "production".into(),
                 release_name: None,
@@ -1807,6 +1809,7 @@ async fn mcp_streamable_http_enforces_bearer_auth_and_serves_tools_resources_pro
                 gc_us: 0,
                 has_n_plus_one: false,
                 sample_reason: "profiled".into(),
+                sample_weight: 1.0,
                 payload_zstd: zstd::bulk::compress(raw_tx.as_bytes(), 1).unwrap(),
             }],
             profiles: vec![oxi_catalog::apm::ApmProfileRecord {
@@ -2947,4 +2950,521 @@ async fn approximate_allocations_suppress_findings_and_gc_time_appears_in_breakd
     )
     .unwrap();
     assert!(issues_json["items"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn sample_rate_weighted_rollups_rank_true_traffic_across_sentry_and_otlp() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = oxi_server::router(oxi_server::App::new(Store::open(dir.path()).unwrap()).unwrap());
+    let keys = Store::open(dir.path()).unwrap().credentials().unwrap();
+    let now_s = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64();
+
+    let send_sentry = |tx_name: &str, rate: &str, dur_s: f64, idx: usize| {
+        let env_hdr = json!({ "trace": { "sample_rate": rate } });
+        let body = json!({
+            "event_id": format!("12121212121241218121{:012x}", idx),
+            "type": "transaction",
+            "platform": "ruby",
+            "transaction": tx_name,
+            "start_timestamp": now_s - dur_s,
+            "timestamp": now_s,
+            "contexts": { "trace": { "op": "http.server", "status": "ok" } },
+            "spans": []
+        });
+        format!("{env_hdr}\n{{\"type\":\"transaction\"}}\n{body}\n")
+    };
+
+    for i in 0..10 {
+        let body = send_sentry("HighVolController#index", "0.005", 0.020, i);
+        let res = app
+            .clone()
+            .oneshot(
+                Request::post(format!("/api/1/envelope/?sentry_key={}", keys.ingest_key))
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+    // 2 slow outliers sampled at a higher rate (0.5 -> weight 2) on HighVolController#index
+    for i in 10..12 {
+        let body = send_sentry("HighVolController#index", "0.5", 0.150, i);
+        let res = app
+            .clone()
+            .oneshot(
+                Request::post(format!("/api/1/envelope/?sentry_key={}", keys.ingest_key))
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+    for i in 20..40 {
+        let body = send_sentry("LowVolController#show", "0.5", 0.030, i);
+        let res = app
+            .clone()
+            .oneshot(
+                Request::post(format!("/api/1/envelope/?sentry_key={}", keys.ingest_key))
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    let now_ns = (now_s * 1_000_000_000.0) as u64;
+    let otlp = json!({
+        "resourceSpans": [{
+            "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "edge"}}]},
+            "scopeSpans": [{
+                "spans": [{
+                    "traceId": "aa22bb22cc22dd22ee22ff2200112233",
+                    "spanId": "1111222233334444",
+                    "traceState": "ot=th:8",
+                    "name": "GET /health",
+                    "kind": "SPAN_KIND_SERVER",
+                    "startTimeUnixNano": (now_ns - 5_000_000).to_string(),
+                    "endTimeUnixNano": now_ns.to_string(),
+                    "attributes": [
+                        {"key": "http.request.method", "value": {"stringValue": "GET"}},
+                        {"key": "http.route", "value": {"stringValue": "/health"}}
+                    ]
+                }]
+            }]
+        }]
+    });
+    let otlp_res = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/traces")
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {}", keys.ingest_key))
+                .body(Body::from(otlp.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(otlp_res.status(), StatusCode::OK);
+
+    let _ = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/apm/flush")
+                .header("authorization", format!("Bearer {}", keys.api_token))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let ep_res = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/apm/endpoints?project_id=1&sort=impact")
+                .header("authorization", format!("Bearer {}", keys.api_token))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let ep_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(ep_res.into_body(), 1_048_576)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let items = ep_json["items"].as_array().unwrap();
+    assert_eq!(items[0]["transaction"], "HighVolController#index");
+    assert_eq!(items[0]["count"], 12);
+    assert_eq!(items[0]["estimated_count"], 2004);
+    assert!(items[0]["p50_ms"].as_f64().unwrap() < 30.0);
+    assert_eq!(items[1]["transaction"], "LowVolController#show");
+    assert_eq!(items[1]["count"], 20);
+    assert_eq!(items[1]["estimated_count"], 40);
+    let health = items
+        .iter()
+        .find(|i| i["transaction"] == "GET /health")
+        .unwrap();
+    assert_eq!(health["count"], 1);
+    assert_eq!(health["estimated_count"], 2);
+    assert_eq!(health["effective_sample_rate"], 0.5);
+}
+
+#[tokio::test]
+async fn unbiased_aggregate_trace_weights_tail_sampled_outliers_and_reports_population() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = oxi_server::router(
+        oxi_server::App::with_configs(
+            Store::open(dir.path()).unwrap(),
+            oxi_server::IngestConfig::default(),
+            oxi_server::ApmConfig {
+                max_exemplars_per_sec: 10_000,
+                high_allocations_warn: 0,
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
+    let keys = Store::open(dir.path()).unwrap().credentials().unwrap();
+    let now_s = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64();
+
+    for i in 0..100 {
+        let tx = json!({
+            "event_id": format!("20202020202040208020{:012x}", i),
+            "type": "transaction",
+            "platform": "ruby",
+            "transaction": "MixedController#index",
+            "start_timestamp": now_s - 0.020,
+            "timestamp": now_s,
+            "contexts": { "trace": { "span_id": "root01", "op": "http.server", "status": "ok" } },
+            "spans": [
+                {
+                    "span_id": format!("fast-{i}"),
+                    "parent_span_id": "root01",
+                    "op": "view.render",
+                    "description": "items/index.html.erb",
+                    "start_timestamp": now_s - 0.015,
+                    "timestamp": now_s - 0.005
+                }
+            ]
+        });
+        let res = app
+            .clone()
+            .oneshot(
+                Request::post(format!("/api/1/envelope/?sentry_key={}", keys.ingest_key))
+                    .body(Body::from(format!(
+                        "{{}}\n{{\"type\":\"transaction\"}}\n{tx}\n"
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    for i in 0..5 {
+        let mut spans = Vec::new();
+        for q in 0..6 {
+            spans.push(json!({
+                "span_id": format!("n1-{i}-{q}"),
+                "parent_span_id": "root01",
+                "op": "db.sql.active_record",
+                "description": format!("SELECT * FROM line_items WHERE id = {}", q + 1),
+                "start_timestamp": now_s - 0.300 + (q as f64) * 0.020,
+                "timestamp": now_s - 0.285 + (q as f64) * 0.020
+            }));
+        }
+        let tx = json!({
+            "event_id": format!("30303030303040308030{:012x}", i),
+            "type": "transaction",
+            "platform": "ruby",
+            "transaction": "MixedController#index",
+            "start_timestamp": now_s - 0.350,
+            "timestamp": now_s,
+            "contexts": { "trace": { "span_id": "root01", "op": "http.server", "status": "ok" } },
+            "spans": spans
+        });
+        let res = app
+            .clone()
+            .oneshot(
+                Request::post(format!("/api/1/envelope/?sentry_key={}", keys.ingest_key))
+                    .body(Body::from(format!(
+                        "{{}}\n{{\"type\":\"transaction\"}}\n{tx}\n"
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    let _ = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/apm/flush")
+                .header("authorization", format!("Bearer {}", keys.api_token))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let det_res = app
+        .clone()
+        .oneshot(
+            Request::get(
+                "/api/v1/apm/endpoints/detail?project_id=1&transaction=MixedController%23index&latency_range=full",
+            )
+            .header("authorization", format!("Bearer {}", keys.api_token))
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(det_res.status(), StatusCode::OK);
+    let det: Value = serde_json::from_slice(
+        &axum::body::to_bytes(det_res.into_body(), 1_048_576)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let agg = &det["aggregate_trace"];
+    assert_eq!(agg["population_count"], 105);
+    assert_eq!(agg["population_estimated_count"], 105);
+    assert!(agg["candidate_trace_count"].as_u64().unwrap() < 40);
+    assert!(agg["sample_reasons"]["baseline"].as_u64().unwrap() > 0);
+    assert!(agg["weighted_trace_count"].as_f64().unwrap() > 50.0);
+    let n1_node = agg["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["is_n_plus_one"] == true);
+    if let Some(n1) = n1_node {
+        assert!(n1["occurrence_pct"].as_f64().unwrap() < 12.0);
+    }
+}
+
+#[tokio::test]
+async fn unified_endpoint_naming_converges_sentry_and_otlp_and_switches_via_patch() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = oxi_server::router(oxi_server::App::new(Store::open(dir.path()).unwrap()).unwrap());
+    let keys = Store::open(dir.path()).unwrap().credentials().unwrap();
+    let now_s = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64();
+    let now_ns = (now_s * 1_000_000_000.0) as u64;
+
+    let send_both = |suffix: u8, trace_hex: &str, url_id: &str| {
+        let tx_id = format!("414141414141414181410000000000{suffix:02x}");
+        let prof_id = format!("515151515151415181510000000000{suffix:02x}");
+        let sentry_tx = json!({
+            "event_id": tx_id,
+            "type": "transaction",
+            "platform": "ruby",
+            "transaction": "OrdersController#show",
+            "request": { "method": "GET", "url": format!("https://shop.test/orders/{url_id}") },
+            "start_timestamp": now_s - 0.03,
+            "timestamp": now_s,
+            "contexts": { "trace": { "trace_id": trace_hex, "op": "http.server", "status": "ok" } },
+            "spans": []
+        });
+        let prof = json!({
+            "event_id": prof_id,
+            "platform": "ruby",
+            "transaction": { "id": tx_id, "name": "OrdersController#show", "trace_id": trace_hex, "active_thread_id": "0" },
+            "profile": {
+                "frames": [{"function": "OrdersController#show", "filename": "app/controllers/orders_controller.rb", "lineno": 10, "in_app": true}],
+                "stacks": [[0]],
+                "samples": [{"stack_id": 0, "thread_id": "0", "elapsed_since_start_ns": "5000000"}]
+            }
+        });
+        let env_body = format!(
+            "{{}}\n{{\"type\":\"transaction\"}}\n{sentry_tx}\n{{\"type\":\"profile\"}}\n{prof}\n"
+        );
+        let otlp = json!({
+            "resourceSpans": [{
+                "resource": {"attributes": [
+                    {"key": "service.name", "value": {"stringValue": "rails"}},
+                    {"key": "telemetry.sdk.language", "value": {"stringValue": "ruby"}}
+                ]},
+                "scopeSpans": [{
+                    "spans": [
+                        {
+                            "traceId": trace_hex,
+                            "spanId": format!("10000000000000{suffix:02x}"),
+                            "name": "GET /orders/:id",
+                            "kind": 2,
+                            "startTimeUnixNano": (now_ns - 25_000_000).to_string(),
+                            "endTimeUnixNano": now_ns.to_string(),
+                            "attributes": [
+                                {"key": "http.request.method", "value": {"stringValue": "GET"}},
+                                {"key": "http.route", "value": {"stringValue": "/orders/:id"}}
+                            ]
+                        },
+                        {
+                            "traceId": trace_hex,
+                            "spanId": format!("20000000000000{suffix:02x}"),
+                            "parentSpanId": format!("10000000000000{suffix:02x}"),
+                            "name": "OrdersController#show",
+                            "kind": 1,
+                            "startTimeUnixNano": (now_ns - 20_000_000).to_string(),
+                            "endTimeUnixNano": (now_ns - 2_000_000).to_string(),
+                            "attributes": [
+                                {"key": "code.namespace", "value": {"stringValue": "OrdersController"}},
+                                {"key": "code.function", "value": {"stringValue": "show"}}
+                            ]
+                        }
+                    ]
+                }]
+            }]
+        });
+        (env_body, otlp.to_string())
+    };
+
+    let (env1, otlp1) = send_both(1, "aaaa1111aaaa1111aaaa1111aaaa1111", "42");
+    assert_eq!(
+        app.clone()
+            .oneshot(
+                Request::post(format!("/api/1/envelope/?sentry_key={}", keys.ingest_key))
+                    .body(Body::from(env1))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        app.clone()
+            .oneshot(
+                Request::post("/v1/traces")
+                    .header("content-type", "application/json")
+                    .header("authorization", format!("Bearer {}", keys.ingest_key))
+                    .body(Body::from(otlp1))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let _ = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/apm/flush")
+                .header("authorization", format!("Bearer {}", keys.api_token))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    // Alias lookup by http_route finds OrdersController#show
+    let alias_det = app
+        .clone()
+        .oneshot(
+            Request::get(
+                "/api/v1/apm/endpoints/detail?project_id=1&transaction=GET%20%2Forders%2F%3Aid",
+            )
+            .header("authorization", format!("Bearer {}", keys.api_token))
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(alias_det.status(), StatusCode::OK);
+    let alias_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(alias_det.into_body(), 1_048_576)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(alias_json["transaction"], "OrdersController#show");
+    assert_eq!(alias_json["handler"], "OrdersController#show");
+    assert_eq!(alias_json["http_route"], "GET /orders/:id");
+    assert_eq!(alias_json["count"], 2);
+    assert_eq!(alias_json["profile_count"], 1);
+
+    // Invalid endpoint_naming returns 400
+    assert_eq!(
+        app.clone()
+            .oneshot(
+                Request::patch("/api/v1/projects/1")
+                    .header("authorization", format!("Bearer {}", keys.api_token))
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"endpoint_naming":"bogus"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // Switch project 1 to "route"
+    let patch_res = app
+        .clone()
+        .oneshot(
+            Request::patch("/api/v1/projects/1")
+                .header("authorization", format!("Bearer {}", keys.api_token))
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"endpoint_naming":"route"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(patch_res.status(), StatusCode::OK);
+
+    let (env2, otlp2) = send_both(2, "bbbb2222bbbb2222bbbb2222bbbb2222", "99");
+    assert_eq!(
+        app.clone()
+            .oneshot(
+                Request::post(format!("/api/1/envelope/?sentry_key={}", keys.ingest_key))
+                    .body(Body::from(env2))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        app.clone()
+            .oneshot(
+                Request::post("/v1/traces")
+                    .header("content-type", "application/json")
+                    .header("authorization", format!("Bearer {}", keys.ingest_key))
+                    .body(Body::from(otlp2))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let _ = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/apm/flush")
+                .header("authorization", format!("Bearer {}", keys.api_token))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let route_det = app
+        .clone()
+        .oneshot(
+            Request::get(
+                "/api/v1/apm/endpoints/detail?project_id=1&transaction=GET%20%2Forders%2F%3Aid",
+            )
+            .header("authorization", format!("Bearer {}", keys.api_token))
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(route_det.status(), StatusCode::OK);
+    let route_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(route_det.into_body(), 1_048_576)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(route_json["transaction"], "GET /orders/:id");
+    assert_eq!(route_json["handler"], "OrdersController#show");
+    assert_eq!(route_json["http_route"], "GET /orders/:id");
+    assert_eq!(route_json["count"], 2);
+    assert_eq!(route_json["profile_count"], 1);
 }

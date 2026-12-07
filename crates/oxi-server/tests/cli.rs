@@ -368,6 +368,24 @@ fn serve_readiness_exclusive_lock_and_shutdown() {
     assert!(diag_res.status.success());
     let diag_v: Value = serde_json::from_slice(&diag_res.stdout).unwrap();
     assert_eq!(diag_v["metrics"]["logs"]["error_logs"], 1);
+
+    let upd_res = Command::new(env!("CARGO_BIN_EXE_oxiscope"))
+        .env("OXISCOPE_CONFIG_DIR", dir.path())
+        .args([
+            "--url",
+            &remote_url,
+            "--token",
+            api_token,
+            "project-update",
+            "1",
+            "--endpoint-naming",
+            "route",
+        ])
+        .output()
+        .unwrap();
+    assert!(upd_res.status.success());
+    let upd_v: Value = serde_json::from_slice(&upd_res.stdout).unwrap();
+    assert_eq!(upd_v["project"]["endpoint_naming"], "route");
     #[cfg(unix)]
     {
         assert!(

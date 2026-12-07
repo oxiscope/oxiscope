@@ -218,12 +218,16 @@ struct SegmentRollupKey {
 struct SegmentRollupAcc {
     count: u64,
     sum_duration_us: u64,
+    weighted_count: f64,
+    weighted_duration_us: f64,
     histogram: LatencyHistogram,
 }
 
 #[derive(Default)]
 struct RollupAcc {
     platform: String,
+    handler_name: Option<String>,
+    route_name: Option<String>,
     count: u64,
     error_count: u64,
     n_plus_one_count: u64,
@@ -236,6 +240,17 @@ struct RollupAcc {
     sum_allocations: u64,
     approx_alloc_count: u64,
     sum_gc_us: u64,
+    weighted_count: f64,
+    weighted_error_count: f64,
+    weighted_n_plus_one_count: f64,
+    weighted_duration_us: f64,
+    weighted_db_us: f64,
+    weighted_view_us: f64,
+    weighted_cache_us: f64,
+    weighted_http_us: f64,
+    weighted_app_us: f64,
+    weighted_allocations: f64,
+    weighted_gc_us: f64,
     histogram: LatencyHistogram,
 }
 
@@ -272,6 +287,18 @@ struct SqlRollupAcc {
     tx_count: u64,
     n_plus_one_tx_count: u64,
     sum_duration_us: u64,
+    weighted_exec_count: f64,
+    weighted_tx_count: f64,
+    weighted_n_plus_one_tx_count: f64,
+    weighted_duration_us: f64,
+}
+
+#[derive(Default)]
+struct BaselineSamplerState {
+    bucket_minute: i64,
+    seen_baseline: u64,
+    kept_baseline: u64,
+    pending_weight: f64,
 }
 
 #[derive(Clone, Hash, PartialEq, Eq)]
@@ -328,11 +355,11 @@ struct SharedState {
     sessions: DashMap<SessionKey, SessionAcc>,
     deploys: DashMap<DeployKey, DeployAcc>,
     log_rollups: DashMap<LogRollupKey, LogRollupAcc>,
+    baseline_sampler: DashMap<(i64, String), BaselineSamplerState>,
     check_ins: Mutex<Vec<CheckInRecord>>,
     traces: Mutex<Vec<ApmTraceRecord>>,
     profiles: Mutex<Vec<ApmProfileRecord>>,
     logs: Mutex<Vec<LogEntry>>,
-    sample_seq: AtomicU64,
     exemplar_window: AtomicU64,
     log_window: AtomicU64,
     alive: AtomicBool,
@@ -387,11 +414,11 @@ impl ApmAggregator {
             sessions: DashMap::new(),
             deploys: DashMap::new(),
             log_rollups: DashMap::with_shard_amount(32),
+            baseline_sampler: DashMap::with_shard_amount(32),
             check_ins: Mutex::new(Vec::with_capacity(64)),
             traces: Mutex::new(Vec::with_capacity(64)),
             profiles: Mutex::new(Vec::with_capacity(64)),
             logs: Mutex::new(Vec::with_capacity(128)),
-            sample_seq: AtomicU64::new(0),
             exemplar_window: AtomicU64::new(0),
             log_window: AtomicU64::new(0),
             alive: AtomicBool::new(true),
@@ -597,19 +624,34 @@ impl ApmAggregator {
                 key.transaction_name = tx_name.clone();
             }
 
-            let endpoint_minute_count = {
+            let w = if tx.sample_weight.is_finite() && tx.sample_weight > 0.0 {
+                tx.sample_weight
+            } else {
+                1.0
+            };
+            let hist_w = oxi_ingest::apm::sample_weight_to_hist_units(w);
+
+            {
                 let mut entry = shared.rollups.entry(key).or_default();
                 if entry.platform.is_empty()
                     || (entry.platform == "unknown" && tx.platform != "unknown")
                 {
                     entry.platform = tx.platform.clone();
                 }
+                if entry.handler_name.is_none() {
+                    entry.handler_name = tx.handler_name.clone();
+                }
+                if entry.route_name.is_none() {
+                    entry.route_name = tx.route_name.clone();
+                }
                 entry.count = entry.count.saturating_add(1);
                 if tx.is_error {
                     entry.error_count = entry.error_count.saturating_add(1);
+                    entry.weighted_error_count += w;
                 }
                 if tx.has_n_plus_one {
                     entry.n_plus_one_count = entry.n_plus_one_count.saturating_add(1);
+                    entry.weighted_n_plus_one_count += w;
                 }
                 entry.sum_duration_us = entry.sum_duration_us.saturating_add(tx.duration_us);
                 entry.sum_db_us = entry.sum_db_us.saturating_add(tx.db_us);
@@ -622,9 +664,17 @@ impl ApmAggregator {
                     entry.approx_alloc_count = entry.approx_alloc_count.saturating_add(1);
                 }
                 entry.sum_gc_us = entry.sum_gc_us.saturating_add(tx.gc_us);
-                entry.histogram.record_us(tx.duration_us);
-                entry.count
-            };
+                entry.weighted_count += w;
+                entry.weighted_duration_us += (tx.duration_us as f64) * w;
+                entry.weighted_db_us += (tx.db_us as f64) * w;
+                entry.weighted_view_us += (tx.view_us as f64) * w;
+                entry.weighted_cache_us += (tx.cache_us as f64) * w;
+                entry.weighted_http_us += (tx.http_us as f64) * w;
+                entry.weighted_app_us += (tx.app_us as f64) * w;
+                entry.weighted_allocations += (tx.allocations as f64) * w;
+                entry.weighted_gc_us += (tx.gc_us as f64) * w;
+                entry.histogram.record_us_weighted(tx.duration_us, hist_w);
+            }
 
             if tx_name != "<other>" && shared.segment_rollups.len() < hard_cap * 4 {
                 let seg_key = SegmentRollupKey {
@@ -637,7 +687,9 @@ impl ApmAggregator {
                 let mut seg_acc = shared.segment_rollups.entry(seg_key).or_default();
                 seg_acc.count = seg_acc.count.saturating_add(1);
                 seg_acc.sum_duration_us = seg_acc.sum_duration_us.saturating_add(tx.duration_us);
-                seg_acc.histogram.record_us(tx.duration_us);
+                seg_acc.weighted_count += w;
+                seg_acc.weighted_duration_us += (tx.duration_us as f64) * w;
+                seg_acc.histogram.record_us_weighted(tx.duration_us, hist_w);
             }
 
             if tx_name != "<other>" && shared.sql_rollups.len() < hard_cap * 4 {
@@ -664,14 +716,22 @@ impl ApmAggregator {
                                 tx_count: 0,
                                 n_plus_one_tx_count: 0,
                                 sum_duration_us: 0,
+                                weighted_exec_count: 0.0,
+                                weighted_tx_count: 0.0,
+                                weighted_n_plus_one_tx_count: 0.0,
+                                weighted_duration_us: 0.0,
                             });
                     entry.exec_count = entry.exec_count.saturating_add(sql.exec_count);
                     entry.tx_count = entry.tx_count.saturating_add(1);
+                    entry.weighted_exec_count += (sql.exec_count as f64) * w;
+                    entry.weighted_tx_count += w;
                     if sql.is_n_plus_one {
                         entry.n_plus_one_tx_count = entry.n_plus_one_tx_count.saturating_add(1);
+                        entry.weighted_n_plus_one_tx_count += w;
                     }
                     entry.sum_duration_us =
                         entry.sum_duration_us.saturating_add(sql.sum_duration_us);
+                    entry.weighted_duration_us += (sql.sum_duration_us as f64) * w;
                     if entry.source_location.is_none() && sql.source_location.is_some() {
                         entry.source_location = sql.source_location.clone();
                     }
@@ -717,9 +777,15 @@ impl ApmAggregator {
                     .as_deref()
                     .is_some_and(|id| profiled_trace_ids.contains(id));
 
-            if let Some(reason) =
-                choose_sample_reason(shared, &tx, is_profiled, endpoint_minute_count)
-                && let Ok(payload_zstd) = zstd::bulk::compress(&tx.raw_payload, 1)
+            if let Some((reason, sample_weight)) = choose_sample_reason_and_weight(
+                shared,
+                project_id,
+                &tx_name,
+                bucket_minute,
+                &tx,
+                w,
+                is_profiled,
+            ) && let Ok(payload_zstd) = zstd::bulk::compress(&tx.raw_payload, 1)
                 && let Ok(mut guard) = shared.traces.lock()
                 && guard.len() < 512
             {
@@ -728,6 +794,8 @@ impl ApmAggregator {
                     project_id,
                     trace_id: tx.trace_id,
                     transaction_name: tx.transaction_name,
+                    handler_name: tx.handler_name,
+                    route_name: tx.route_name,
                     segment: tx.segment,
                     environment: tx.environment,
                     release_name: tx.release_name,
@@ -747,6 +815,7 @@ impl ApmAggregator {
                     gc_us: tx.gc_us,
                     has_n_plus_one: tx.has_n_plus_one,
                     sample_reason: reason.to_owned(),
+                    sample_weight,
                     payload_zstd,
                 });
             }
@@ -845,41 +914,71 @@ fn take_per_sec_slot(window: &AtomicU64, cap: u32) -> bool {
     }
 }
 
-fn choose_sample_reason(
+fn choose_sample_reason_and_weight(
     shared: &SharedState,
+    project_id: i64,
+    tx_name: &str,
+    bucket_minute: i64,
     tx: &ExtractedTransaction,
+    client_weight: f64,
     is_profiled: bool,
-    endpoint_minute_count: u64,
-) -> Option<&'static str> {
-    let reason = if tx.is_error {
-        "error"
+) -> Option<(&'static str, f64)> {
+    let outlier = if tx.is_error {
+        Some(("error", (shared.config.max_exemplars_per_sec * 2) as u32))
     } else if tx.has_n_plus_one {
-        "n_plus_one"
+        Some(("n_plus_one", shared.config.max_exemplars_per_sec as u32))
     } else if !tx.allocations_approximate
         && shared.config.high_allocations_warn > 0
         && tx.allocations >= shared.config.high_allocations_warn
     {
-        "high_allocations"
+        Some((
+            "high_allocations",
+            shared.config.max_exemplars_per_sec as u32,
+        ))
     } else if is_profiled {
-        "profiled"
+        Some(("profiled", (shared.config.max_exemplars_per_sec * 4) as u32))
     } else if tx.duration_us >= 250_000 {
-        "slow"
-    } else if endpoint_minute_count <= 16
-        || (shared.sample_seq.fetch_add(1, Ordering::Relaxed) & 15) == 0
-    {
-        "baseline"
+        Some(("slow", shared.config.max_exemplars_per_sec as u32))
     } else {
-        return None;
+        None
     };
 
-    let limit = if tx.is_error {
-        (shared.config.max_exemplars_per_sec * 2) as u32
-    } else if is_profiled {
-        (shared.config.max_exemplars_per_sec * 4) as u32
+    if let Some((reason, limit)) = outlier {
+        return take_per_sec_slot(&shared.exemplar_window, limit)
+            .then_some((reason, client_weight));
+    }
+
+    let mut st = shared
+        .baseline_sampler
+        .entry((project_id, tx_name.to_owned()))
+        .or_default();
+    if st.bucket_minute != bucket_minute {
+        st.bucket_minute = bucket_minute;
+        st.seen_baseline = 0;
+        st.kept_baseline = 0;
+        st.pending_weight = 0.0;
+    }
+    st.seen_baseline = st.seen_baseline.saturating_add(1);
+    st.pending_weight += client_weight;
+
+    let want_keep = st.seen_baseline <= 16 || (st.seen_baseline - 16).is_multiple_of(16);
+    if !want_keep {
+        return None;
+    }
+
+    let fair_pass = st.kept_baseline < 2
+        || take_per_sec_slot(
+            &shared.exemplar_window,
+            shared.config.max_exemplars_per_sec as u32,
+        );
+    if fair_pass {
+        let carried_weight = st.pending_weight.max(client_weight);
+        st.pending_weight = 0.0;
+        st.kept_baseline = st.kept_baseline.saturating_add(1);
+        Some(("baseline", carried_weight))
     } else {
-        shared.config.max_exemplars_per_sec as u32
-    };
-    take_per_sec_slot(&shared.exemplar_window, limit).then_some(reason)
+        None
+    }
 }
 
 fn flush_once(store: &mut Store, shared: &SharedState) -> anyhow::Result<ApmFlushStats> {
@@ -892,6 +991,8 @@ fn flush_once(store: &mut Store, shared: &SharedState) -> anyhow::Result<ApmFlus
                 project_id: key.project_id,
                 environment: key.environment,
                 transaction_name: key.transaction_name,
+                handler_name: acc.handler_name,
+                route_name: acc.route_name,
                 op: key.op,
                 platform: if acc.platform.is_empty() {
                     "unknown".into()
@@ -911,6 +1012,17 @@ fn flush_once(store: &mut Store, shared: &SharedState) -> anyhow::Result<ApmFlus
                 sum_allocations: acc.sum_allocations,
                 approx_alloc_count: acc.approx_alloc_count,
                 sum_gc_us: acc.sum_gc_us,
+                weighted_count: acc.weighted_count,
+                weighted_error_count: acc.weighted_error_count,
+                weighted_n_plus_one_count: acc.weighted_n_plus_one_count,
+                weighted_duration_us: acc.weighted_duration_us,
+                weighted_db_us: acc.weighted_db_us,
+                weighted_view_us: acc.weighted_view_us,
+                weighted_cache_us: acc.weighted_cache_us,
+                weighted_http_us: acc.weighted_http_us,
+                weighted_app_us: acc.weighted_app_us,
+                weighted_allocations: acc.weighted_allocations,
+                weighted_gc_us: acc.weighted_gc_us,
                 histogram: acc.histogram,
             });
         }
@@ -931,6 +1043,8 @@ fn flush_once(store: &mut Store, shared: &SharedState) -> anyhow::Result<ApmFlus
                 bucket_minute: key.bucket_minute,
                 count: acc.count,
                 sum_duration_us: acc.sum_duration_us,
+                weighted_count: acc.weighted_count,
+                weighted_duration_us: acc.weighted_duration_us,
                 histogram: acc.histogram,
             });
         }
@@ -952,8 +1066,21 @@ fn flush_once(store: &mut Store, shared: &SharedState) -> anyhow::Result<ApmFlus
                 tx_count: acc.tx_count,
                 n_plus_one_tx_count: acc.n_plus_one_tx_count,
                 sum_duration_us: acc.sum_duration_us,
+                weighted_exec_count: acc.weighted_exec_count,
+                weighted_tx_count: acc.weighted_tx_count,
+                weighted_n_plus_one_tx_count: acc.weighted_n_plus_one_tx_count,
+                weighted_duration_us: acc.weighted_duration_us,
             });
         }
+    }
+
+    let cur_min = now_millis().div_euclid(60_000);
+    if shared.baseline_sampler.len() > shared.config.max_active_endpoints {
+        shared.baseline_sampler.clear();
+    } else {
+        shared
+            .baseline_sampler
+            .retain(|_, st| st.bucket_minute + 2 >= cur_min);
     }
 
     let cr_keys: Vec<ClientReportKey> = shared
@@ -1549,6 +1676,7 @@ struct OtlpAssemblyState {
 struct OtlpAssemblerInner {
     idle: Duration,
     apm: ApmAggregator,
+    project_naming: Arc<DashMap<i64, oxi_ingest::EndpointNaming>>,
     state: Mutex<OtlpAssemblyState>,
 }
 
@@ -1558,10 +1686,15 @@ pub struct OtlpTraceAssembler {
 }
 
 impl OtlpTraceAssembler {
-    pub fn start(idle: Duration, apm: ApmAggregator) -> Self {
+    pub fn start(
+        idle: Duration,
+        apm: ApmAggregator,
+        project_naming: Arc<DashMap<i64, oxi_ingest::EndpointNaming>>,
+    ) -> Self {
         let inner = Arc::new(OtlpAssemblerInner {
             idle,
             apm,
+            project_naming,
             state: Mutex::new(OtlpAssemblyState::default()),
         });
         if !idle.is_zero() {
@@ -1587,7 +1720,16 @@ impl OtlpTraceAssembler {
             return Ok(());
         }
         if self.inner.idle.is_zero() {
-            let txs = assemble_transactions(spans);
+            let naming = self
+                .inner
+                .project_naming
+                .get(&project_id)
+                .map(|v| *v)
+                .unwrap_or_default();
+            let mut txs = assemble_transactions(spans);
+            for tx in &mut txs {
+                tx.apply_endpoint_naming(naming);
+            }
             return self.inner.apm.record_telemetry(
                 project_id,
                 txs,
@@ -1660,7 +1802,16 @@ impl OtlpTraceAssembler {
         }
 
         for (pid, batch_spans) in ready {
-            let txs = assemble_transactions(batch_spans);
+            let naming = self
+                .inner
+                .project_naming
+                .get(&pid)
+                .map(|v| *v)
+                .unwrap_or_default();
+            let mut txs = assemble_transactions(batch_spans);
+            for tx in &mut txs {
+                tx.apply_endpoint_naming(naming);
+            }
             self.inner
                 .apm
                 .record_telemetry(pid, txs, vec![], vec![], vec![], vec![])?;
@@ -1687,7 +1838,15 @@ impl OtlpTraceAssembler {
             }
         }
         for (pid, spans) in expired {
-            let txs = assemble_transactions(spans);
+            let naming = inner
+                .project_naming
+                .get(&pid)
+                .map(|v| *v)
+                .unwrap_or_default();
+            let mut txs = assemble_transactions(spans);
+            for tx in &mut txs {
+                tx.apply_endpoint_naming(naming);
+            }
             let _ = inner
                 .apm
                 .record_telemetry(pid, txs, vec![], vec![], vec![], vec![]);

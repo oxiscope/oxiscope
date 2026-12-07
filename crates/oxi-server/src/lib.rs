@@ -39,6 +39,7 @@ pub struct App {
     keys: Credentials,
     projects: Arc<DashMap<String, (i64, String)>>,
     ingest_keys: Arc<DashMap<String, i64>>,
+    project_naming: Arc<DashMap<i64, oxi_ingest::EndpointNaming>>,
     slots: Arc<Semaphore>,
     control_slots: Arc<Semaphore>,
     db_slots: Arc<Semaphore>,
@@ -70,10 +71,13 @@ impl App {
         let keys = store.credentials()?;
         let projects_map = DashMap::new();
         let keys_map = DashMap::new();
+        let naming_map = Arc::new(DashMap::new());
         for p in store.projects()? {
             projects_map.insert(p.id.to_string(), (p.id, p.ingest_key.clone()));
             projects_map.insert(p.slug, (p.id, p.ingest_key.clone()));
             keys_map.insert(p.ingest_key, p.id);
+            let naming = oxi_ingest::EndpointNaming::parse(&p.endpoint_naming).unwrap_or_default();
+            naming_map.insert(p.id, naming);
         }
         let notifier = apm_config
             .alert_webhook_url
@@ -98,8 +102,11 @@ impl App {
             apm_config.high_allocations_critical,
         );
         let apm = apm::ApmAggregator::start(apm_store, apm_config.clone(), notifier)?;
-        let otlp_assembler =
-            apm::OtlpTraceAssembler::start(apm_config.otlp_trace_idle, apm.clone());
+        let otlp_assembler = apm::OtlpTraceAssembler::start(
+            apm_config.otlp_trace_idle,
+            apm.clone(),
+            naming_map.clone(),
+        );
         let forwarder = apm_config
             .forward_errors_dsn
             .as_deref()
@@ -114,6 +121,7 @@ impl App {
             keys,
             projects: Arc::new(projects_map),
             ingest_keys: Arc::new(keys_map),
+            project_naming: naming_map,
             slots: Arc::new(Semaphore::new(apm_config.http_slots)),
             control_slots: Arc::new(Semaphore::new(16)),
             db_slots: Arc::new(Semaphore::new(16)),
@@ -206,6 +214,10 @@ pub fn router(app: App) -> Router {
         .route("/api/v1/queue", get(queue))
         .route("/api/v1/diagnose", get(diagnose))
         .route("/api/v1/projects", get(list_projects).post(create_project))
+        .route(
+            "/api/v1/projects/{id}",
+            axum::routing::patch(update_project),
+        )
         .route("/api/v1/issues", get(issues))
         .route("/api/v1/issues/{id}", get(issue).patch(update_issue_status))
         .route("/api/v1/issues/{id}/context", get(issue_context))
@@ -274,7 +286,7 @@ pub fn router(app: App) -> Router {
             "/api/v1/capabilities",
             get(|State(app): State<App>| async move {
                 Json(json!({
-                    "schema_version": 8,
+                    "schema_version": 9,
                     "signals": ["errors","transactions","profiles","sessions","deploys","check_ins","client_reports","logs","otlp_traces","otlp_logs"],
                     "projects": "multi",
                     "tunnel": "/api/tunnel",
@@ -601,8 +613,14 @@ fn rate_limited_transactions_response() -> Response {
 async fn process_decoded_envelope(
     app: &App,
     project_id: i64,
-    decoded: oxi_ingest::Envelope,
+    mut decoded: oxi_ingest::Envelope,
 ) -> Response {
+    let naming = app
+        .project_naming
+        .get(&project_id)
+        .map(|v| *v)
+        .unwrap_or_default();
+    decoded.apply_endpoint_naming(naming);
     // Validate UUIDs at the edge so bad requests are 400, not storage errors.
     for event in &decoded.events {
         if let Some(id) = event.get("event_id")
@@ -1148,6 +1166,7 @@ struct CreateProjectReq {
     #[serde(default)]
     name: String,
     base_url: Option<String>,
+    endpoint_naming: Option<String>,
 }
 
 async fn create_project(
@@ -1156,10 +1175,23 @@ async fn create_project(
     Json(req): Json<CreateProjectReq>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     read_auth(&headers, &app.keys.api_token)?;
+    let parsed_naming = match req
+        .endpoint_naming
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(oxi_ingest::EndpointNaming::parse(raw).ok_or(ApiError(
+            StatusCode::BAD_REQUEST,
+            "invalid endpoint_naming (expected 'handler' or 'route')",
+        ))?),
+        None => None,
+    };
     let slug = req.slug;
     let name = req.name;
+    let naming_arg = parsed_naming.map(|n| n.as_str().to_owned());
     let project = app
-        .db(move |s| s.create_project(&slug, &name))
+        .db(move |s| s.create_project_with_naming(&slug, &name, naming_arg.as_deref()))
         .await
         .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "invalid or duplicate project"))?;
     app.projects.insert(
@@ -1172,6 +1204,10 @@ async fn create_project(
     );
     app.ingest_keys
         .insert(project.ingest_key.clone(), project.id);
+    app.project_naming.insert(
+        project.id,
+        oxi_ingest::EndpointNaming::parse(&project.endpoint_naming).unwrap_or_default(),
+    );
     let dsn = req.base_url.and_then(|base| {
         let mut url = url::Url::parse(&base).ok()?;
         url.set_username(&project.ingest_key).ok()?;
@@ -1185,6 +1221,39 @@ async fn create_project(
             "dsn": dsn,
         })),
     ))
+}
+
+#[derive(Deserialize)]
+struct UpdateProjectReq {
+    name: Option<String>,
+    endpoint_naming: Option<String>,
+}
+
+async fn update_project(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateProjectReq>,
+) -> Result<Json<Value>, ApiError> {
+    read_auth(&headers, &app.keys.api_token)?;
+    if let Some(raw) = req.endpoint_naming.as_deref()
+        && oxi_ingest::EndpointNaming::parse(raw).is_none()
+    {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "invalid endpoint_naming (expected 'handler' or 'route')",
+        ));
+    }
+    let name = req.name;
+    let naming = req.endpoint_naming;
+    let updated = app
+        .db(move |s| s.update_project(&id, name.as_deref(), naming.as_deref()))
+        .await?
+        .ok_or(ApiError(StatusCode::NOT_FOUND, "project not found"))?;
+    let parsed_naming =
+        oxi_ingest::EndpointNaming::parse(&updated.endpoint_naming).unwrap_or_default();
+    app.project_naming.insert(updated.id, parsed_naming);
+    Ok(Json(json!({ "project": updated })))
 }
 
 fn default_project_id() -> i64 {

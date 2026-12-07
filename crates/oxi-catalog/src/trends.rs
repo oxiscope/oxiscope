@@ -24,8 +24,11 @@ struct WindowAccum {
     count: u64,
     error_count: u64,
     n_plus_one_count: u64,
-    sum_duration_us: u64,
-    sum_allocations: u64,
+    weighted_count: f64,
+    weighted_error_count: f64,
+    weighted_n_plus_one_count: f64,
+    weighted_duration_us: f64,
+    weighted_allocations: f64,
     hist: LatencyHistogram,
     minutes: BTreeMap<i64, ()>,
 }
@@ -35,12 +38,23 @@ impl WindowAccum {
         self.count = self.count.saturating_add(r.count);
         self.error_count = self.error_count.saturating_add(r.error_count);
         self.n_plus_one_count = self.n_plus_one_count.saturating_add(r.n_plus_one_count);
-        self.sum_duration_us = self.sum_duration_us.saturating_add(r.sum_duration_us);
-        self.sum_allocations = self.sum_allocations.saturating_add(r.sum_allocations);
+        self.weighted_count += r.weighted_count;
+        self.weighted_error_count += r.weighted_error_count;
+        self.weighted_n_plus_one_count += r.weighted_n_plus_one_count;
+        self.weighted_duration_us += r.weighted_duration_us;
+        self.weighted_allocations += r.weighted_allocations;
         if let Some(h) = LatencyHistogram::from_bytes(&r.hist_blob) {
             self.hist.merge(&h);
         }
         self.minutes.insert(r.bucket_minute, ());
+    }
+
+    fn effective_denom(&self) -> f64 {
+        self.weighted_count.max(self.count as f64)
+    }
+
+    fn estimated_count(&self) -> u64 {
+        (self.weighted_count.round() as u64).max(self.count)
     }
 
     fn p50_ms(&self) -> f64 {
@@ -56,36 +70,40 @@ impl WindowAccum {
     }
 
     fn mean_ms(&self) -> f64 {
-        if self.count == 0 {
+        let d = self.effective_denom();
+        if d <= 0.0 {
             0.0
         } else {
-            round2((self.sum_duration_us as f64 / self.count as f64) / 1000.0)
+            round2((self.weighted_duration_us / d) / 1000.0)
         }
     }
 
     fn error_rate(&self) -> f64 {
-        if self.count == 0 {
+        let d = self.effective_denom();
+        if d <= 0.0 {
             0.0
         } else {
-            round4(self.error_count as f64 / self.count as f64)
+            round4(self.weighted_error_count / d)
         }
     }
 
     fn avg_allocations(&self) -> u64 {
-        if self.count == 0 {
+        let d = self.effective_denom();
+        if d <= 0.0 {
             0
         } else {
-            (self.sum_allocations as f64 / self.count as f64).round() as u64
+            (self.weighted_allocations / d).round() as u64
         }
     }
 
     fn rpm(&self, window_minutes: f64) -> f64 {
-        round2(self.count as f64 / window_minutes.max(1.0))
+        round2(self.effective_denom() / window_minutes.max(1.0))
     }
 
     fn to_json(&self, window_minutes: f64) -> Value {
         json!({
             "count": self.count,
+            "estimated_count": self.estimated_count(),
             "rpm": self.rpm(window_minutes),
             "error_count": self.error_count,
             "error_rate": self.error_rate(),
@@ -105,8 +123,11 @@ struct RollupSampleRow {
     count: u64,
     error_count: u64,
     n_plus_one_count: u64,
-    sum_duration_us: u64,
-    sum_allocations: u64,
+    weighted_count: f64,
+    weighted_error_count: f64,
+    weighted_n_plus_one_count: f64,
+    weighted_duration_us: f64,
+    weighted_allocations: f64,
     hist_blob: Vec<u8>,
 }
 
@@ -207,6 +228,7 @@ impl Store {
                     "bucket_start_ms": bucket_start_ms,
                     "bucket_end_ms": bucket_end_ms,
                     "count": acc.count,
+                    "estimated_count": acc.estimated_count(),
                     "rpm": acc.rpm(bucket_minutes as f64),
                     "error_count": acc.error_count,
                     "error_rate": acc.error_rate(),
@@ -318,7 +340,9 @@ impl Store {
                         "transaction": tx_name,
                         "mode": ep_mode,
                         "baseline_count": b_ep.count,
+                        "baseline_estimated_count": b_ep.estimated_count(),
                         "current_count": c_ep.count,
+                        "current_estimated_count": c_ep.estimated_count(),
                         "baseline_p95_ms": b_ep.p95_ms(),
                         "current_p95_ms": c_ep.p95_ms(),
                         "p95_change_pct": p95_pct,
@@ -368,7 +392,7 @@ impl Store {
     ) -> Result<Vec<RollupSampleRow>> {
         if let (Some(tx), Some(seg)) = (transaction_name, segment) {
             let mut stmt = self.conn.prepare(
-                "SELECT transaction_name, bucket_minute, count, sum_duration_us, histogram
+                "SELECT transaction_name, bucket_minute, count, sum_duration_us, weighted_count, weighted_duration_us, histogram
                  FROM apm_segment_rollups_1m
                  WHERE project_id = ?1 AND transaction_name = ?2 AND segment = ?3
                    AND bucket_minute >= ?4 AND bucket_minute <= ?5
@@ -379,19 +403,27 @@ impl Store {
                 .query_map(
                     params![project_id, tx, seg, since_min, until_min, environment],
                     |r| {
+                        let cnt = r.get::<_, i64>(2)?.max(0) as u64;
+                        let dur = r.get::<_, i64>(3)?.max(0) as u64;
+                        let raw_wc = r.get::<_, f64>(4)?.max(0.0);
+                        let wc = if raw_wc > 0.0 { raw_wc } else { cnt as f64 };
+                        let wd = if raw_wc > 0.0 {
+                            r.get::<_, f64>(5)?.max(0.0)
+                        } else {
+                            dur as f64
+                        };
                         Ok(RollupSampleRow {
                             transaction_name: r.get(0)?,
                             bucket_minute: r.get(1)?,
-                            count: r.get::<_, i64>(2)?.max(0) as u64,
-                            error_count: if seg == "error" {
-                                r.get::<_, i64>(2)?.max(0) as u64
-                            } else {
-                                0
-                            },
+                            count: cnt,
+                            error_count: if seg == "error" { cnt } else { 0 },
                             n_plus_one_count: 0,
-                            sum_duration_us: r.get::<_, i64>(3)?.max(0) as u64,
-                            sum_allocations: 0,
-                            hist_blob: r.get(4)?,
+                            weighted_count: wc,
+                            weighted_error_count: if seg == "error" { wc } else { 0.0 },
+                            weighted_n_plus_one_count: 0.0,
+                            weighted_duration_us: wd,
+                            weighted_allocations: 0.0,
+                            hist_blob: r.get(6)?,
                         })
                     },
                 )?
@@ -401,7 +433,10 @@ impl Store {
 
         let mut stmt = self.conn.prepare(
             "SELECT transaction_name, bucket_minute, count, error_count, n_plus_one_count,
-                    sum_duration_us, sum_allocations, histogram
+                    sum_duration_us, sum_allocations,
+                    weighted_count, weighted_error_count, weighted_n_plus_one_count,
+                    weighted_duration_us, weighted_allocations,
+                    histogram
              FROM apm_rollups_1m
              WHERE project_id = ?1
                AND (?2 IS NULL OR transaction_name = ?2)
@@ -419,15 +454,41 @@ impl Store {
                     environment
                 ],
                 |r| {
+                    let cnt = r.get::<_, i64>(2)?.max(0) as u64;
+                    let err = r.get::<_, i64>(3)?.max(0) as u64;
+                    let n1 = r.get::<_, i64>(4)?.max(0) as u64;
+                    let dur = r.get::<_, i64>(5)?.max(0) as u64;
+                    let allocs = r.get::<_, i64>(6)?.max(0) as u64;
+                    let raw_wc = r.get::<_, f64>(7)?.max(0.0);
+                    let wc = if raw_wc > 0.0 { raw_wc } else { cnt as f64 };
                     Ok(RollupSampleRow {
                         transaction_name: r.get(0)?,
                         bucket_minute: r.get(1)?,
-                        count: r.get::<_, i64>(2)?.max(0) as u64,
-                        error_count: r.get::<_, i64>(3)?.max(0) as u64,
-                        n_plus_one_count: r.get::<_, i64>(4)?.max(0) as u64,
-                        sum_duration_us: r.get::<_, i64>(5)?.max(0) as u64,
-                        sum_allocations: r.get::<_, i64>(6)?.max(0) as u64,
-                        hist_blob: r.get(7)?,
+                        count: cnt,
+                        error_count: err,
+                        n_plus_one_count: n1,
+                        weighted_count: wc,
+                        weighted_error_count: if raw_wc > 0.0 {
+                            r.get::<_, f64>(8)?.max(0.0)
+                        } else {
+                            err as f64
+                        },
+                        weighted_n_plus_one_count: if raw_wc > 0.0 {
+                            r.get::<_, f64>(9)?.max(0.0)
+                        } else {
+                            n1 as f64
+                        },
+                        weighted_duration_us: if raw_wc > 0.0 {
+                            r.get::<_, f64>(10)?.max(0.0)
+                        } else {
+                            dur as f64
+                        },
+                        weighted_allocations: if raw_wc > 0.0 {
+                            r.get::<_, f64>(11)?.max(0.0)
+                        } else {
+                            allocs as f64
+                        },
+                        hist_blob: r.get(12)?,
                     })
                 },
             )?
@@ -661,6 +722,8 @@ mod tests {
             project_id: 1,
             environment: "production".into(),
             transaction_name: tx.into(),
+            handler_name: None,
+            route_name: None,
             op: "http.server".into(),
             platform: "ruby".into(),
             bucket_minute: minute,
@@ -676,6 +739,17 @@ mod tests {
             sum_allocations: alloc_each * count,
             approx_alloc_count: 0,
             sum_gc_us: 0,
+            weighted_count: count as f64,
+            weighted_error_count: err_count as f64,
+            weighted_n_plus_one_count: 0.0,
+            weighted_duration_us: (dur_us_each * count) as f64,
+            weighted_db_us: ((dur_us_each / 2) * count) as f64,
+            weighted_view_us: 0.0,
+            weighted_cache_us: 0.0,
+            weighted_http_us: 0.0,
+            weighted_app_us: ((dur_us_each / 2) * count) as f64,
+            weighted_allocations: (alloc_each * count) as f64,
+            weighted_gc_us: 0.0,
             histogram: hist,
         }
     }

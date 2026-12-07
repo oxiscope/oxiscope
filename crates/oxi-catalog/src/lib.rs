@@ -194,10 +194,10 @@ impl Store {
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA cache_size=-4096;")?;
         let version: u32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if version > 8 {
+        if version > 9 {
             bail!("database schema is newer than this binary");
         }
-        if version < 8 {
+        if version < 9 {
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             tx.execute_batch("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS issues (
@@ -228,7 +228,8 @@ impl Store {
                 slug TEXT NOT NULL UNIQUE,
                 name TEXT NOT NULL,
                 ingest_key TEXT NOT NULL UNIQUE,
-                created_at INTEGER NOT NULL);
+                created_at INTEGER NOT NULL,
+                endpoint_naming TEXT NOT NULL DEFAULT 'handler');
             CREATE TABLE IF NOT EXISTS apm_rollups_1m (
                 project_id INTEGER NOT NULL,
                 environment TEXT NOT NULL,
@@ -248,6 +249,19 @@ impl Store {
                 sum_allocations INTEGER NOT NULL,
                 approx_alloc_count INTEGER NOT NULL DEFAULT 0,
                 sum_gc_us INTEGER NOT NULL DEFAULT 0,
+                weighted_count REAL NOT NULL DEFAULT 0.0,
+                weighted_error_count REAL NOT NULL DEFAULT 0.0,
+                weighted_n_plus_one_count REAL NOT NULL DEFAULT 0.0,
+                weighted_duration_us REAL NOT NULL DEFAULT 0.0,
+                weighted_db_us REAL NOT NULL DEFAULT 0.0,
+                weighted_view_us REAL NOT NULL DEFAULT 0.0,
+                weighted_cache_us REAL NOT NULL DEFAULT 0.0,
+                weighted_http_us REAL NOT NULL DEFAULT 0.0,
+                weighted_app_us REAL NOT NULL DEFAULT 0.0,
+                weighted_allocations REAL NOT NULL DEFAULT 0.0,
+                weighted_gc_us REAL NOT NULL DEFAULT 0.0,
+                handler_name TEXT,
+                route_name TEXT,
                 histogram BLOB NOT NULL,
                 PRIMARY KEY(project_id, environment, transaction_name, op, bucket_minute));
             CREATE INDEX IF NOT EXISTS apm_rollups_time ON apm_rollups_1m(project_id, bucket_minute DESC);
@@ -264,6 +278,10 @@ impl Store {
                 tx_count INTEGER NOT NULL,
                 n_plus_one_tx_count INTEGER NOT NULL,
                 sum_duration_us INTEGER NOT NULL,
+                weighted_exec_count REAL NOT NULL DEFAULT 0.0,
+                weighted_tx_count REAL NOT NULL DEFAULT 0.0,
+                weighted_n_plus_one_tx_count REAL NOT NULL DEFAULT 0.0,
+                weighted_duration_us REAL NOT NULL DEFAULT 0.0,
                 PRIMARY KEY(project_id, environment, transaction_name, sql_fingerprint, bucket_minute));
             CREATE INDEX IF NOT EXISTS apm_sql_time ON apm_sql_rollups_1m(project_id, bucket_minute DESC);
             CREATE TABLE IF NOT EXISTS apm_traces (
@@ -289,6 +307,9 @@ impl Store {
                 gc_us INTEGER NOT NULL DEFAULT 0,
                 has_n_plus_one INTEGER NOT NULL,
                 sample_reason TEXT NOT NULL,
+                sample_weight REAL NOT NULL DEFAULT 1.0,
+                handler_name TEXT,
+                route_name TEXT,
                 payload_zstd BLOB NOT NULL);
             CREATE TABLE IF NOT EXISTS forward_outbox (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -398,6 +419,8 @@ impl Store {
                 bucket_minute INTEGER NOT NULL,
                 count INTEGER NOT NULL,
                 sum_duration_us INTEGER NOT NULL,
+                weighted_count REAL NOT NULL DEFAULT 0.0,
+                weighted_duration_us REAL NOT NULL DEFAULT 0.0,
                 histogram BLOB NOT NULL,
                 PRIMARY KEY(project_id, environment, transaction_name, segment, bucket_minute));
             CREATE INDEX IF NOT EXISTS apm_segment_time ON apm_segment_rollups_1m(project_id, bucket_minute DESC);
@@ -473,12 +496,63 @@ impl Store {
                 "sum_gc_us",
                 "INTEGER NOT NULL DEFAULT 0",
             )?;
+            ensure_column(
+                &tx,
+                "projects",
+                "endpoint_naming",
+                "TEXT NOT NULL DEFAULT 'handler'",
+            )?;
+            for col in [
+                "weighted_count",
+                "weighted_error_count",
+                "weighted_n_plus_one_count",
+                "weighted_duration_us",
+                "weighted_db_us",
+                "weighted_view_us",
+                "weighted_cache_us",
+                "weighted_http_us",
+                "weighted_app_us",
+                "weighted_allocations",
+                "weighted_gc_us",
+            ] {
+                ensure_column(&tx, "apm_rollups_1m", col, "REAL NOT NULL DEFAULT 0.0")?;
+            }
+            ensure_column(&tx, "apm_rollups_1m", "handler_name", "TEXT")?;
+            ensure_column(&tx, "apm_rollups_1m", "route_name", "TEXT")?;
+            ensure_column(
+                &tx,
+                "apm_segment_rollups_1m",
+                "weighted_count",
+                "REAL NOT NULL DEFAULT 0.0",
+            )?;
+            ensure_column(
+                &tx,
+                "apm_segment_rollups_1m",
+                "weighted_duration_us",
+                "REAL NOT NULL DEFAULT 0.0",
+            )?;
+            for col in [
+                "weighted_exec_count",
+                "weighted_tx_count",
+                "weighted_n_plus_one_tx_count",
+                "weighted_duration_us",
+            ] {
+                ensure_column(&tx, "apm_sql_rollups_1m", col, "REAL NOT NULL DEFAULT 0.0")?;
+            }
+            ensure_column(
+                &tx,
+                "apm_traces",
+                "sample_weight",
+                "REAL NOT NULL DEFAULT 1.0",
+            )?;
+            ensure_column(&tx, "apm_traces", "handler_name", "TEXT")?;
+            ensure_column(&tx, "apm_traces", "route_name", "TEXT")?;
             rename_column_if_exists(&tx, "apm_rollups_1m", "sum_ruby_us", "sum_app_us")?;
             rename_column_if_exists(&tx, "apm_traces", "ruby_us", "app_us")?;
             tx.execute_batch(
             "CREATE INDEX IF NOT EXISTS events_trace ON events(trace_id) WHERE trace_id IS NOT NULL;
              CREATE INDEX IF NOT EXISTS issues_filter ON issues(project_id, status, category, last_seen DESC);
-             PRAGMA user_version=8;",
+             PRAGMA user_version=9;",
         )?;
             for key in ["ingest_key", "api_token"] {
                 let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
@@ -570,7 +644,7 @@ impl Store {
                 "status": "ok",
                 "backup_path": dest.display().to_string(),
                 "bytes": bytes,
-                "schema_version": 8,
+                "schema_version": 9,
             }))
         })();
         if res.is_err() {
@@ -1850,7 +1924,7 @@ mod inbox_tests {
                 .conn
                 .query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
                 .unwrap(),
-            8
+            9
         );
     }
 
@@ -2051,6 +2125,8 @@ mod apm_tests {
                 project_id: 2,
                 environment: "production".into(),
                 transaction_name: "OrdersController#show".into(),
+                handler_name: Some("OrdersController#show".into()),
+                route_name: Some("GET /orders/:id".into()),
                 op: "http.server".into(),
                 platform: "ruby".into(),
                 bucket_minute,
@@ -2066,6 +2142,17 @@ mod apm_tests {
                 sum_allocations: 5000,
                 approx_alloc_count: 0,
                 sum_gc_us: 0,
+                weighted_count: 2.0,
+                weighted_error_count: 1.0,
+                weighted_n_plus_one_count: 1.0,
+                weighted_duration_us: 160_000.0,
+                weighted_db_us: 80_000.0,
+                weighted_view_us: 30_000.0,
+                weighted_cache_us: 5_000.0,
+                weighted_http_us: 15_000.0,
+                weighted_app_us: 30_000.0,
+                weighted_allocations: 5000.0,
+                weighted_gc_us: 0.0,
                 histogram: hist,
             }],
             sql_rollups: vec![ApmSqlRollupDelta {
@@ -2087,12 +2174,18 @@ mod apm_tests {
                 tx_count: 2,
                 n_plus_one_tx_count: 1,
                 sum_duration_us: 75_000,
+                weighted_exec_count: 15.0,
+                weighted_tx_count: 2.0,
+                weighted_n_plus_one_tx_count: 1.0,
+                weighted_duration_us: 75_000.0,
             }],
             traces: vec![ApmTraceRecord {
                 event_id: tx_event_id.into(),
                 project_id: 2,
                 trace_id: Some(trace_id.into()),
                 transaction_name: "OrdersController#show".into(),
+                handler_name: Some("OrdersController#show".into()),
+                route_name: Some("GET /orders/:id".into()),
                 segment: "error".into(),
                 environment: "production".into(),
                 release_name: Some("shop@1.0".into()),
@@ -2112,6 +2205,7 @@ mod apm_tests {
                 gc_us: 0,
                 has_n_plus_one: true,
                 sample_reason: "error".into(),
+                sample_weight: 1.0,
                 payload_zstd,
             }],
             profiles: vec![ApmProfileRecord {

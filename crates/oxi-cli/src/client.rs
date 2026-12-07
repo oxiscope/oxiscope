@@ -246,6 +246,23 @@ impl Backend {
         decode_http_response(resp, None).await
     }
 
+    async fn http_patch_json(&self, path: &str, body: &Value) -> Result<Value> {
+        let Backend::Remote {
+            url, token, client, ..
+        } = self
+        else {
+            unreachable!();
+        };
+        let resp = client
+            .patch(format!("{url}{path}"))
+            .bearer_auth(token)
+            .header("content-type", "application/json")
+            .body(serde_json::to_vec(body)?)
+            .send()
+            .await?;
+        decode_http_response(resp, Some(("not_found", "resource not found"))).await
+    }
+
     pub async fn status(&self) -> Result<Value> {
         match self {
             Backend::Local { data_dir } => {
@@ -255,7 +272,7 @@ impl Backend {
                 Ok(json!({
                     "mode": "local",
                     "data_dir": data_dir,
-                    "schema_version": 8,
+                    "schema_version": 9,
                     "queue": queue,
                     "projects": projects,
                 }))
@@ -292,22 +309,52 @@ impl Backend {
         &self,
         slug: &str,
         name: &str,
+        endpoint_naming: Option<&str>,
         base_url: Option<&str>,
         port: u16,
     ) -> Result<Value> {
         match self {
             Backend::Local { .. } => {
                 let mut store = self.open_local_store(false)?;
-                let project = store.create_project(slug, name)?;
+                let project = store.create_project_with_naming(slug, name, endpoint_naming)?;
                 let dsn = format_dsn(base_url, port, &project.ingest_key, project.id)?;
                 Ok(json!({ "project": project, "dsn": dsn }))
             }
             Backend::Remote { url, .. } => {
-                self.http_post_json(
-                    "/api/v1/projects",
-                    &json!({ "slug": slug, "name": name, "base_url": base_url.unwrap_or(url) }),
-                )
-                .await
+                let mut payload =
+                    json!({ "slug": slug, "name": name, "base_url": base_url.unwrap_or(url) });
+                if let Some(en) = endpoint_naming {
+                    payload["endpoint_naming"] = json!(en);
+                }
+                self.http_post_json("/api/v1/projects", &payload).await
+            }
+        }
+    }
+
+    pub async fn update_project(
+        &self,
+        id_or_slug: &str,
+        name: Option<&str>,
+        endpoint_naming: Option<&str>,
+    ) -> Result<Value> {
+        match self {
+            Backend::Local { .. } => {
+                let mut store = self.open_local_store(false)?;
+                let project = store
+                    .update_project(id_or_slug, name, endpoint_naming)?
+                    .ok_or_else(|| CliError::new("not_found", "project not found"))?;
+                Ok(json!({ "project": project }))
+            }
+            Backend::Remote { .. } => {
+                let mut payload = json!({});
+                if let Some(n) = name {
+                    payload["name"] = json!(n);
+                }
+                if let Some(en) = endpoint_naming {
+                    payload["endpoint_naming"] = json!(en);
+                }
+                self.http_patch_json(&format!("/api/v1/projects/{id_or_slug}"), &payload)
+                    .await
             }
         }
     }

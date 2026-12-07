@@ -7,7 +7,9 @@ use crate::{
     DecodeError,
     apm::{
         ExtractedTransaction, MAX_SPANS_PER_TX, SpanMetricInput, compute_span_metrics,
-        infer_segment, promote_graphql_transaction_name,
+        format_code_handler, format_http_route, infer_segment, is_low_cardinality_http_placeholder,
+        looks_like_http_route, normalize_sample_rate, normalize_url_path_template, parse_json_f64,
+        promote_graphql_transaction_name,
     },
     decompress_if_needed, dialect,
     logs::{ExtractedLog, RawLogInput, build_extracted_log},
@@ -394,6 +396,7 @@ fn parse_json_otlp_logs(bytes: &[u8]) -> Result<Vec<ExtractedLog>, DecodeError> 
 pub struct OtlpSpan {
     pub trace_id: String,
     pub span_id: String,
+    pub trace_state: String,
     pub parent_span_id: String,
     name: String,
     pub kind: i32,
@@ -447,6 +450,7 @@ fn parse_proto_otlp(bytes: &[u8]) -> Result<Vec<OtlpSpan>, DecodeError> {
                 out.push(OtlpSpan {
                     trace_id,
                     span_id,
+                    trace_state: s.trace_state,
                     parent_span_id,
                     name: s.name,
                     kind: s.kind,
@@ -508,6 +512,7 @@ fn parse_json_otlp(bytes: &[u8]) -> Result<Vec<OtlpSpan>, DecodeError> {
                 out.push(OtlpSpan {
                     trace_id,
                     span_id,
+                    trace_state: s.trace_state.unwrap_or_default(),
                     parent_span_id,
                     name: s.name.unwrap_or_default(),
                     kind: s.kind.map(|k| k.0).unwrap_or(0),
@@ -635,6 +640,17 @@ pub fn assemble_transactions(spans: Vec<OtlpSpan>) -> Vec<ExtractedTransaction> 
         let raw_tx_name = transaction_name_for_span(&root);
         let (base_tx_name, inline_seg) = dialect::split_inline_segment(&raw_tx_name);
         let op = sentry_op_for_span(&root);
+        let raw_sample_rate = [
+            "oxiscope.sample_rate",
+            "sentry.sample_rate",
+            "sampling.probability",
+            "otel.sampling.probability",
+        ]
+        .into_iter()
+        .find_map(|k| root.attrs.get(k).and_then(parse_json_f64))
+        .or_else(|| parse_w3c_tracestate_sample_rate(&root.trace_state));
+        let (sample_rate, sample_weight) = normalize_sample_rate(raw_sample_rate);
+        let (handler_name, route_name) = extract_otlp_endpoint_names(&root, &group);
         let has_err = root.status_code == 2
             || group.iter().any(|s| s.status_code == 2)
             || attr_i64(&root.attrs, "http.response.status_code").is_some_and(|c| c >= 500);
@@ -674,7 +690,17 @@ pub fn assemble_transactions(spans: Vec<OtlpSpan>) -> Vec<ExtractedTransaction> 
                     )
                 }),
         );
-        let tx_name: String = promoted_name.chars().take(240).collect();
+        let tx_name: String = if promoted_name.starts_with("graphql:") {
+            promoted_name
+        } else {
+            handler_name
+                .clone()
+                .or_else(|| route_name.clone())
+                .unwrap_or(promoted_name)
+        }
+        .chars()
+        .take(240)
+        .collect();
 
         let metrics = compute_span_metrics(
             group
@@ -770,6 +796,8 @@ pub fn assemble_transactions(spans: Vec<OtlpSpan>) -> Vec<ExtractedTransaction> 
             event_id,
             trace_id: Some(trace_id),
             transaction_name: tx_name,
+            handler_name,
+            route_name,
             segment,
             environment: root.environment,
             release_name: root.release,
@@ -779,6 +807,8 @@ pub fn assemble_transactions(spans: Vec<OtlpSpan>) -> Vec<ExtractedTransaction> 
             is_error: has_err,
             timestamp_ms,
             duration_us,
+            sample_rate,
+            sample_weight,
             db_us: metrics.db_us,
             view_us: metrics.view_us,
             cache_us: metrics.cache_us,
@@ -823,6 +853,153 @@ fn extract_resource_meta(
         })
         .unwrap_or_else(|| "otel".to_owned());
     (service_name, environment, release, platform)
+}
+
+pub fn parse_w3c_tracestate_sample_rate(trace_state: &str) -> Option<f64> {
+    for entry in trace_state.split(',') {
+        let trimmed = entry.trim();
+        let Some((vendor, val)) = trimmed.split_once('=') else {
+            continue;
+        };
+        if !vendor.trim().eq_ignore_ascii_case("ot") {
+            continue;
+        }
+        let mut p_pow: Option<u32> = None;
+        for part in val.split(';') {
+            let sub = part.trim();
+            if let Some(hex) = sub.strip_prefix("th:") {
+                let hex = hex.trim();
+                if !(1..=14).contains(&hex.len()) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    continue;
+                }
+                let mut padded = String::with_capacity(14);
+                padded.push_str(hex);
+                while padded.len() < 14 {
+                    padded.push('0');
+                }
+                if let Ok(t) = u64::from_str_radix(&padded, 16) {
+                    let denom = 1u64 << 56;
+                    if t < denom {
+                        return Some((denom - t) as f64 / denom as f64);
+                    }
+                }
+            } else if let Some(p_str) = sub.strip_prefix("p:")
+                && let Ok(p) = p_str.trim().parse::<u32>()
+                && p <= 62
+            {
+                p_pow = Some(p);
+            }
+        }
+        if let Some(p) = p_pow {
+            return Some(2f64.powi(-(p as i32)));
+        }
+    }
+    None
+}
+
+fn otlp_handler_from_attrs(attrs: &HashMap<String, Value>, platform: &str) -> Option<String> {
+    if let Some(explicit) =
+        attr_str(attrs, "oxiscope.handler").or_else(|| attr_str(attrs, "http.handler"))
+    {
+        return Some(explicit.to_owned());
+    }
+    if let Some(ns) = attr_str(attrs, "code.namespace")
+        && let Some(func) =
+            attr_str(attrs, "code.function").or_else(|| attr_str(attrs, "code.function.name"))
+        && let Some(formatted) = format_code_handler(ns, func, platform)
+    {
+        return Some(formatted);
+    }
+    if let (Some(svc), Some(method)) = (
+        attr_str(attrs, "rpc.service"),
+        attr_str(attrs, "rpc.method"),
+    ) {
+        return Some(format!("{svc}/{method}"));
+    }
+    None
+}
+
+fn is_framework_handler_child(span: &OtlpSpan, root_span_id: &str) -> bool {
+    if span.parent_span_id != root_span_id || span.kind == 3 {
+        return false;
+    }
+    let op = child_op_for_span(span);
+    !op.starts_with("db")
+        && !op.starts_with("cache")
+        && !op.starts_with("http.client")
+        && db_system_attr(&span.attrs).is_none()
+}
+
+fn extract_otlp_endpoint_names(
+    root: &OtlpSpan,
+    group: &[OtlpSpan],
+) -> (Option<String>, Option<String>) {
+    let method = attr_str(&root.attrs, "http.request.method")
+        .or_else(|| attr_str(&root.attrs, "http.method"));
+    let direct_children: Vec<&OtlpSpan> = group
+        .iter()
+        .filter(|s| is_framework_handler_child(s, &root.span_id))
+        .collect();
+
+    let route_name = attr_str(&root.attrs, "http.route")
+        .or_else(|| attr_str(&root.attrs, "url.template"))
+        .or_else(|| {
+            direct_children.iter().find_map(|c| {
+                attr_str(&c.attrs, "http.route").or_else(|| attr_str(&c.attrs, "url.template"))
+            })
+        })
+        .and_then(|r| format_http_route(method, r))
+        .or_else(|| {
+            if looks_like_http_route(&root.name) {
+                if let Some((verb, rest)) = root.name.trim().split_once(' ') {
+                    let rest = rest.trim_start();
+                    if rest.contains(':') || rest.contains('{') {
+                        format_http_route(Some(verb), rest)
+                    } else {
+                        normalize_url_path_template(rest)
+                            .and_then(|tpl| format_http_route(Some(verb), &tpl))
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        })
+        .or_else(|| {
+            attr_str(&root.attrs, "url.path")
+                .or_else(|| attr_str(&root.attrs, "http.target"))
+                .and_then(normalize_url_path_template)
+                .and_then(|tpl| format_http_route(method, &tpl))
+        })
+        .map(|s| s.chars().take(240).collect());
+
+    let handler_name = otlp_handler_from_attrs(&root.attrs, &root.platform)
+        .or_else(|| {
+            direct_children
+                .iter()
+                .find_map(|c| otlp_handler_from_attrs(&c.attrs, &c.platform))
+        })
+        .or_else(|| {
+            direct_children.iter().find_map(|c| {
+                let n = c.name.trim();
+                (n.contains("Controller#")
+                    && !n.starts_with("ActionDispatch::")
+                    && !n.starts_with("Rack::"))
+                .then(|| n.to_owned())
+            })
+        })
+        .or_else(|| {
+            let trimmed = root.name.trim();
+            (!trimmed.is_empty()
+                && !trimmed.starts_with('/')
+                && !looks_like_http_route(trimmed)
+                && !is_low_cardinality_http_placeholder(trimmed))
+            .then(|| trimmed.to_owned())
+        })
+        .map(|s| s.chars().take(240).collect());
+
+    (handler_name, route_name)
 }
 
 fn transaction_name_for_span(span: &OtlpSpan) -> String {
@@ -1356,6 +1533,8 @@ mod json_wire {
         pub trace_id: Option<String>,
         #[serde(alias = "spanId")]
         pub span_id: Option<String>,
+        #[serde(default, alias = "traceState")]
+        pub trace_state: Option<String>,
         #[serde(alias = "parentSpanId")]
         pub parent_span_id: Option<String>,
         pub name: Option<String>,
@@ -1925,5 +2104,66 @@ mod tests {
             .collect();
         assert!(ops.contains(&"db.redis"));
         assert!(ops.contains(&"db.mongodb"));
+    }
+
+    #[test]
+    fn parses_w3c_tracestate_sample_rate_and_dual_endpoint_names() {
+        assert_eq!(parse_w3c_tracestate_sample_rate("ot=th:0"), Some(1.0));
+        assert!((parse_w3c_tracestate_sample_rate("ot=th:8").unwrap() - 0.5).abs() < 1e-9);
+        assert!(
+            (parse_w3c_tracestate_sample_rate("vendor=1,ot=p:4;th:c").unwrap() - 0.25).abs() < 1e-9
+        );
+        assert!((parse_w3c_tracestate_sample_rate("ot=p:3").unwrap() - 0.125).abs() < 1e-9);
+
+        let payload = serde_json::json!({
+            "resourceSpans": [{
+                "resource": {"attributes": [
+                    {"key": "service.name", "value": {"stringValue": "rails-api"}},
+                    {"key": "telemetry.sdk.language", "value": {"stringValue": "ruby"}}
+                ]},
+                "scopeSpans": [{
+                    "spans": [
+                        {
+                            "traceId": "aa11bb22cc33dd44ee55ff6677889900",
+                            "spanId": "1111111111111111",
+                            "traceState": "ot=th:c",
+                            "name": "GET /orders/:id",
+                            "kind": "SPAN_KIND_SERVER",
+                            "startTimeUnixNano": "1764974880000000000",
+                            "endTimeUnixNano": "1764974880040000000",
+                            "attributes": [
+                                {"key": "http.request.method", "value": {"stringValue": "GET"}},
+                                {"key": "http.route", "value": {"stringValue": "/orders/:id"}}
+                            ]
+                        },
+                        {
+                            "traceId": "aa11bb22cc33dd44ee55ff6677889900",
+                            "spanId": "2222222222222222",
+                            "parentSpanId": "1111111111111111",
+                            "name": "OrdersController#show",
+                            "kind": "SPAN_KIND_INTERNAL",
+                            "startTimeUnixNano": "1764974880005000000",
+                            "endTimeUnixNano": "1764974880035000000",
+                            "attributes": [
+                                {"key": "code.namespace", "value": {"stringValue": "OrdersController"}},
+                                {"key": "code.function", "value": {"stringValue": "show"}}
+                            ]
+                        }
+                    ]
+                }]
+            }]
+        });
+        let decoded =
+            decode_otlp_traces(payload.to_string().as_bytes(), "", "application/json").unwrap();
+        assert_eq!(decoded.transactions.len(), 1);
+        let mut tx = decoded.transactions.into_iter().next().unwrap();
+        assert!((tx.sample_rate - 0.25).abs() < 1e-9);
+        assert!((tx.sample_weight - 4.0).abs() < 1e-6);
+        assert_eq!(tx.handler_name.as_deref(), Some("OrdersController#show"));
+        assert_eq!(tx.route_name.as_deref(), Some("GET /orders/:id"));
+        assert_eq!(tx.transaction_name, "OrdersController#show");
+
+        tx.apply_endpoint_naming(crate::EndpointNaming::Route);
+        assert_eq!(tx.transaction_name, "GET /orders/:id");
     }
 }

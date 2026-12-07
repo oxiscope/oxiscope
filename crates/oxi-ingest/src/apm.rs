@@ -25,8 +25,12 @@ impl Default for LatencyHistogram {
 
 impl LatencyHistogram {
     pub fn record_us(&mut self, us: u64) {
+        self.record_us_weighted(us, 1);
+    }
+
+    pub fn record_us_weighted(&mut self, us: u64, weight: u32) {
         let idx = bucket_for_us(us);
-        self.buckets[idx] = self.buckets[idx].saturating_add(1);
+        self.buckets[idx] = self.buckets[idx].saturating_add(weight.max(1));
     }
 
     pub fn merge(&mut self, other: &Self) {
@@ -199,11 +203,203 @@ pub struct SqlGroupSummary {
     pub is_n_plus_one: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EndpointNaming {
+    #[default]
+    Handler,
+    Route,
+}
+
+impl EndpointNaming {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "handler" => Some(Self::Handler),
+            "route" => Some(Self::Route),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Handler => "handler",
+            Self::Route => "route",
+        }
+    }
+}
+
+pub fn normalize_sample_rate(raw: Option<f64>) -> (f64, f64) {
+    if let Some(r) = raw
+        && r.is_finite()
+        && r > 0.0
+        && r <= 1.0
+    {
+        let rate = r.clamp(1e-6, 1.0);
+        let weight = (1.0 / rate).clamp(1.0, 1_000_000.0);
+        (rate, weight)
+    } else {
+        (1.0, 1.0)
+    }
+}
+
+pub fn sample_weight_to_hist_units(sample_weight: f64) -> u32 {
+    if !sample_weight.is_finite() || sample_weight <= 1.0 {
+        1
+    } else {
+        (sample_weight.round() as u64).clamp(1, 1_000_000) as u32
+    }
+}
+
+pub(crate) fn parse_json_f64(v: &Value) -> Option<f64> {
+    if let Some(n) = v.as_f64() {
+        return Some(n);
+    }
+    v.as_str().and_then(|s| s.trim().parse::<f64>().ok())
+}
+
+const HTTP_ROUTE_VERBS: &[&str] = &["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
+
+pub fn looks_like_http_route(name: &str) -> bool {
+    let trimmed = name.trim();
+    let Some((verb, rest)) = trimmed.split_once(' ') else {
+        return false;
+    };
+    let rest = rest.trim_start();
+    HTTP_ROUTE_VERBS
+        .iter()
+        .any(|v| verb.eq_ignore_ascii_case(v))
+        && (rest.starts_with('/') || rest.starts_with("http"))
+}
+
+pub fn is_low_cardinality_http_placeholder(name: &str) -> bool {
+    let upper = name.trim().to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "" | "<UNLABELED>"
+            | "HTTP"
+            | "GET"
+            | "POST"
+            | "PUT"
+            | "PATCH"
+            | "DELETE"
+            | "HEAD"
+            | "OPTIONS"
+            | "HTTP GET"
+            | "HTTP POST"
+            | "HTTP PUT"
+            | "HTTP PATCH"
+            | "HTTP DELETE"
+            | "HTTP HEAD"
+            | "HTTP OPTIONS"
+    )
+}
+
+fn is_dynamic_path_segment(seg: &str) -> bool {
+    if seg.is_empty() {
+        return false;
+    }
+    if seg.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    if seg.len() == 36
+        && seg.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
+    {
+        return true;
+    }
+    seg.len() >= 16
+        && seg.bytes().all(|b| b.is_ascii_hexdigit())
+        && seg.bytes().any(|b| b.is_ascii_digit())
+}
+
+pub fn normalize_url_path_template(raw_url_or_path: &str) -> Option<String> {
+    let trimmed = raw_url_or_path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let after_scheme = if let Some(rest) = trimmed.strip_prefix("https://") {
+        rest.find('/').map(|i| &rest[i..]).unwrap_or("/")
+    } else if let Some(rest) = trimmed.strip_prefix("http://") {
+        rest.find('/').map(|i| &rest[i..]).unwrap_or("/")
+    } else {
+        trimmed
+    };
+    let path_only = after_scheme.split(['?', '#']).next().unwrap_or("").trim();
+    if !path_only.starts_with('/') {
+        return None;
+    }
+    if path_only == "/" {
+        return Some("/".to_owned());
+    }
+    let parts: Vec<&str> = path_only
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(|seg| {
+            if is_dynamic_path_segment(seg) {
+                ":id"
+            } else {
+                seg
+            }
+        })
+        .collect();
+    if parts.is_empty() {
+        Some("/".to_owned())
+    } else {
+        Some(format!("/{}", parts.join("/")))
+    }
+}
+
+pub(crate) fn format_http_route(method: Option<&str>, route_or_path: &str) -> Option<String> {
+    let route = route_or_path.trim();
+    if route.is_empty() {
+        return None;
+    }
+    if looks_like_http_route(route) {
+        if let Some((verb, rest)) = route.split_once(' ') {
+            return Some(format!(
+                "{} {}",
+                verb.to_ascii_uppercase(),
+                rest.trim_start()
+            ));
+        }
+        return Some(route.to_owned());
+    }
+    if let Some(m) = method.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(format!("{} {route}", m.to_ascii_uppercase()))
+    } else {
+        Some(route.to_owned())
+    }
+}
+
+pub fn format_code_handler(namespace: &str, function: &str, platform: &str) -> Option<String> {
+    let ns = namespace.trim();
+    let func = function.trim();
+    if ns.is_empty() || func.is_empty() {
+        return None;
+    }
+    if func.starts_with('#') || func.starts_with('.') || func.starts_with("::") {
+        return Some(format!("{ns}{func}"));
+    }
+    if (func.contains('#') || func.contains("::")) && func.starts_with(ns) {
+        return Some(func.to_owned());
+    }
+    let joiner = if platform.eq_ignore_ascii_case("ruby") || ns.contains("::") {
+        '#'
+    } else {
+        '.'
+    };
+    Some(format!("{ns}{joiner}{func}"))
+}
+
 #[derive(Clone, Debug)]
 pub struct ExtractedTransaction {
     pub event_id: String,
     pub trace_id: Option<String>,
     pub transaction_name: String,
+    pub handler_name: Option<String>,
+    pub route_name: Option<String>,
     pub segment: String,
     pub environment: String,
     pub release_name: Option<String>,
@@ -213,6 +409,8 @@ pub struct ExtractedTransaction {
     pub is_error: bool,
     pub timestamp_ms: i64,
     pub duration_us: u64,
+    pub sample_rate: f64,
+    pub sample_weight: f64,
     pub db_us: u64,
     pub view_us: u64,
     pub cache_us: u64,
@@ -225,6 +423,29 @@ pub struct ExtractedTransaction {
     pub has_n_plus_one: bool,
     pub sql_groups: Vec<SqlGroupSummary>,
     pub raw_payload: Vec<u8>,
+}
+
+impl ExtractedTransaction {
+    pub fn apply_endpoint_naming(&mut self, naming: EndpointNaming) {
+        if self.transaction_name.starts_with("graphql:") {
+            return;
+        }
+        let chosen = match naming {
+            EndpointNaming::Handler => self
+                .handler_name
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .or(self.route_name.as_deref().filter(|s| !s.is_empty())),
+            EndpointNaming::Route => self
+                .route_name
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .or(self.handler_name.as_deref().filter(|s| !s.is_empty())),
+        };
+        if let Some(name) = chosen {
+            self.transaction_name = name.chars().take(240).collect();
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -588,6 +809,131 @@ pub fn extract_transaction(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or("<unlabeled>");
     let (base_tx_name, inline_seg) = dialect::split_inline_segment(raw_tx_name);
+    let platform = raw
+        .platform
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("unknown")
+        .to_ascii_lowercase()
+        .chars()
+        .take(32)
+        .collect::<String>();
+
+    let raw_sample_rate = envelope_header
+        .pointer("/trace/sample_rate")
+        .and_then(parse_json_f64)
+        .or_else(|| {
+            trace_ctx.and_then(|t| t.data.as_ref()).and_then(|m| {
+                [
+                    "oxiscope.sample_rate",
+                    "sentry.sample_rate",
+                    "sample_rate",
+                    "sampling.probability",
+                ]
+                .into_iter()
+                .find_map(|k| m.get(k).and_then(parse_json_f64))
+            })
+        })
+        .or_else(|| {
+            ["oxiscope.sample_rate", "sentry.sample_rate", "sample_rate"]
+                .into_iter()
+                .find_map(|k| raw.tags.get(k).and_then(parse_json_f64))
+        });
+    let (sample_rate, sample_weight) = normalize_sample_rate(raw_sample_rate);
+
+    let trace_data = trace_ctx.and_then(|t| t.data.as_ref());
+    let tx_source_is_url = raw
+        .transaction_info
+        .as_ref()
+        .and_then(|i| i.source.as_deref())
+        .is_some_and(|s| s.eq_ignore_ascii_case("url"));
+    let req_method = raw
+        .request
+        .as_ref()
+        .and_then(|r| r.method.as_deref())
+        .or_else(|| {
+            trace_data
+                .and_then(|m| {
+                    m.get("http.request.method")
+                        .or_else(|| m.get("http.method"))
+                })
+                .and_then(Value::as_str)
+        });
+
+    let explicit_handler = trace_data
+        .and_then(|m| {
+            m.get("oxiscope.handler")
+                .or_else(|| m.get("http.handler"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .or_else(|| {
+                    let ns = m.get("code.namespace").and_then(Value::as_str)?;
+                    let fn_name = m
+                        .get("code.function")
+                        .or_else(|| m.get("code.function.name"))
+                        .and_then(Value::as_str)?;
+                    format_code_handler(ns, fn_name, &platform)
+                })
+        })
+        .or_else(|| {
+            raw.tags
+                .get("oxiscope.handler")
+                .or_else(|| raw.tags.get("http.handler"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        });
+    let handler_name = explicit_handler
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            if !tx_source_is_url
+                && !base_tx_name.starts_with('/')
+                && !looks_like_http_route(&base_tx_name)
+                && !is_low_cardinality_http_placeholder(&base_tx_name)
+            {
+                Some(base_tx_name.chars().take(240).collect())
+            } else {
+                None
+            }
+        });
+
+    let explicit_route = trace_data
+        .and_then(|m| {
+            m.get("http.route")
+                .or_else(|| m.get("url.template"))
+                .and_then(Value::as_str)
+        })
+        .or_else(|| {
+            raw.tags
+                .get("http.route")
+                .or_else(|| raw.tags.get("url.template"))
+                .and_then(Value::as_str)
+        })
+        .or_else(|| raw.request.as_ref().and_then(|r| r.route.as_deref()));
+    let route_name = explicit_route
+        .and_then(|r| format_http_route(req_method, r))
+        .or_else(|| {
+            if looks_like_http_route(&base_tx_name) {
+                if tx_source_is_url {
+                    let (verb, rest) = base_tx_name.trim().split_once(' ')?;
+                    normalize_url_path_template(rest)
+                        .and_then(|tpl| format_http_route(Some(verb), &tpl))
+                } else {
+                    format_http_route(None, &base_tx_name)
+                }
+            } else {
+                None
+            }
+        })
+        .or_else(|| {
+            raw.request
+                .as_ref()
+                .and_then(|r| r.url.as_deref())
+                .and_then(normalize_url_path_template)
+                .and_then(|tpl| format_http_route(req_method, &tpl))
+        })
+        .map(|s| s.chars().take(240).collect());
+
     let gql_ctx = raw.contexts.as_ref().and_then(|c| c.graphql.as_ref());
     let promoted_name = promote_graphql_transaction_name(
         &base_tx_name,
@@ -604,7 +950,17 @@ pub fn extract_transaction(
             )
         }),
     );
-    let transaction_name: String = promoted_name.chars().take(240).collect();
+    let transaction_name: String = if promoted_name.starts_with("graphql:") {
+        promoted_name
+    } else {
+        handler_name
+            .clone()
+            .or_else(|| route_name.clone())
+            .unwrap_or(promoted_name)
+    }
+    .chars()
+    .take(240)
+    .collect();
 
     let environment = raw
         .environment
@@ -619,16 +975,6 @@ pub fn extract_transaction(
         .as_deref()
         .filter(|s| !s.trim().is_empty())
         .map(|s| s.chars().take(128).collect());
-    let platform = raw
-        .platform
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("unknown")
-        .to_ascii_lowercase()
-        .chars()
-        .take(32)
-        .collect();
 
     let tx_start = start_us.unwrap_or_else(|| end_us.unwrap_or(0));
     let tx_end = tx_start.saturating_add(duration_us as i64);
@@ -755,6 +1101,8 @@ pub fn extract_transaction(
         event_id,
         trace_id,
         transaction_name,
+        handler_name,
+        route_name,
         segment,
         environment,
         release_name,
@@ -764,6 +1112,8 @@ pub fn extract_transaction(
         is_error,
         timestamp_ms,
         duration_us,
+        sample_rate,
+        sample_weight,
         db_us: metrics.db_us,
         view_us: metrics.view_us,
         cache_us: metrics.cache_us,
@@ -931,6 +1281,66 @@ pub fn extract_span_v2_transactions(
             .filter(|s| !s.trim().is_empty())
             .unwrap_or("<unlabeled>");
         let (base_tx_name, inline_seg) = dialect::split_inline_segment(raw_tx_name);
+        let sdk_name = span_v2_attr_str(&root.attributes, "sentry.sdk.name").or(header_sdk);
+        let platform = span_v2_platform(sdk_name, &root_op);
+        let raw_sample_rate = envelope_header
+            .pointer("/trace/sample_rate")
+            .and_then(parse_json_f64)
+            .or_else(|| {
+                [
+                    "oxiscope.sample_rate",
+                    "sentry.sample_rate",
+                    "sampling.probability",
+                    "sample_rate",
+                ]
+                .into_iter()
+                .find_map(|k| {
+                    root.attributes
+                        .get(k)
+                        .map(unwrap_span_v2_attr)
+                        .and_then(parse_json_f64)
+                })
+            });
+        let (sample_rate, sample_weight) = normalize_sample_rate(raw_sample_rate);
+
+        let v2_method = span_v2_attr_str(&root.attributes, "http.request.method")
+            .or_else(|| span_v2_attr_str(&root.attributes, "http.method"));
+        let explicit_v2_handler = span_v2_attr_str(&root.attributes, "oxiscope.handler")
+            .or_else(|| span_v2_attr_str(&root.attributes, "http.handler"))
+            .map(str::to_owned)
+            .or_else(|| {
+                let ns = span_v2_attr_str(&root.attributes, "code.namespace")?;
+                let fn_name = span_v2_attr_str(&root.attributes, "code.function")
+                    .or_else(|| span_v2_attr_str(&root.attributes, "code.function.name"))?;
+                format_code_handler(ns, fn_name, &platform)
+            });
+        let handler_name = explicit_v2_handler
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                if !base_tx_name.starts_with('/')
+                    && !looks_like_http_route(&base_tx_name)
+                    && !is_low_cardinality_http_placeholder(&base_tx_name)
+                {
+                    Some(base_tx_name.chars().take(240).collect())
+                } else {
+                    None
+                }
+            });
+        let route_name = span_v2_attr_str(&root.attributes, "http.route")
+            .or_else(|| span_v2_attr_str(&root.attributes, "url.template"))
+            .and_then(|r| format_http_route(v2_method, r))
+            .or_else(|| {
+                if looks_like_http_route(&base_tx_name) {
+                    format_http_route(None, &base_tx_name)
+                } else {
+                    span_v2_attr_str(&root.attributes, "url.path")
+                        .or_else(|| span_v2_attr_str(&root.attributes, "url.full"))
+                        .and_then(normalize_url_path_template)
+                        .and_then(|tpl| format_http_route(v2_method, &tpl))
+                }
+            })
+            .map(|s| s.chars().take(240).collect());
+
         let promoted_name = promote_graphql_transaction_name(
             &base_tx_name,
             &root_op,
@@ -949,7 +1359,17 @@ pub fn extract_span_v2_transactions(
                 )
             }),
         );
-        let transaction_name: String = promoted_name.chars().take(240).collect();
+        let transaction_name: String = if promoted_name.starts_with("graphql:") {
+            promoted_name
+        } else {
+            handler_name
+                .clone()
+                .or_else(|| route_name.clone())
+                .unwrap_or(promoted_name)
+        }
+        .chars()
+        .take(240)
+        .collect();
         let environment: String = span_v2_attr_str(&root.attributes, "sentry.environment")
             .or_else(|| {
                 header_trace
@@ -969,8 +1389,6 @@ pub fn extract_span_v2_transactions(
             })
             .filter(|s| !s.trim().is_empty())
             .map(|s| s.chars().take(128).collect());
-        let sdk_name = span_v2_attr_str(&root.attributes, "sentry.sdk.name").or(header_sdk);
-        let platform = span_v2_platform(sdk_name, &root_op);
         let trace_id = root
             .trace_id
             .as_deref()
@@ -1172,6 +1590,8 @@ pub fn extract_span_v2_transactions(
             event_id,
             trace_id,
             transaction_name,
+            handler_name,
+            route_name,
             segment,
             environment,
             release_name,
@@ -1181,6 +1601,8 @@ pub fn extract_span_v2_transactions(
             is_error,
             timestamp_ms,
             duration_us,
+            sample_rate,
+            sample_weight,
             db_us: metrics.db_us,
             view_us: metrics.view_us,
             cache_us: metrics.cache_us,
@@ -2094,6 +2516,8 @@ impl<'de> Deserialize<'de> for EpochMicros {
 struct RawTransaction {
     event_id: Option<String>,
     transaction: Option<String>,
+    transaction_info: Option<RawTransactionInfo>,
+    request: Option<RawRequest>,
     environment: Option<String>,
     release: Option<String>,
     platform: Option<String>,
@@ -2105,6 +2529,18 @@ struct RawTransaction {
     #[serde(default)]
     spans: Vec<RawSpan>,
     measurements: Option<HashMap<String, RawMeasurement>>,
+}
+
+#[derive(Deserialize)]
+struct RawTransactionInfo {
+    source: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RawRequest {
+    method: Option<String>,
+    url: Option<String>,
+    route: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -2562,5 +2998,50 @@ mod tests {
         assert_eq!(can_ext.transaction_name, "OrdersController#show");
         assert_eq!(can_ext.segment, "json");
         assert_eq!(can_ext.allocations, 812);
+    }
+
+    #[test]
+    fn weighted_histograms_sample_rate_and_endpoint_naming() {
+        let mut h = LatencyHistogram::default();
+        h.record_us_weighted(10_000, 1);
+        h.record_us_weighted(200_000, 20);
+        assert_eq!(h.total_count(), 21);
+        assert!(h.quantile_ms(0.50) > 150.0);
+
+        assert_eq!(
+            normalize_url_path_template(
+                "https://shop.test/api/v2/orders/42/items/550e8400-e29b-41d4-a716-446655440000?foo=1"
+            ),
+            Some("/api/v2/orders/:id/items/:id".to_owned())
+        );
+
+        let tx_json = json!({
+            "event_id": "a73646571773420fa4932148737b6791",
+            "type": "transaction",
+            "platform": "ruby",
+            "transaction": "OrdersController#show",
+            "request": { "method": "GET", "url": "https://shop.test/orders/987" },
+            "start_timestamp": 1764974880.000,
+            "timestamp": 1764974880.025,
+            "contexts": { "trace": { "op": "http.server", "status": "ok" } }
+        });
+        let header = json!({ "trace": { "sample_rate": "0.05" } });
+        let mut ext = extract_transaction(tx_json.to_string().as_bytes(), &header).unwrap();
+        assert!((ext.sample_rate - 0.05).abs() < 1e-6);
+        assert!((ext.sample_weight - 20.0).abs() < 1e-4);
+        assert_eq!(ext.handler_name.as_deref(), Some("OrdersController#show"));
+        assert_eq!(ext.route_name.as_deref(), Some("GET /orders/:id"));
+        assert_eq!(ext.transaction_name, "OrdersController#show");
+
+        ext.apply_endpoint_naming(EndpointNaming::Route);
+        assert_eq!(ext.transaction_name, "GET /orders/:id");
+        ext.apply_endpoint_naming(EndpointNaming::Handler);
+        assert_eq!(ext.transaction_name, "OrdersController#show");
+
+        let invalid_header = json!({ "trace": { "sample_rate": -0.5 } });
+        let fallback =
+            extract_transaction(tx_json.to_string().as_bytes(), &invalid_header).unwrap();
+        assert_eq!(fallback.sample_rate, 1.0);
+        assert_eq!(fallback.sample_weight, 1.0);
     }
 }

@@ -120,6 +120,16 @@ pub enum SharedCommand {
         slug: String,
         #[arg(long, default_value = "")]
         name: String,
+        #[arg(long)]
+        endpoint_naming: Option<String>,
+    },
+    /// Update an existing project's display name or endpoint naming mode (`handler` | `route`).
+    ProjectUpdate {
+        id: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        endpoint_naming: Option<String>,
     },
     /// Query APM endpoints ranked by Impact / User Misery.
     Endpoints {
@@ -626,10 +636,31 @@ pub async fn run_shared(global: GlobalArgs, command: SharedCommand) -> Result<()
             let val = global.backend()?.projects().await?;
             print_rendered(&val, RenderView::Pretty, &global)
         }
-        SharedCommand::ProjectCreate { slug, name } => {
+        SharedCommand::ProjectCreate {
+            slug,
+            name,
+            endpoint_naming,
+        } => {
             let val = global
                 .backend()?
-                .create_project(&slug, &name, global.base_url.as_deref(), global.port)
+                .create_project(
+                    &slug,
+                    &name,
+                    endpoint_naming.as_deref(),
+                    global.base_url.as_deref(),
+                    global.port,
+                )
+                .await?;
+            print_rendered(&val, RenderView::Pretty, &global)
+        }
+        SharedCommand::ProjectUpdate {
+            id,
+            name,
+            endpoint_naming,
+        } => {
+            let val = global
+                .backend()?
+                .update_project(&id, name.as_deref(), endpoint_naming.as_deref())
                 .await?;
             print_rendered(&val, RenderView::Pretty, &global)
         }
@@ -1347,6 +1378,9 @@ pub fn schema_document() -> Value {
             {"name": "logs send", "purpose": "Ship NDJSON or plaintext logs from inline arg or --stdin"},
             {"name": "issue context <id>", "purpose": "Rich issue triage bundle with in_app_frames, linked_trace, correlated_logs, next_commands"},
             {"name": "issue resolve|ignore|reopen <id>", "purpose": "Update issue lifecycle status"},
+            {"name": "projects", "purpose": "List configured projects and endpoint naming mode"},
+            {"name": "project-create <slug>", "purpose": "Create a new project and print its DSN", "flags": ["--name", "--endpoint-naming <handler|route>"]},
+            {"name": "project-update <id>", "purpose": "Update project display name or endpoint_naming (`handler` | `route`)", "flags": ["--name", "--endpoint-naming <handler|route>"]},
             {"name": "endpoints", "purpose": "Rank APM endpoints by impact, misery, or throughput"},
             {"name": "endpoint <tx>", "purpose": "Histogram, segments, aggregate_trace tree (fastest/slowest/node_id), SQL queries, N+1 markers, exemplar traces"},
             {"name": "trace-node <tx> <node_id>", "purpose": "Inspect a single #node_id from aggregate_trace (full SQL, occurrence %, multi-frame call_stack)"},

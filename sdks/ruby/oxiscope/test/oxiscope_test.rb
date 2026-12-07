@@ -74,10 +74,25 @@ class OxiscopeTest < Minitest::Test
       Array.new(80) { +"alloc" }
       [200, { "Content-Type" => "application/json" }, ["{}"]]
     })
-    status, = mw.call({})
+    status, = mw.call({
+      "REQUEST_METHOD" => "GET",
+      "action_dispatch.route_uri_pattern" => "/orders/:id(.:format)",
+      "action_dispatch.request.parameters" => { "controller" => "api/v1/orders", "action" => "show" }
+    })
     assert_equal 200, status
     assert_operator tx.measurements.dig("oxiscope.allocations", :value), :>=, 50
     assert_equal "application/json", tx.data["http.response.content_type"]
+    assert_equal "GET /orders/:id", tx.data["http.route"]
+    assert_equal "Api::V1::OrdersController#show", tx.data["oxiscope.handler"]
+
+    tx_sinatra = FakeSentryTx.new({}, {}, "deadbeef12345679")
+    scope_sinatra = Struct.new(:tx).new(tx_sinatra)
+    scope_sinatra.define_singleton_method(:get_transaction) { self.tx }
+    sentry_mod.define_singleton_method(:get_current_scope) { scope_sinatra }
+    mw.call({ "sinatra.route" => "POST /webhooks/:provider" })
+    assert_equal "POST /webhooks/:provider", tx_sinatra.data["http.route"]
+
+    sentry_mod.define_singleton_method(:get_current_scope) { scope }
 
     job_mw = Oxiscope::SidekiqMiddleware.new
     job_mw.call(Object.new, {}, "default") { Array.new(60) { +"job" } }

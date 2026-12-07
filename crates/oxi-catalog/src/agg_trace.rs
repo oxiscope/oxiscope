@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail};
 use rusqlite::params;
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fmt::Write as _,
 };
 
@@ -48,6 +48,8 @@ struct StoredTraceRow {
     op: String,
     duration_us: u64,
     allocations: u64,
+    sample_reason: String,
+    sample_weight: f64,
     payload_zstd: Vec<u8>,
 }
 
@@ -77,10 +79,11 @@ struct AggNode {
     description: String,
     hidden_by_default: bool,
     occurrence_count: usize,
-    sum_dur_us: u64,
-    sum_self_us: u64,
-    sum_allocations: u64,
-    sum_reps: u64,
+    weighted_occurrences: f64,
+    weighted_dur_us: f64,
+    weighted_self_us: f64,
+    weighted_allocations: f64,
+    weighted_reps: f64,
     max_reps: u64,
     n_plus_one_occurrences: usize,
     source_location: Option<String>,
@@ -93,18 +96,32 @@ struct BuiltAggregate {
     total_nodes: usize,
     candidate_count: usize,
     selected_count: usize,
+    total_weight: f64,
+    sample_reasons: BTreeMap<String, usize>,
     p50_sample_ms: f64,
     p95_sample_ms: f64,
     latency_range: String,
 }
 
 impl Store {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn compute_aggregate_trace(
         &self,
         q: &crate::apm::EndpointDetailQuery,
         base_transaction: &str,
         segment: Option<&str>,
         opts: &AggregateTraceOptions,
+    ) -> Result<Value> {
+        self.compute_aggregate_trace_with_population(q, base_transaction, segment, opts, (0, 0))
+    }
+
+    pub(crate) fn compute_aggregate_trace_with_population(
+        &self,
+        q: &crate::apm::EndpointDetailQuery,
+        base_transaction: &str,
+        segment: Option<&str>,
+        opts: &AggregateTraceOptions,
+        population: (u64, u64),
     ) -> Result<Value> {
         let agg = self.load_and_merge_traces(
             q.project_id,
@@ -119,14 +136,23 @@ impl Store {
             return Ok(json!({
                 "latency_range": normalize_latency_range(&opts.latency_range),
                 "pinned_until_ms": q.until_ms,
+                "population_count": population.0,
+                "population_estimated_count": population.1.max(population.0),
                 "candidate_trace_count": 0,
                 "trace_count": 0,
+                "weighted_trace_count": 0.0,
+                "sample_reasons": {},
                 "total_nodes": 0,
                 "tree_text": "No sampled traces available in this window.",
                 "nodes": [],
                 "issues": [],
             }));
         };
+        let pop_count = population.0.max(built.candidate_count as u64);
+        let pop_est = population
+            .1
+            .max(built.total_weight.round() as u64)
+            .max(pop_count);
         render_aggregate_json(
             &built,
             base_transaction,
@@ -134,17 +160,30 @@ impl Store {
             q.until_ms,
             opts,
             self.high_allocations_warn,
+            (pop_count, pop_est),
         )
     }
 
     pub fn apm_endpoint_trace_node(&self, q: &TraceNodeDetailQuery) -> Result<Option<Value>> {
-        let (base_tx, inline_seg) = oxi_ingest::dialect::split_inline_segment(&q.transaction_name);
+        let (mut base_tx, inline_seg) =
+            oxi_ingest::dialect::split_inline_segment(&q.transaction_name);
         let eff_seg = q
             .segment
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .or(inline_seg.as_deref());
+        let since_min = q.since_ms.div_euclid(60_000);
+        let until_min = q.until_ms.div_euclid(60_000);
+        if let Some(resolved) = self.resolve_transaction_alias(
+            q.project_id,
+            &base_tx,
+            since_min,
+            until_min,
+            q.environment.as_deref(),
+        )? {
+            base_tx = resolved;
+        }
         let Some(built) = self.load_and_merge_traces(
             q.project_id,
             &base_tx,
@@ -160,16 +199,16 @@ impl Store {
         let Some(node) = find_node_by_id(&built.root, q.node_id) else {
             return Ok(None);
         };
-        let n_traces = built.selected_count.max(1) as f64;
-        let root_avg_us = (built.root.sum_dur_us as f64 / n_traces).max(1.0);
-        let occ = node.occurrence_count.max(1) as f64;
-        let avg_dur_ms = round2((node.sum_dur_us as f64 / n_traces) / 1000.0);
-        let avg_self_ms = round2((node.sum_self_us as f64 / n_traces) / 1000.0);
-        let avg_when_present_ms = round2((node.sum_dur_us as f64 / occ) / 1000.0);
-        let occ_pct = round2((node.occurrence_count as f64 / n_traces) * 100.0);
-        let pct_of_trace = round2(((node.sum_dur_us as f64 / n_traces) / root_avg_us) * 100.0);
-        let avg_reps = round2(node.sum_reps as f64 / occ);
-        let avg_allocations = (node.sum_allocations as f64 / n_traces).round() as u64;
+        let total_weight = built.total_weight.max(1e-9);
+        let root_avg_us = (built.root.weighted_dur_us / total_weight).max(1.0);
+        let w_occ = node.weighted_occurrences.max(1e-9);
+        let avg_dur_ms = round2((node.weighted_dur_us / total_weight) / 1000.0);
+        let avg_self_ms = round2((node.weighted_self_us / total_weight) / 1000.0);
+        let avg_when_present_ms = round2((node.weighted_dur_us / w_occ) / 1000.0);
+        let occ_pct = round2(((node.weighted_occurrences / total_weight) * 100.0).min(100.0));
+        let pct_of_trace = round2(((node.weighted_dur_us / total_weight) / root_avg_us) * 100.0);
+        let avg_reps = round2(node.weighted_reps / w_occ);
+        let avg_allocations = (node.weighted_allocations / total_weight).round() as u64;
 
         let mut summary = String::new();
         let _ = writeln!(summary, "Node #{} — {}", node.node_id, node.label);
@@ -181,8 +220,8 @@ impl Store {
         );
         let _ = writeln!(
             summary,
-            "Latency range: {} ({} sampled traces)",
-            built.latency_range, built.selected_count
+            "Latency range: {} ({} sampled traces, weight {:.1})",
+            built.latency_range, built.selected_count, built.total_weight
         );
         let _ = writeln!(summary, "Category: {} | Op: {}", node.category, node.op);
         let _ = writeln!(
@@ -220,6 +259,7 @@ impl Store {
             "latency_range": built.latency_range,
             "pinned_until_ms": q.until_ms,
             "trace_count": built.selected_count,
+            "weighted_trace_count": round2(built.total_weight),
             "occurrence_count": node.occurrence_count,
             "occurrence_pct": occ_pct,
             "category": node.category,
@@ -253,7 +293,7 @@ impl Store {
     ) -> Result<Option<BuiltAggregate>> {
         let range = normalize_latency_range(latency_range);
         let mut stmt = self.conn.prepare(
-            "SELECT event_id, op, duration_us, allocations, payload_zstd
+            "SELECT event_id, op, duration_us, allocations, sample_reason, sample_weight, payload_zstd
              FROM apm_traces
              WHERE project_id = ?1 AND transaction_name = ?2
                AND timestamp_ms >= ?3 AND timestamp_ms <= ?4
@@ -274,12 +314,20 @@ impl Store {
                     MAX_CANDIDATE_TRACES as i64
                 ],
                 |r| {
+                    let raw_w = r.get::<_, f64>(5)?;
+                    let sample_weight = if raw_w.is_finite() && raw_w > 0.0 {
+                        raw_w
+                    } else {
+                        1.0
+                    };
                     Ok(StoredTraceRow {
                         event_id: r.get(0)?,
                         op: r.get(1)?,
                         duration_us: r.get::<_, i64>(2)?.max(0) as u64,
                         allocations: r.get::<_, i64>(3)?.max(0) as u64,
-                        payload_zstd: r.get(4)?,
+                        sample_reason: r.get(4)?,
+                        sample_weight,
+                        payload_zstd: r.get(6)?,
                     })
                 },
             )?
@@ -295,17 +343,18 @@ impl Store {
         });
 
         let candidate_count = rows.len();
-        let p50_sample_ms = round2(rows[(candidate_count - 1) / 2].duration_us as f64 / 1000.0);
-        let p95_idx = ((candidate_count as f64 * 0.95).ceil() as usize)
-            .saturating_sub(1)
-            .min(candidate_count - 1);
-        let p95_sample_ms = round2(rows[p95_idx].duration_us as f64 / 1000.0);
+        let p50_sample_ms = round2(weighted_quantile_us(&rows, 0.50) as f64 / 1000.0);
+        let p95_sample_ms = round2(weighted_quantile_us(&rows, 0.95) as f64 / 1000.0);
 
         let slice = select_latency_slice(&rows, range);
         let mut per_trace_trees = Vec::with_capacity(slice.len());
+        let mut sample_reasons: BTreeMap<String, usize> = BTreeMap::new();
+        let mut total_weight = 0.0;
         for row in slice {
             if let Ok(tree) = build_single_trace_tree(row, base_transaction) {
-                per_trace_trees.push(tree);
+                *sample_reasons.entry(row.sample_reason.clone()).or_insert(0) += 1;
+                total_weight += row.sample_weight;
+                per_trace_trees.push((tree, row.sample_weight));
             }
         }
         if per_trace_trees.is_empty() {
@@ -319,6 +368,8 @@ impl Store {
             total_nodes,
             candidate_count,
             selected_count: per_trace_trees.len(),
+            total_weight,
+            sample_reasons,
             p50_sample_ms,
             p95_sample_ms,
             latency_range: range.to_owned(),
@@ -334,30 +385,57 @@ pub fn normalize_latency_range(raw: &str) -> &'static str {
     }
 }
 
+fn weighted_quantile_us(rows: &[StoredTraceRow], q: f64) -> u64 {
+    let total_w: f64 = rows.iter().map(|r| r.sample_weight).sum();
+    if total_w <= 0.0 || rows.is_empty() {
+        return 0;
+    }
+    let target = total_w * q.clamp(0.0, 1.0);
+    let mut cum = 0.0;
+    for r in rows {
+        cum += r.sample_weight;
+        if cum >= target {
+            return r.duration_us;
+        }
+    }
+    rows.last().map_or(0, |r| r.duration_us)
+}
+
+fn index_at_cum_weight(rows: &[StoredTraceRow], target: f64, strict_gt: bool) -> usize {
+    let mut cum = 0.0;
+    for (i, r) in rows.iter().enumerate() {
+        cum += r.sample_weight;
+        if (strict_gt && cum > target) || (!strict_gt && cum >= target) {
+            return i;
+        }
+    }
+    rows.len().saturating_sub(1)
+}
+
 fn select_latency_slice<'a>(rows: &'a [StoredTraceRow], range: &str) -> &'a [StoredTraceRow] {
     let n = rows.len();
     if n <= 1 {
         return rows;
     }
+    let total_w: f64 = rows.iter().map(|r| r.sample_weight).sum();
     match range {
         "fastest" => {
-            let hi = ((n as f64 * 0.30).ceil() as usize).clamp(1, n);
+            let hi = (index_at_cum_weight(rows, total_w * 0.30, false) + 1).clamp(1, n);
             &rows[..hi]
         }
         "slowest" => {
-            if n >= 20 {
-                let lo = ((n as f64 * 0.70).floor() as usize).min(n - 1);
-                let hi = ((n as f64 * 0.95).ceil() as usize).clamp(lo + 1, n);
+            if n >= 20 || total_w >= 20.0 {
+                let lo = index_at_cum_weight(rows, total_w * 0.70, true).min(n - 1);
+                let hi = (index_at_cum_weight(rows, total_w * 0.95, false) + 1).clamp(lo + 1, n);
                 &rows[lo..hi]
             } else {
-                let count = ((n as f64 * 0.30).ceil() as usize).clamp(1, n);
-                let lo = n - count;
+                let lo = index_at_cum_weight(rows, total_w * 0.70, true).min(n - 1);
                 &rows[lo..n]
             }
         }
         _ => {
-            if n >= 20 {
-                let hi = ((n as f64 * 0.95).ceil() as usize).clamp(1, n);
+            if n >= 20 || total_w >= 20.0 {
+                let hi = (index_at_cum_weight(rows, total_w * 0.95, false) + 1).clamp(1, n);
                 &rows[..hi]
             } else {
                 rows
@@ -682,8 +760,8 @@ fn collapse_middleware_chains(nodes: Vec<RawTreeNode>) -> Vec<RawTreeNode> {
         .collect()
 }
 
-fn merge_raw_trees(trees: &[RawTreeNode]) -> AggNode {
-    let first = &trees[0];
+fn merge_raw_trees(trees: &[(RawTreeNode, f64)]) -> AggNode {
+    let first = &trees[0].0;
     let mut agg = AggNode {
         node_id: 0,
         parent_id: None,
@@ -693,28 +771,35 @@ fn merge_raw_trees(trees: &[RawTreeNode]) -> AggNode {
         description: first.description.clone(),
         hidden_by_default: false,
         occurrence_count: 0,
-        sum_dur_us: 0,
-        sum_self_us: 0,
-        sum_allocations: 0,
-        sum_reps: 0,
+        weighted_occurrences: 0.0,
+        weighted_dur_us: 0.0,
+        weighted_self_us: 0.0,
+        weighted_allocations: 0.0,
+        weighted_reps: 0.0,
         max_reps: 0,
         n_plus_one_occurrences: 0,
         source_location: first.source_location.clone(),
         call_stack: first.call_stack.clone(),
         children: Vec::new(),
     };
-    for t in trees {
-        merge_into_agg(&mut agg, t);
+    for (t, w) in trees {
+        merge_into_agg(&mut agg, t, *w);
     }
     agg
 }
 
-fn merge_into_agg(dst: &mut AggNode, src: &RawTreeNode) {
+fn merge_into_agg(dst: &mut AggNode, src: &RawTreeNode, weight: f64) {
+    let w = if weight.is_finite() && weight > 0.0 {
+        weight
+    } else {
+        1.0
+    };
     dst.occurrence_count += 1;
-    dst.sum_dur_us = dst.sum_dur_us.saturating_add(src.dur_us);
-    dst.sum_self_us = dst.sum_self_us.saturating_add(src.self_us);
-    dst.sum_allocations = dst.sum_allocations.saturating_add(src.allocations);
-    dst.sum_reps = dst.sum_reps.saturating_add(src.reps);
+    dst.weighted_occurrences += w;
+    dst.weighted_dur_us += (src.dur_us as f64) * w;
+    dst.weighted_self_us += (src.self_us as f64) * w;
+    dst.weighted_allocations += (src.allocations as f64) * w;
+    dst.weighted_reps += (src.reps as f64) * w;
     dst.max_reps = dst.max_reps.max(src.reps);
     if src.is_n_plus_one {
         dst.n_plus_one_occurrences += 1;
@@ -743,7 +828,7 @@ fn merge_into_agg(dst: &mut AggNode, src: &RawTreeNode) {
 
         let existing_idx = find_nth_matching_child(&dst.children, base_key, ordinal);
         if let Some(pos) = existing_idx {
-            merge_into_agg(&mut dst.children[pos], child);
+            merge_into_agg(&mut dst.children[pos], child, w);
         } else {
             let mut created = AggNode {
                 node_id: 0,
@@ -754,17 +839,18 @@ fn merge_into_agg(dst: &mut AggNode, src: &RawTreeNode) {
                 description: child.description.clone(),
                 hidden_by_default: child.hidden_by_default,
                 occurrence_count: 0,
-                sum_dur_us: 0,
-                sum_self_us: 0,
-                sum_allocations: 0,
-                sum_reps: 0,
+                weighted_occurrences: 0.0,
+                weighted_dur_us: 0.0,
+                weighted_self_us: 0.0,
+                weighted_allocations: 0.0,
+                weighted_reps: 0.0,
                 max_reps: 0,
                 n_plus_one_occurrences: 0,
                 source_location: child.source_location.clone(),
                 call_stack: child.call_stack.clone(),
                 children: Vec::new(),
             };
-            merge_into_agg(&mut created, child);
+            merge_into_agg(&mut created, child, w);
             dst.children.push(created);
         }
     }
@@ -824,6 +910,7 @@ fn render_aggregate_json(
     pinned_until_ms: i64,
     opts: &AggregateTraceOptions,
     high_alloc_warn: u64,
+    (pop_count, pop_est): (u64, u64),
 ) -> Result<Value> {
     let max_depth = opts.depth.clamp(1, 6);
     let root_node = match opts.node_id {
@@ -833,13 +920,18 @@ fn render_aggregate_json(
     };
 
     let reveal_hidden_direct_kids = opts.node_id.is_some();
-    let n_traces = built.selected_count.max(1) as f64;
-    let root_avg_us = (built.root.sum_dur_us as f64 / n_traces).max(1.0);
+    let total_weight = built.total_weight.max(1e-9);
+    let root_avg_us = (built.root.weighted_dur_us / total_weight).max(1.0);
 
     let mut tree_text = String::new();
+    let pop_note = if pop_est > built.candidate_count as u64 {
+        format!(" | pop: {pop_est} est ({pop_count} sampled)")
+    } else {
+        String::new()
+    };
     let _ = writeln!(
         tree_text,
-        "Trace: {} ({}) | range: {} ({} of {} traces, P50 ~{}ms | P95 ~{}ms)",
+        "Trace: {} ({}) | range: {} ({} of {} traces{pop_note}, P50 ~{}ms | P95 ~{}ms)",
         base_tx,
         segment.unwrap_or("all"),
         built.latency_range,
@@ -863,14 +955,14 @@ fn render_aggregate_json(
         0,
         max_depth,
         reveal_hidden_direct_kids,
-        n_traces,
+        total_weight,
         root_avg_us,
         high_alloc_warn,
         &mut tree_text,
     );
 
     let mut issues = Vec::new();
-    collect_issues(&built.root, n_traces, high_alloc_warn, &mut issues);
+    collect_issues(&built.root, total_weight, high_alloc_warn, &mut issues);
     if !issues.is_empty() {
         let _ = writeln!(tree_text, "\nIssues:");
         for iss in &issues {
@@ -904,7 +996,7 @@ fn render_aggregate_json(
         0,
         max_depth,
         reveal_hidden_direct_kids,
-        n_traces,
+        total_weight,
         root_avg_us,
         &mut nodes_json,
     );
@@ -920,8 +1012,12 @@ fn render_aggregate_json(
     Ok(json!({
         "latency_range": built.latency_range,
         "pinned_until_ms": pinned_until_ms,
+        "population_count": pop_count,
+        "population_estimated_count": pop_est,
         "candidate_trace_count": built.candidate_count,
         "trace_count": built.selected_count,
+        "weighted_trace_count": round2(built.total_weight),
+        "sample_reasons": built.sample_reasons,
         "p50_sample_ms": built.p50_sample_ms,
         "p95_sample_ms": built.p95_sample_ms,
         "total_nodes": built.total_nodes,
@@ -938,17 +1034,17 @@ fn render_tree_lines(
     depth: usize,
     max_depth: usize,
     reveal_hidden_here: bool,
-    n_traces: f64,
+    total_weight: f64,
     root_avg_us: f64,
     high_alloc_warn: u64,
     out: &mut String,
 ) {
     let indent = "  ".repeat(depth);
-    let avg_ms = round2((node.sum_dur_us as f64 / n_traces) / 1000.0);
-    let avg_self_ms = round2((node.sum_self_us as f64 / n_traces) / 1000.0);
-    let pct = round2(((node.sum_dur_us as f64 / n_traces) / root_avg_us) * 100.0);
-    let occ = node.occurrence_count.max(1) as f64;
-    let avg_reps = round2(node.sum_reps as f64 / occ);
+    let avg_ms = round2((node.weighted_dur_us / total_weight) / 1000.0);
+    let avg_self_ms = round2((node.weighted_self_us / total_weight) / 1000.0);
+    let pct = round2(((node.weighted_dur_us / total_weight) / root_avg_us) * 100.0);
+    let w_occ = node.weighted_occurrences.max(1e-9);
+    let avg_reps = round2(node.weighted_reps / w_occ);
     let reps_tag = if avg_reps > 1.05 {
         format!(" ×{avg_reps}")
     } else {
@@ -959,7 +1055,7 @@ fn render_tree_lines(
     } else {
         ""
     };
-    let avg_allocs = (node.sum_allocations as f64 / n_traces).round() as u64;
+    let avg_allocs = (node.weighted_allocations / total_weight).round() as u64;
     let child_alloc_warn = (high_alloc_warn / 4).max(1);
     let alloc_tag = if high_alloc_warn > 0
         && ((depth == 0 && avg_allocs >= high_alloc_warn)
@@ -993,7 +1089,7 @@ fn render_tree_lines(
     let mut skipped_fast = 0usize;
 
     for (idx, child) in visible_kids.iter().enumerate() {
-        let child_avg_ms = (child.sum_dur_us as f64 / n_traces) / 1000.0;
+        let child_avg_ms = (child.weighted_dur_us / total_weight) / 1000.0;
         let is_last_non_skipped_hint = idx + 1 == visible_kids.len();
         if hide_fast_leaves
             && child.children.is_empty()
@@ -1009,7 +1105,7 @@ fn render_tree_lines(
             depth + 1,
             max_depth,
             false,
-            n_traces,
+            total_weight,
             root_avg_us,
             high_alloc_warn,
             out,
@@ -1032,20 +1128,20 @@ fn collect_nodes_json(
     depth: usize,
     max_depth: usize,
     reveal_hidden_here: bool,
-    n_traces: f64,
+    total_weight: f64,
     root_avg_us: f64,
     out: &mut Vec<Value>,
 ) {
     if out.len() >= 150 {
         return;
     }
-    let occ = node.occurrence_count.max(1) as f64;
-    let avg_dur_ms = round2((node.sum_dur_us as f64 / n_traces) / 1000.0);
-    let avg_self_ms = round2((node.sum_self_us as f64 / n_traces) / 1000.0);
-    let pct = round2(((node.sum_dur_us as f64 / n_traces) / root_avg_us) * 100.0);
-    let occ_pct = round2((node.occurrence_count as f64 / n_traces) * 100.0);
-    let avg_reps = round2(node.sum_reps as f64 / occ);
-    let avg_allocations = (node.sum_allocations as f64 / n_traces).round() as u64;
+    let w_occ = node.weighted_occurrences.max(1e-9);
+    let avg_dur_ms = round2((node.weighted_dur_us / total_weight) / 1000.0);
+    let avg_self_ms = round2((node.weighted_self_us / total_weight) / 1000.0);
+    let pct = round2(((node.weighted_dur_us / total_weight) / root_avg_us) * 100.0);
+    let occ_pct = round2(((node.weighted_occurrences / total_weight) * 100.0).min(100.0));
+    let avg_reps = round2(node.weighted_reps / w_occ);
+    let avg_allocations = (node.weighted_allocations / total_weight).round() as u64;
 
     out.push(json!({
         "node_id": node.node_id,
@@ -1080,26 +1176,26 @@ fn collect_nodes_json(
             depth + 1,
             max_depth,
             false,
-            n_traces,
+            total_weight,
             root_avg_us,
             out,
         );
     }
 }
 
-fn collect_issues(node: &AggNode, n_traces: f64, high_alloc_warn: u64, out: &mut Vec<Value>) {
-    let avg_allocations = (node.sum_allocations as f64 / n_traces).round() as u64;
+fn collect_issues(node: &AggNode, total_weight: f64, high_alloc_warn: u64, out: &mut Vec<Value>) {
+    let avg_allocations = (node.weighted_allocations / total_weight).round() as u64;
     if node.n_plus_one_occurrences > 0 {
-        let occ = node.occurrence_count.max(1) as f64;
+        let w_occ = node.weighted_occurrences.max(1e-9);
         out.push(json!({
             "node_id": node.node_id,
             "kind": "n_plus_one",
             "category": node.category,
             "label": node.label,
             "description": node.description,
-            "avg_reps": round2(node.sum_reps as f64 / occ),
+            "avg_reps": round2(node.weighted_reps / w_occ),
             "max_reps": node.max_reps,
-            "avg_duration_ms": round2((node.sum_dur_us as f64 / n_traces) / 1000.0),
+            "avg_duration_ms": round2((node.weighted_dur_us / total_weight) / 1000.0),
             "avg_allocations": avg_allocations,
             "source_location": node.source_location,
             "call_stack": node.call_stack,
@@ -1117,12 +1213,12 @@ fn collect_issues(node: &AggNode, n_traces: f64, high_alloc_warn: u64, out: &mut
             "label": node.label,
             "description": node.description,
             "avg_allocations": avg_allocations,
-            "avg_duration_ms": round2((node.sum_dur_us as f64 / n_traces) / 1000.0),
+            "avg_duration_ms": round2((node.weighted_dur_us / total_weight) / 1000.0),
             "source_location": node.source_location,
         }));
     }
     for c in &node.children {
-        collect_issues(c, n_traces, high_alloc_warn, out);
+        collect_issues(c, total_weight, high_alloc_warn, out);
     }
 }
 
@@ -1275,6 +1371,8 @@ mod tests {
                 project_id: 1,
                 trace_id: Some("11111111111111111111111111111111".into()),
                 transaction_name: "graphql:GetCatalog".into(),
+                handler_name: None,
+                route_name: None,
                 segment: "json".into(),
                 environment: "production".into(),
                 release_name: None,
@@ -1294,6 +1392,7 @@ mod tests {
                 gc_us: 0,
                 has_n_plus_one: true,
                 sample_reason: "slow".into(),
+                sample_weight: 1.0,
                 payload_zstd: make_trace_payload(
                     &format!("ev-{i:032x}"),
                     "graphql:GetCatalog",

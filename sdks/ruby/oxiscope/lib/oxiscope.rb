@@ -98,19 +98,27 @@ module Oxiscope
       status, response_headers, body = @app.call(env)
       [status, response_headers, body]
     ensure
-      if capture_allocs
-        alloc_delta = if use_native
-                        Oxiscope::NativeAllocations.finish!(alloc_start)
-                      else
-                        [::GC.stat(:total_allocated_objects) - alloc_start, 0].max
-                      end
-        gc_time_ms = [Oxiscope.read_gc_time_ms - gc_start, 0].max
+      if Oxiscope.recording_trace?
+        alloc_delta = nil
+        gc_time_ms = nil
+        if capture_allocs
+          alloc_delta = if use_native
+                          Oxiscope::NativeAllocations.finish!(alloc_start)
+                        else
+                          [::GC.stat(:total_allocated_objects) - alloc_start, 0].max
+                        end
+          gc_time_ms = [Oxiscope.read_gc_time_ms - gc_start, 0].max
+        end
         content_type = extract_content_type(response_headers)
+        http_route = extract_http_route(env)
+        handler = extract_handler_name(env)
         Oxiscope.annotate_request_telemetry(
           allocations: alloc_delta,
           content_type: content_type,
           allocations_approximate: !use_native,
-          gc_time_ms: gc_time_ms
+          gc_time_ms: gc_time_ms,
+          http_route: http_route,
+          handler: handler
         )
       end
     end
@@ -125,6 +133,36 @@ module Oxiscope
 
       str = ct.to_s.strip
       str.empty? ? nil : str
+    end
+
+    def extract_http_route(env)
+      return nil unless env.is_a?(Hash)
+
+      sinatra_route = env["sinatra.route"].to_s.strip
+      return sinatra_route unless sinatra_route.empty?
+
+      pattern = env["action_dispatch.route_uri_pattern"].to_s.strip
+      return nil if pattern.empty?
+
+      cleaned = pattern.sub(/\(\.:format\)\z/, "")
+      method = env["REQUEST_METHOD"].to_s.strip.upcase
+      method.empty? ? cleaned : "#{method} #{cleaned}"
+    end
+
+    def extract_handler_name(env)
+      return nil unless env.is_a?(Hash)
+
+      params = env["action_dispatch.request.parameters"]
+      return nil unless params.is_a?(Hash)
+
+      controller = (params["controller"] || params[:controller]).to_s.strip
+      action = (params["action"] || params[:action]).to_s.strip
+      return nil if controller.empty? || action.empty?
+
+      camel = controller.split("/").map do |part|
+        part.split("_").map { |w| w.empty? ? "" : "#{w[0].upcase}#{w[1..]}" }.join
+      end.join("::")
+      "#{camel}Controller##{action}"
     end
   end
 
@@ -349,27 +387,46 @@ module Oxiscope
       frames
     end
 
-    def annotate_request_telemetry(allocations:, content_type: nil, allocations_approximate: false, gc_time_ms: nil)
+    def annotate_request_telemetry(
+      allocations: nil,
+      content_type: nil,
+      allocations_approximate: false,
+      gc_time_ms: nil,
+      http_route: nil,
+      handler: nil
+    )
       return unless enabled?
 
       if (tx = sentry_recording_transaction)
-        if tx.respond_to?(:set_measurement)
+        if !allocations.nil? && tx.respond_to?(:set_measurement)
           tx.set_measurement("oxiscope.allocations", allocations, "none")
           tx.set_measurement("oxiscope.gc_time_ms", gc_time_ms, "millisecond") if gc_time_ms
         end
         if tx.respond_to?(:set_data)
-          tx.set_data("oxiscope.allocations", allocations)
-          tx.set_data("oxiscope.allocations_approximate", allocations_approximate)
-          tx.set_data("oxiscope.gc_time_ms", gc_time_ms) if gc_time_ms
+          unless allocations.nil?
+            tx.set_data("oxiscope.allocations", allocations)
+            tx.set_data("oxiscope.allocations_approximate", allocations_approximate)
+            tx.set_data("oxiscope.gc_time_ms", gc_time_ms) if gc_time_ms
+          end
           tx.set_data("http.response.content_type", content_type) if content_type
+          if http_route && !(tx.respond_to?(:data) && tx.data.is_a?(Hash) && tx.data.key?("http.route"))
+            tx.set_data("http.route", http_route)
+          end
+          if handler && !(tx.respond_to?(:data) && tx.data.is_a?(Hash) && tx.data.key?("oxiscope.handler"))
+            tx.set_data("oxiscope.handler", handler)
+          end
         end
       end
 
       if (span = otel_recording_span)
-        span.set_attribute("oxiscope.allocations", allocations)
-        span.set_attribute("oxiscope.allocations_approximate", allocations_approximate)
-        span.set_attribute("oxiscope.gc_time_ms", gc_time_ms) if gc_time_ms
+        unless allocations.nil?
+          span.set_attribute("oxiscope.allocations", allocations)
+          span.set_attribute("oxiscope.allocations_approximate", allocations_approximate)
+          span.set_attribute("oxiscope.gc_time_ms", gc_time_ms) if gc_time_ms
+        end
         span.set_attribute("http.response.content_type", content_type) if content_type
+        span.set_attribute("http.route", http_route) if http_route
+        span.set_attribute("oxiscope.handler", handler) if handler
       end
     end
 

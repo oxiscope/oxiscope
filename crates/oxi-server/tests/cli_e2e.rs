@@ -63,6 +63,8 @@ fn seed_rich_store(dir: &Path) -> (String, String, String) {
                 project_id: 1,
                 environment: "production".into(),
                 transaction_name: "OrdersController#create".into(),
+                handler_name: Some("OrdersController#create".into()),
+                route_name: Some("POST /orders".into()),
                 op: "http.server".into(),
                 platform: "ruby".into(),
                 bucket_minute: minute,
@@ -78,6 +80,17 @@ fn seed_rich_store(dir: &Path) -> (String, String, String) {
                 sum_allocations: 1000,
                 approx_alloc_count: 0,
                 sum_gc_us: 0,
+                weighted_count: 5.0,
+                weighted_error_count: 1.0,
+                weighted_n_plus_one_count: 2.0,
+                weighted_duration_us: 7_500_000.0,
+                weighted_db_us: 5_000_000.0,
+                weighted_view_us: 500_000.0,
+                weighted_cache_us: 0.0,
+                weighted_http_us: 0.0,
+                weighted_app_us: 2_000_000.0,
+                weighted_allocations: 1000.0,
+                weighted_gc_us: 0.0,
                 histogram: hist,
             }],
             sql_rollups: vec![ApmSqlRollupDelta {
@@ -93,12 +106,18 @@ fn seed_rich_store(dir: &Path) -> (String, String, String) {
                 tx_count: 2,
                 n_plus_one_tx_count: 2,
                 sum_duration_us: 3_000_000,
+                weighted_exec_count: 20.0,
+                weighted_tx_count: 2.0,
+                weighted_n_plus_one_tx_count: 2.0,
+                weighted_duration_us: 3_000_000.0,
             }],
             traces: vec![ApmTraceRecord {
                 event_id: tx_ev_id.into(),
                 project_id: 1,
                 trace_id: Some(trace_id.into()),
                 transaction_name: "OrdersController#create".into(),
+                handler_name: Some("OrdersController#create".into()),
+                route_name: Some("POST /orders".into()),
                 segment: "error".into(),
                 environment: "production".into(),
                 release_name: Some("shop@2.0".into()),
@@ -118,6 +137,7 @@ fn seed_rich_store(dir: &Path) -> (String, String, String) {
                 gc_us: 0,
                 has_n_plus_one: true,
                 sample_reason: "error".into(),
+                sample_weight: 1.0,
                 payload_zstd: zstd::bulk::compress(raw_tx.as_bytes(), 1).unwrap(),
             }],
             ..Default::default()
@@ -227,7 +247,7 @@ async fn spawn_store_http_adapter(
                 } else {
                     let mut guard = st.lock().unwrap();
                     match (method, path) {
-                        ("GET", "/api/v1/capabilities") => ("200 OK", json!({"schema_version":8})),
+                        ("GET", "/api/v1/capabilities") => ("200 OK", json!({"schema_version":9})),
                         ("GET", "/api/v1/deploys") => (
                             "200 OK",
                             guard

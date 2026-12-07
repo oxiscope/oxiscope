@@ -327,11 +327,17 @@ fn render_markdown(value: &Value, view: RenderView) -> String {
             }
         }
         RenderView::EndpointDetail => {
+            let cnt = value["count"].as_u64().unwrap_or(0);
+            let est = value["estimated_count"].as_u64().unwrap_or(cnt);
+            let est_note = if est > cnt {
+                format!(" est={est}")
+            } else {
+                String::new()
+            };
             let _ = writeln!(
                 out,
-                "## Endpoint `{}` (count={} p50={}ms p95={}ms)",
+                "## Endpoint `{}` (count={cnt}{est_note} p50={}ms p95={}ms)",
                 value["transaction"].as_str().unwrap_or(""),
-                value["count"].as_u64().unwrap_or(0),
                 value["p50_ms"].as_f64().unwrap_or(0.0),
                 value["p95_ms"].as_f64().unwrap_or(0.0),
             );

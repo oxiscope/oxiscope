@@ -28,6 +28,7 @@ pub struct Project {
     pub name: String,
     pub ingest_key: String,
     pub created_at: i64,
+    pub endpoint_naming: String,
 }
 
 #[derive(Clone, Debug)]
@@ -35,6 +36,8 @@ pub struct ApmRollupDelta {
     pub project_id: i64,
     pub environment: String,
     pub transaction_name: String,
+    pub handler_name: Option<String>,
+    pub route_name: Option<String>,
     pub op: String,
     pub platform: String,
     pub bucket_minute: i64,
@@ -50,6 +53,17 @@ pub struct ApmRollupDelta {
     pub sum_allocations: u64,
     pub approx_alloc_count: u64,
     pub sum_gc_us: u64,
+    pub weighted_count: f64,
+    pub weighted_error_count: f64,
+    pub weighted_n_plus_one_count: f64,
+    pub weighted_duration_us: f64,
+    pub weighted_db_us: f64,
+    pub weighted_view_us: f64,
+    pub weighted_cache_us: f64,
+    pub weighted_http_us: f64,
+    pub weighted_app_us: f64,
+    pub weighted_allocations: f64,
+    pub weighted_gc_us: f64,
     pub histogram: LatencyHistogram,
 }
 
@@ -67,6 +81,10 @@ pub struct ApmSqlRollupDelta {
     pub tx_count: u64,
     pub n_plus_one_tx_count: u64,
     pub sum_duration_us: u64,
+    pub weighted_exec_count: f64,
+    pub weighted_tx_count: f64,
+    pub weighted_n_plus_one_tx_count: f64,
+    pub weighted_duration_us: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -75,6 +93,8 @@ pub struct ApmTraceRecord {
     pub project_id: i64,
     pub trace_id: Option<String>,
     pub transaction_name: String,
+    pub handler_name: Option<String>,
+    pub route_name: Option<String>,
     pub segment: String,
     pub environment: String,
     pub release_name: Option<String>,
@@ -94,6 +114,7 @@ pub struct ApmTraceRecord {
     pub gc_us: u64,
     pub has_n_plus_one: bool,
     pub sample_reason: String,
+    pub sample_weight: f64,
     pub payload_zstd: Vec<u8>,
 }
 
@@ -158,6 +179,8 @@ pub struct ApmSegmentRollupDelta {
     pub bucket_minute: i64,
     pub count: u64,
     pub sum_duration_us: u64,
+    pub weighted_count: f64,
+    pub weighted_duration_us: f64,
     pub histogram: LatencyHistogram,
 }
 
@@ -242,7 +265,7 @@ pub struct EndpointDetailQuery {
 impl Store {
     pub fn projects(&self) -> Result<Vec<Project>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, slug, name, ingest_key, created_at FROM projects ORDER BY id ASC",
+            "SELECT id, slug, name, ingest_key, created_at, endpoint_naming FROM projects ORDER BY id ASC",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok(Project {
@@ -251,12 +274,22 @@ impl Store {
                 name: r.get(2)?,
                 ingest_key: r.get(3)?,
                 created_at: r.get(4)?,
+                endpoint_naming: r.get(5)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     pub fn create_project(&mut self, slug: &str, name: &str) -> Result<Project> {
+        self.create_project_with_naming(slug, name, None)
+    }
+
+    pub fn create_project_with_naming(
+        &mut self,
+        slug: &str,
+        name: &str,
+        endpoint_naming: Option<&str>,
+    ) -> Result<Project> {
         ensure!(
             !slug.is_empty()
                 && slug.len() <= 64
@@ -266,6 +299,11 @@ impl Store {
                     || b == b'_'),
             "project slug must be 1..64 lowercase alphanumeric, '-' or '_' chars"
         );
+        let naming = match endpoint_naming.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => oxi_ingest::EndpointNaming::parse(raw)
+                .context("endpoint_naming must be 'handler' or 'route'")?,
+            None => oxi_ingest::EndpointNaming::Handler,
+        };
         let display_name = if name.trim().is_empty() {
             slug
         } else {
@@ -276,8 +314,8 @@ impl Store {
             .duration_since(std::time::UNIX_EPOCH)?
             .as_millis() as i64;
         self.conn.execute(
-            "INSERT INTO projects (slug, name, ingest_key, created_at) VALUES (?1, ?2, ?3, ?4)",
-            params![slug, display_name, ingest_key, now],
+            "INSERT INTO projects (slug, name, ingest_key, created_at, endpoint_naming) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![slug, display_name, ingest_key, now, naming.as_str()],
         )?;
         let id = self.conn.last_insert_rowid();
         Ok(Project {
@@ -286,7 +324,59 @@ impl Store {
             name: display_name.to_owned(),
             ingest_key,
             created_at: now,
+            endpoint_naming: naming.as_str().to_owned(),
         })
+    }
+
+    pub fn update_project(
+        &mut self,
+        id_or_slug: &str,
+        name: Option<&str>,
+        endpoint_naming: Option<&str>,
+    ) -> Result<Option<Project>> {
+        let parsed_naming = endpoint_naming
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|raw| {
+                oxi_ingest::EndpointNaming::parse(raw)
+                    .context("endpoint_naming must be 'handler' or 'route'")
+            })
+            .transpose()?;
+        let parsed_id = id_or_slug.trim().parse::<i64>().ok();
+        let current = self
+            .conn
+            .query_row(
+                "SELECT id, slug, name, ingest_key, created_at, endpoint_naming
+                 FROM projects
+                 WHERE (?1 IS NOT NULL AND id = ?1) OR slug = ?2
+                 LIMIT 1",
+                params![parsed_id, id_or_slug.trim()],
+                |r| {
+                    Ok(Project {
+                        id: r.get(0)?,
+                        slug: r.get(1)?,
+                        name: r.get(2)?,
+                        ingest_key: r.get(3)?,
+                        created_at: r.get(4)?,
+                        endpoint_naming: r.get(5)?,
+                    })
+                },
+            )
+            .optional()?;
+        let Some(mut proj) = current else {
+            return Ok(None);
+        };
+        if let Some(n) = name.map(str::trim).filter(|s| !s.is_empty()) {
+            proj.name = n.to_owned();
+        }
+        if let Some(naming) = parsed_naming {
+            proj.endpoint_naming = naming.as_str().to_owned();
+        }
+        self.conn.execute(
+            "UPDATE projects SET name = ?1, endpoint_naming = ?2 WHERE id = ?3",
+            params![proj.name, proj.endpoint_naming, proj.id],
+        )?;
+        Ok(Some(proj))
     }
 
     pub fn flush_apm_batch(&mut self, batch: &ApmFlushBatch) -> Result<ApmFlushStats> {
@@ -321,8 +411,13 @@ impl Store {
                     project_id, environment, transaction_name, op, platform, bucket_minute,
                     count, error_count, n_plus_one_count,
                     sum_duration_us, sum_db_us, sum_view_us, sum_cache_us, sum_http_us, sum_app_us,
-                    sum_allocations, approx_alloc_count, sum_gc_us, histogram
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+                    sum_allocations, approx_alloc_count, sum_gc_us,
+                    weighted_count, weighted_error_count, weighted_n_plus_one_count,
+                    weighted_duration_us, weighted_db_us, weighted_view_us, weighted_cache_us,
+                    weighted_http_us, weighted_app_us, weighted_allocations, weighted_gc_us,
+                    handler_name, route_name, histogram
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18,
+                          ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32)
                 ON CONFLICT(project_id, environment, transaction_name, op, bucket_minute) DO UPDATE SET
                     platform = CASE WHEN apm_rollups_1m.platform = 'unknown' THEN excluded.platform ELSE apm_rollups_1m.platform END,
                     count = count + excluded.count,
@@ -337,6 +432,19 @@ impl Store {
                     sum_allocations = sum_allocations + excluded.sum_allocations,
                     approx_alloc_count = approx_alloc_count + excluded.approx_alloc_count,
                     sum_gc_us = sum_gc_us + excluded.sum_gc_us,
+                    weighted_count = weighted_count + excluded.weighted_count,
+                    weighted_error_count = weighted_error_count + excluded.weighted_error_count,
+                    weighted_n_plus_one_count = weighted_n_plus_one_count + excluded.weighted_n_plus_one_count,
+                    weighted_duration_us = weighted_duration_us + excluded.weighted_duration_us,
+                    weighted_db_us = weighted_db_us + excluded.weighted_db_us,
+                    weighted_view_us = weighted_view_us + excluded.weighted_view_us,
+                    weighted_cache_us = weighted_cache_us + excluded.weighted_cache_us,
+                    weighted_http_us = weighted_http_us + excluded.weighted_http_us,
+                    weighted_app_us = weighted_app_us + excluded.weighted_app_us,
+                    weighted_allocations = weighted_allocations + excluded.weighted_allocations,
+                    weighted_gc_us = weighted_gc_us + excluded.weighted_gc_us,
+                    handler_name = COALESCE(apm_rollups_1m.handler_name, excluded.handler_name),
+                    route_name = COALESCE(apm_rollups_1m.route_name, excluded.route_name),
                     histogram = excluded.histogram",
             )?;
             for r in &batch.rollups {
@@ -359,6 +467,61 @@ impl Store {
                     merged.merge(&prev);
                 }
                 let hist_bytes = merged.to_bytes();
+                let w_cnt = if r.weighted_count > 0.0 {
+                    r.weighted_count
+                } else {
+                    r.count as f64
+                };
+                let w_err = if r.weighted_count > 0.0 {
+                    r.weighted_error_count
+                } else {
+                    r.error_count as f64
+                };
+                let w_n1 = if r.weighted_count > 0.0 {
+                    r.weighted_n_plus_one_count
+                } else {
+                    r.n_plus_one_count as f64
+                };
+                let w_dur = if r.weighted_count > 0.0 {
+                    r.weighted_duration_us
+                } else {
+                    r.sum_duration_us as f64
+                };
+                let w_db = if r.weighted_count > 0.0 {
+                    r.weighted_db_us
+                } else {
+                    r.sum_db_us as f64
+                };
+                let w_view = if r.weighted_count > 0.0 {
+                    r.weighted_view_us
+                } else {
+                    r.sum_view_us as f64
+                };
+                let w_cache = if r.weighted_count > 0.0 {
+                    r.weighted_cache_us
+                } else {
+                    r.sum_cache_us as f64
+                };
+                let w_http = if r.weighted_count > 0.0 {
+                    r.weighted_http_us
+                } else {
+                    r.sum_http_us as f64
+                };
+                let w_app = if r.weighted_count > 0.0 {
+                    r.weighted_app_us
+                } else {
+                    r.sum_app_us as f64
+                };
+                let w_alloc = if r.weighted_count > 0.0 {
+                    r.weighted_allocations
+                } else {
+                    r.sum_allocations as f64
+                };
+                let w_gc = if r.weighted_count > 0.0 {
+                    r.weighted_gc_us
+                } else {
+                    r.sum_gc_us as f64
+                };
                 upsert_rollup.execute(params![
                     r.project_id,
                     r.environment,
@@ -378,6 +541,19 @@ impl Store {
                     r.sum_allocations as i64,
                     r.approx_alloc_count as i64,
                     r.sum_gc_us as i64,
+                    w_cnt,
+                    w_err,
+                    w_n1,
+                    w_dur,
+                    w_db,
+                    w_view,
+                    w_cache,
+                    w_http,
+                    w_app,
+                    w_alloc,
+                    w_gc,
+                    r.handler_name,
+                    r.route_name,
                     hist_bytes.as_slice(),
                 ])?;
                 if r.count > 0 && r.approx_alloc_count < r.count && r.transaction_name != "<other>"
@@ -436,11 +612,13 @@ impl Store {
             let mut upsert_seg_rollup = tx.prepare_cached(
                 "INSERT INTO apm_segment_rollups_1m (
                     project_id, environment, transaction_name, segment, bucket_minute,
-                    count, sum_duration_us, histogram
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                    count, sum_duration_us, weighted_count, weighted_duration_us, histogram
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
                 ON CONFLICT(project_id, environment, transaction_name, segment, bucket_minute) DO UPDATE SET
                     count = count + excluded.count,
                     sum_duration_us = sum_duration_us + excluded.sum_duration_us,
+                    weighted_count = weighted_count + excluded.weighted_count,
+                    weighted_duration_us = weighted_duration_us + excluded.weighted_duration_us,
                     histogram = excluded.histogram",
             )?;
             for sr in &batch.segment_rollups {
@@ -463,6 +641,16 @@ impl Store {
                     merged.merge(&prev);
                 }
                 let hist_bytes = merged.to_bytes();
+                let seg_w_cnt = if sr.weighted_count > 0.0 {
+                    sr.weighted_count
+                } else {
+                    sr.count as f64
+                };
+                let seg_w_dur = if sr.weighted_count > 0.0 {
+                    sr.weighted_duration_us
+                } else {
+                    sr.sum_duration_us as f64
+                };
                 upsert_seg_rollup.execute(params![
                     sr.project_id,
                     sr.environment,
@@ -471,6 +659,8 @@ impl Store {
                     sr.bucket_minute,
                     sr.count as i64,
                     sr.sum_duration_us as i64,
+                    seg_w_cnt,
+                    seg_w_dur,
                     hist_bytes.as_slice(),
                 ])?;
             }
@@ -478,17 +668,42 @@ impl Store {
             let mut upsert_sql = tx.prepare_cached(
                 "INSERT INTO apm_sql_rollups_1m (
                     project_id, environment, transaction_name, sql_fingerprint, bucket_minute,
-                    sample_sql, source_location, call_stack_json, exec_count, tx_count, n_plus_one_tx_count, sum_duration_us
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                    sample_sql, source_location, call_stack_json, exec_count, tx_count, n_plus_one_tx_count, sum_duration_us,
+                    weighted_exec_count, weighted_tx_count, weighted_n_plus_one_tx_count, weighted_duration_us
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
                 ON CONFLICT(project_id, environment, transaction_name, sql_fingerprint, bucket_minute) DO UPDATE SET
                     exec_count = exec_count + excluded.exec_count,
                     tx_count = tx_count + excluded.tx_count,
                     n_plus_one_tx_count = n_plus_one_tx_count + excluded.n_plus_one_tx_count,
                     sum_duration_us = sum_duration_us + excluded.sum_duration_us,
+                    weighted_exec_count = weighted_exec_count + excluded.weighted_exec_count,
+                    weighted_tx_count = weighted_tx_count + excluded.weighted_tx_count,
+                    weighted_n_plus_one_tx_count = weighted_n_plus_one_tx_count + excluded.weighted_n_plus_one_tx_count,
+                    weighted_duration_us = weighted_duration_us + excluded.weighted_duration_us,
                     source_location = COALESCE(apm_sql_rollups_1m.source_location, excluded.source_location),
                     call_stack_json = COALESCE(excluded.call_stack_json, apm_sql_rollups_1m.call_stack_json)",
             )?;
             for s in &batch.sql_rollups {
+                let w_tx = if s.weighted_tx_count > 0.0 {
+                    s.weighted_tx_count
+                } else {
+                    s.tx_count as f64
+                };
+                let w_exec = if s.weighted_tx_count > 0.0 {
+                    s.weighted_exec_count
+                } else {
+                    s.exec_count as f64
+                };
+                let w_n1 = if s.weighted_tx_count > 0.0 {
+                    s.weighted_n_plus_one_tx_count
+                } else {
+                    s.n_plus_one_tx_count as f64
+                };
+                let w_dur = if s.weighted_tx_count > 0.0 {
+                    s.weighted_duration_us
+                } else {
+                    s.sum_duration_us as f64
+                };
                 upsert_sql.execute(params![
                     s.project_id,
                     s.environment,
@@ -502,6 +717,10 @@ impl Store {
                     s.tx_count as i64,
                     s.n_plus_one_tx_count as i64,
                     s.sum_duration_us as i64,
+                    w_exec,
+                    w_tx,
+                    w_n1,
+                    w_dur,
                 ])?;
                 if s.n_plus_one_tx_count > 0 {
                     let perf_id = blake3::hash(
@@ -561,10 +780,10 @@ impl Store {
 
             let mut insert_trace = tx.prepare_cached(
                 "INSERT OR IGNORE INTO apm_traces (
-                    event_id, project_id, trace_id, transaction_name, segment, environment, release_name,
+                    event_id, project_id, trace_id, transaction_name, handler_name, route_name, segment, environment, release_name,
                     platform, op, status, timestamp_ms, duration_us, db_us, view_us, cache_us, http_us,
-                    app_us, span_count, allocations, allocations_approximate, gc_us, has_n_plus_one, sample_reason, payload_zstd
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
+                    app_us, span_count, allocations, allocations_approximate, gc_us, has_n_plus_one, sample_reason, sample_weight, payload_zstd
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)",
             )?;
             for t in &batch.traces {
                 let seg = if t.segment.trim().is_empty() {
@@ -572,11 +791,18 @@ impl Store {
                 } else {
                     t.segment.as_str()
                 };
+                let sw = if t.sample_weight.is_finite() && t.sample_weight > 0.0 {
+                    t.sample_weight
+                } else {
+                    1.0
+                };
                 insert_trace.execute(params![
                     t.event_id,
                     t.project_id,
                     t.trace_id,
                     t.transaction_name,
+                    t.handler_name,
+                    t.route_name,
                     seg,
                     t.environment,
                     t.release_name,
@@ -596,6 +822,7 @@ impl Store {
                     t.gc_us as i64,
                     i64::from(t.has_n_plus_one),
                     t.sample_reason,
+                    sw,
                     t.payload_zstd.as_slice(),
                 ])?;
             }
@@ -835,9 +1062,14 @@ impl Store {
         let limit = q.limit.clamp(1, 100);
 
         let mut stmt = self.conn.prepare(
-            "SELECT transaction_name, op, platform, count, error_count, n_plus_one_count,
+            "SELECT transaction_name, op, platform, handler_name, route_name,
+                    count, error_count, n_plus_one_count,
                     sum_duration_us, sum_db_us, sum_view_us, sum_cache_us, sum_http_us, sum_app_us,
-                    sum_allocations, approx_alloc_count, sum_gc_us, histogram
+                    sum_allocations, approx_alloc_count, sum_gc_us,
+                    weighted_count, weighted_error_count, weighted_n_plus_one_count,
+                    weighted_duration_us, weighted_db_us, weighted_view_us, weighted_cache_us,
+                    weighted_http_us, weighted_app_us, weighted_allocations, weighted_gc_us,
+                    histogram
              FROM apm_rollups_1m
              WHERE project_id = ?1 AND bucket_minute >= ?2 AND bucket_minute <= ?3
                AND (?4 IS NULL OR environment = ?4)",
@@ -848,23 +1080,28 @@ impl Store {
         #[derive(Default)]
         struct Agg {
             platform: String,
+            handler_name: Option<String>,
+            route_name: Option<String>,
             count: u64,
             error_count: u64,
             n_plus_one_count: u64,
-            sum_duration_us: u64,
-            sum_db_us: u64,
-            sum_view_us: u64,
-            sum_cache_us: u64,
-            sum_http_us: u64,
-            sum_app_us: u64,
-            sum_allocations: u64,
             approx_alloc_count: u64,
-            sum_gc_us: u64,
+            weighted_count: f64,
+            weighted_error_count: f64,
+            weighted_n_plus_one_count: f64,
+            weighted_duration_us: f64,
+            weighted_db_us: f64,
+            weighted_view_us: f64,
+            weighted_cache_us: f64,
+            weighted_http_us: f64,
+            weighted_app_us: f64,
+            weighted_allocations: f64,
+            weighted_gc_us: f64,
             hist: LatencyHistogram,
         }
 
         let mut grouped: HashMap<(String, String), Agg> = HashMap::new();
-        let mut grand_total_us: u64 = 0;
+        let mut grand_total_weighted_us: f64 = 0.0;
 
         while let Some(row) = rows.next()? {
             let tx_name: String = row.get(0)?;
@@ -873,37 +1110,104 @@ impl Store {
                 continue;
             }
             let platform: String = row.get(2)?;
-            let count = row.get::<_, i64>(3)?.max(0) as u64;
-            let error_count = row.get::<_, i64>(4)?.max(0) as u64;
-            let n_plus_one_count = row.get::<_, i64>(5)?.max(0) as u64;
-            let sum_duration_us = row.get::<_, i64>(6)?.max(0) as u64;
-            let sum_db_us = row.get::<_, i64>(7)?.max(0) as u64;
-            let sum_view_us = row.get::<_, i64>(8)?.max(0) as u64;
-            let sum_cache_us = row.get::<_, i64>(9)?.max(0) as u64;
-            let sum_http_us = row.get::<_, i64>(10)?.max(0) as u64;
-            let sum_app_us = row.get::<_, i64>(11)?.max(0) as u64;
-            let sum_allocations = row.get::<_, i64>(12)?.max(0) as u64;
-            let approx_alloc_count = row.get::<_, i64>(13)?.max(0) as u64;
-            let sum_gc_us = row.get::<_, i64>(14)?.max(0) as u64;
-            let hist_blob: Vec<u8> = row.get(15)?;
+            let handler_name: Option<String> = row.get(3)?;
+            let route_name: Option<String> = row.get(4)?;
+            let count = row.get::<_, i64>(5)?.max(0) as u64;
+            let error_count = row.get::<_, i64>(6)?.max(0) as u64;
+            let n_plus_one_count = row.get::<_, i64>(7)?.max(0) as u64;
+            let sum_duration_us = row.get::<_, i64>(8)?.max(0) as u64;
+            let sum_db_us = row.get::<_, i64>(9)?.max(0) as u64;
+            let sum_view_us = row.get::<_, i64>(10)?.max(0) as u64;
+            let sum_cache_us = row.get::<_, i64>(11)?.max(0) as u64;
+            let sum_http_us = row.get::<_, i64>(12)?.max(0) as u64;
+            let sum_app_us = row.get::<_, i64>(13)?.max(0) as u64;
+            let sum_allocations = row.get::<_, i64>(14)?.max(0) as u64;
+            let approx_alloc_count = row.get::<_, i64>(15)?.max(0) as u64;
+            let sum_gc_us = row.get::<_, i64>(16)?.max(0) as u64;
+            let raw_w_count = row.get::<_, f64>(17)?.max(0.0);
+            let w_cnt = if raw_w_count > 0.0 {
+                raw_w_count
+            } else {
+                count as f64
+            };
+            let w_err = eff_weight(
+                row.get::<_, f64>(18)?.max(0.0),
+                error_count as f64,
+                raw_w_count,
+            );
+            let w_n1 = eff_weight(
+                row.get::<_, f64>(19)?.max(0.0),
+                n_plus_one_count as f64,
+                raw_w_count,
+            );
+            let w_dur = eff_weight(
+                row.get::<_, f64>(20)?.max(0.0),
+                sum_duration_us as f64,
+                raw_w_count,
+            );
+            let w_db = eff_weight(
+                row.get::<_, f64>(21)?.max(0.0),
+                sum_db_us as f64,
+                raw_w_count,
+            );
+            let w_view = eff_weight(
+                row.get::<_, f64>(22)?.max(0.0),
+                sum_view_us as f64,
+                raw_w_count,
+            );
+            let w_cache = eff_weight(
+                row.get::<_, f64>(23)?.max(0.0),
+                sum_cache_us as f64,
+                raw_w_count,
+            );
+            let w_http = eff_weight(
+                row.get::<_, f64>(24)?.max(0.0),
+                sum_http_us as f64,
+                raw_w_count,
+            );
+            let w_app = eff_weight(
+                row.get::<_, f64>(25)?.max(0.0),
+                sum_app_us as f64,
+                raw_w_count,
+            );
+            let w_alloc = eff_weight(
+                row.get::<_, f64>(26)?.max(0.0),
+                sum_allocations as f64,
+                raw_w_count,
+            );
+            let w_gc = eff_weight(
+                row.get::<_, f64>(27)?.max(0.0),
+                sum_gc_us as f64,
+                raw_w_count,
+            );
+            let hist_blob: Vec<u8> = row.get(28)?;
 
-            grand_total_us = grand_total_us.saturating_add(sum_duration_us);
+            grand_total_weighted_us += w_dur;
             let entry = grouped.entry((tx_name, op)).or_default();
             if entry.platform.is_empty() || (entry.platform == "unknown" && platform != "unknown") {
                 entry.platform = platform;
             }
+            if entry.handler_name.is_none() {
+                entry.handler_name = handler_name;
+            }
+            if entry.route_name.is_none() {
+                entry.route_name = route_name;
+            }
             entry.count = entry.count.saturating_add(count);
             entry.error_count = entry.error_count.saturating_add(error_count);
             entry.n_plus_one_count = entry.n_plus_one_count.saturating_add(n_plus_one_count);
-            entry.sum_duration_us = entry.sum_duration_us.saturating_add(sum_duration_us);
-            entry.sum_db_us = entry.sum_db_us.saturating_add(sum_db_us);
-            entry.sum_view_us = entry.sum_view_us.saturating_add(sum_view_us);
-            entry.sum_cache_us = entry.sum_cache_us.saturating_add(sum_cache_us);
-            entry.sum_http_us = entry.sum_http_us.saturating_add(sum_http_us);
-            entry.sum_app_us = entry.sum_app_us.saturating_add(sum_app_us);
-            entry.sum_allocations = entry.sum_allocations.saturating_add(sum_allocations);
             entry.approx_alloc_count = entry.approx_alloc_count.saturating_add(approx_alloc_count);
-            entry.sum_gc_us = entry.sum_gc_us.saturating_add(sum_gc_us);
+            entry.weighted_count += w_cnt;
+            entry.weighted_error_count += w_err;
+            entry.weighted_n_plus_one_count += w_n1;
+            entry.weighted_duration_us += w_dur;
+            entry.weighted_db_us += w_db;
+            entry.weighted_view_us += w_view;
+            entry.weighted_cache_us += w_cache;
+            entry.weighted_http_us += w_http;
+            entry.weighted_app_us += w_app;
+            entry.weighted_allocations += w_alloc;
+            entry.weighted_gc_us += w_gc;
             if let Some(h) = LatencyHistogram::from_bytes(&hist_blob) {
                 entry.hist.merge(&h);
             }
@@ -913,49 +1217,63 @@ impl Store {
             self.load_segment_summaries(q.project_id, since_min, until_min, env_param, None)?;
 
         let mut total_count: u64 = 0;
+        let mut total_estimated_count: u64 = 0;
         let mut items: Vec<(f64, Value)> = grouped
             .into_iter()
             .map(|((tx_name, op), agg)| {
                 total_count = total_count.saturating_add(agg.count);
-                let cnt = agg.count.max(1) as f64;
-                let rpm = round2(agg.count as f64 / window_minutes);
+                let estimated_count = (agg.weighted_count.round() as u64).max(agg.count);
+                total_estimated_count = total_estimated_count.saturating_add(estimated_count);
+                let w_cnt = agg.weighted_count.max(agg.count.max(1) as f64);
+                let rpm = round2(w_cnt / window_minutes);
+                let sampled_rpm = round2(agg.count as f64 / window_minutes);
+                let effective_sample_rate = if agg.weighted_count > 0.0 {
+                    round4((agg.count as f64 / agg.weighted_count).clamp(0.0, 1.0))
+                } else {
+                    1.0
+                };
                 let p50_ms = agg.hist.quantile_ms(0.50);
                 let p95_ms = agg.hist.quantile_ms(0.95);
                 let p99_ms = agg.hist.quantile_ms(0.99);
-                let mean_ms = round2((agg.sum_duration_us as f64 / cnt) / 1000.0);
+                let mean_ms = round2((agg.weighted_duration_us / w_cnt) / 1000.0);
                 let user_misery = round4(agg.hist.user_misery(1_200_000));
                 let apdex = round4(agg.hist.apdex(300_000));
                 let impact_score =
                     round2(rpm * p50_ms * (1.0 + (p95_ms / p50_ms.max(1.0)).max(1.0).ln()));
-                let total_time_pct = if grand_total_us > 0 {
-                    round2((agg.sum_duration_us as f64 / grand_total_us as f64) * 100.0)
+                let total_time_pct = if grand_total_weighted_us > 0.0 {
+                    round2((agg.weighted_duration_us / grand_total_weighted_us) * 100.0)
                 } else {
                     0.0
                 };
-                let error_rate = round4(agg.error_count as f64 / cnt);
-                let n_plus_one_rate = round4(agg.n_plus_one_count as f64 / cnt);
-                let avg_allocations = (agg.sum_allocations as f64 / cnt).round() as u64;
+                let error_rate = round4(agg.weighted_error_count / w_cnt);
+                let n_plus_one_rate = round4(agg.weighted_n_plus_one_count / w_cnt);
+                let avg_allocations = (agg.weighted_allocations / w_cnt).round() as u64;
                 let allocations_approximate = agg.count > 0 && agg.approx_alloc_count >= agg.count;
-                let avg_gc_ms = round2((agg.sum_gc_us as f64 / cnt) / 1000.0);
+                let avg_gc_ms = round2((agg.weighted_gc_us / w_cnt) / 1000.0);
                 let high_allocations = !allocations_approximate
                     && self.high_allocations_warn > 0
                     && avg_allocations >= self.high_allocations_warn;
                 let segments = seg_map.remove(&tx_name).unwrap_or_default();
                 let sort_key = match q.sort.as_str() {
-                    "rpm" | "count" => agg.count as f64,
+                    "rpm" | "count" => agg.weighted_count,
                     "p95" => p95_ms,
                     "p99" => p99_ms,
-                    "errors" => agg.error_count as f64,
+                    "errors" => agg.weighted_error_count,
                     "misery" | "user_misery" => user_misery,
                     "allocations" | "allocs" => avg_allocations as f64,
                     _ => impact_score,
                 };
                 let obj = json!({
                     "transaction": tx_name,
+                    "handler": agg.handler_name,
+                    "http_route": agg.route_name,
                     "op": op,
                     "platform": agg.platform,
                     "count": agg.count,
+                    "estimated_count": estimated_count,
+                    "effective_sample_rate": effective_sample_rate,
                     "rpm": rpm,
+                    "sampled_rpm": sampled_rpm,
                     "error_count": agg.error_count,
                     "error_rate": error_rate,
                     "n_plus_one_count": agg.n_plus_one_count,
@@ -974,11 +1292,11 @@ impl Store {
                     "high_allocations": high_allocations,
                     "segments": segments,
                     "breakdown_ms": {
-                        "db": round2((agg.sum_db_us as f64 / cnt) / 1000.0),
-                        "view": round2((agg.sum_view_us as f64 / cnt) / 1000.0),
-                        "cache": round2((agg.sum_cache_us as f64 / cnt) / 1000.0),
-                        "http": round2((agg.sum_http_us as f64 / cnt) / 1000.0),
-                        "app": round2((agg.sum_app_us as f64 / cnt) / 1000.0),
+                        "db": round2((agg.weighted_db_us / w_cnt) / 1000.0),
+                        "view": round2((agg.weighted_view_us / w_cnt) / 1000.0),
+                        "cache": round2((agg.weighted_cache_us / w_cnt) / 1000.0),
+                        "http": round2((agg.weighted_http_us / w_cnt) / 1000.0),
+                        "app": round2((agg.weighted_app_us / w_cnt) / 1000.0),
                         "gc": avg_gc_ms,
                     }
                 });
@@ -995,6 +1313,7 @@ impl Store {
             "since_ms": q.since_ms,
             "until_ms": q.until_ms,
             "total_count": total_count,
+            "total_estimated_count": total_estimated_count,
             "items": items,
         }))
     }
@@ -1010,11 +1329,12 @@ impl Store {
         #[derive(Default)]
         struct SegAgg {
             count: u64,
-            sum_dur_us: u64,
+            weighted_count: f64,
+            weighted_dur_us: f64,
             hist: LatencyHistogram,
         }
         let mut stmt = self.conn.prepare(
-            "SELECT transaction_name, segment, count, sum_duration_us, histogram
+            "SELECT transaction_name, segment, count, sum_duration_us, weighted_count, weighted_duration_us, histogram
              FROM apm_segment_rollups_1m
              WHERE project_id = ?1 AND bucket_minute >= ?2 AND bucket_minute <= ?3
                AND (?4 IS NULL OR environment = ?4)
@@ -1033,33 +1353,39 @@ impl Store {
             let seg: String = row.get(1)?;
             let cnt = row.get::<_, i64>(2)?.max(0) as u64;
             let dur = row.get::<_, i64>(3)?.max(0) as u64;
-            let hist_blob: Vec<u8> = row.get(4)?;
+            let raw_wc = row.get::<_, f64>(4)?.max(0.0);
+            let wc = if raw_wc > 0.0 { raw_wc } else { cnt as f64 };
+            let wd = eff_weight(row.get::<_, f64>(5)?.max(0.0), dur as f64, raw_wc);
+            let hist_blob: Vec<u8> = row.get(6)?;
             let agg = by_tx.entry(tx).or_default().entry(seg).or_default();
             agg.count = agg.count.saturating_add(cnt);
-            agg.sum_dur_us = agg.sum_dur_us.saturating_add(dur);
+            agg.weighted_count += wc;
+            agg.weighted_dur_us += wd;
             if let Some(h) = LatencyHistogram::from_bytes(&hist_blob) {
                 agg.hist.merge(&h);
             }
         }
         let mut out: HashMap<String, Vec<Value>> = HashMap::with_capacity(by_tx.len());
         for (tx, segs) in by_tx {
-            let mut list: Vec<(u64, Value)> = segs
+            let mut list: Vec<(f64, Value)> = segs
                 .into_iter()
                 .map(|(seg, agg)| {
-                    let c = agg.count.max(1) as f64;
+                    let est_cnt = (agg.weighted_count.round() as u64).max(agg.count);
+                    let w_c = agg.weighted_count.max(agg.count.max(1) as f64);
                     (
-                        agg.count,
+                        agg.weighted_count,
                         json!({
                             "segment": seg,
                             "count": agg.count,
+                            "estimated_count": est_cnt,
                             "p50_ms": agg.hist.quantile_ms(0.50),
                             "p95_ms": agg.hist.quantile_ms(0.95),
-                            "mean_ms": round2((agg.sum_dur_us as f64 / c) / 1000.0),
+                            "mean_ms": round2((agg.weighted_dur_us / w_c) / 1000.0),
                         }),
                     )
                 })
                 .collect();
-            list.sort_by_key(|a| std::cmp::Reverse(a.0));
+            list.sort_by(|a, b| b.0.total_cmp(&a.0));
             out.insert(tx, list.into_iter().map(|(_, v)| v).collect());
         }
         Ok(out)
@@ -1075,7 +1401,8 @@ impl Store {
         segment: Option<&str>,
         trace_opts: &AggregateTraceOptions,
     ) -> Result<Option<Value>> {
-        let (base_tx, inline_seg) = oxi_ingest::dialect::split_inline_segment(&q.transaction_name);
+        let (mut base_tx, inline_seg) =
+            oxi_ingest::dialect::split_inline_segment(&q.transaction_name);
         let effective_segment = segment
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -1086,10 +1413,21 @@ impl Store {
         let window_minutes = ((until_min - since_min + 1).max(1)) as f64;
         let env_param = q.environment.as_deref();
 
+        if let Some(resolved) =
+            self.resolve_transaction_alias(q.project_id, &base_tx, since_min, until_min, env_param)?
+        {
+            base_tx = resolved;
+        }
+
         let mut stmt = self.conn.prepare(
-            "SELECT bucket_minute, op, platform, count, error_count, n_plus_one_count,
+            "SELECT bucket_minute, op, platform, handler_name, route_name,
+                    count, error_count, n_plus_one_count,
                     sum_duration_us, sum_db_us, sum_view_us, sum_cache_us, sum_http_us, sum_app_us,
-                    sum_allocations, approx_alloc_count, sum_gc_us, histogram
+                    sum_allocations, approx_alloc_count, sum_gc_us,
+                    weighted_count, weighted_error_count, weighted_n_plus_one_count,
+                    weighted_duration_us, weighted_db_us, weighted_view_us, weighted_cache_us,
+                    weighted_http_us, weighted_app_us, weighted_allocations, weighted_gc_us,
+                    histogram
              FROM apm_rollups_1m
              WHERE project_id = ?1 AND transaction_name = ?2
                AND bucket_minute >= ?3 AND bucket_minute <= ?4
@@ -1107,29 +1445,36 @@ impl Store {
         let mut count = 0u64;
         let mut error_count = 0u64;
         let mut n_plus_one_count = 0u64;
-        let mut sum_duration_us = 0u64;
-        let mut sum_db_us = 0u64;
-        let mut sum_view_us = 0u64;
-        let mut sum_cache_us = 0u64;
-        let mut sum_http_us = 0u64;
-        let mut sum_app_us = 0u64;
-        let mut sum_allocations = 0u64;
         let mut approx_alloc_count = 0u64;
-        let mut sum_gc_us = 0u64;
+        let mut weighted_count = 0.0_f64;
+        let mut weighted_error_count = 0.0_f64;
+        let mut weighted_n_plus_one_count = 0.0_f64;
+        let mut weighted_duration_us = 0.0_f64;
+        let mut weighted_db_us = 0.0_f64;
+        let mut weighted_view_us = 0.0_f64;
+        let mut weighted_cache_us = 0.0_f64;
+        let mut weighted_http_us = 0.0_f64;
+        let mut weighted_app_us = 0.0_f64;
+        let mut weighted_allocations = 0.0_f64;
+        let mut weighted_gc_us = 0.0_f64;
         let mut op = String::from("http.server");
         let mut platform = String::from("unknown");
+        let mut handler_name: Option<String> = None;
+        let mut route_name: Option<String> = None;
         let mut total_hist = LatencyHistogram::default();
 
         #[derive(Default)]
         struct MinuteBucket {
             count: u64,
             error_count: u64,
-            sum_duration_us: u64,
-            sum_db_us: u64,
-            sum_view_us: u64,
-            sum_cache_us: u64,
-            sum_http_us: u64,
-            sum_app_us: u64,
+            weighted_count: f64,
+            weighted_error_count: f64,
+            weighted_duration_us: f64,
+            weighted_db_us: f64,
+            weighted_view_us: f64,
+            weighted_cache_us: f64,
+            weighted_http_us: f64,
+            weighted_app_us: f64,
             hist: LatencyHistogram,
         }
         let mut series: BTreeMap<i64, MinuteBucket> = BTreeMap::new();
@@ -1141,42 +1486,65 @@ impl Store {
             if platform == "unknown" && row_platform != "unknown" {
                 platform = row_platform;
             }
-            let c = row.get::<_, i64>(3)?.max(0) as u64;
-            let err = row.get::<_, i64>(4)?.max(0) as u64;
-            let n1 = row.get::<_, i64>(5)?.max(0) as u64;
-            let dur = row.get::<_, i64>(6)?.max(0) as u64;
-            let db = row.get::<_, i64>(7)?.max(0) as u64;
-            let view = row.get::<_, i64>(8)?.max(0) as u64;
-            let cache = row.get::<_, i64>(9)?.max(0) as u64;
-            let http = row.get::<_, i64>(10)?.max(0) as u64;
-            let app = row.get::<_, i64>(11)?.max(0) as u64;
-            let allocs = row.get::<_, i64>(12)?.max(0) as u64;
-            let approx = row.get::<_, i64>(13)?.max(0) as u64;
-            let gc = row.get::<_, i64>(14)?.max(0) as u64;
-            let hist_blob: Vec<u8> = row.get(15)?;
+            if handler_name.is_none() {
+                handler_name = row.get(3)?;
+            }
+            if route_name.is_none() {
+                route_name = row.get(4)?;
+            }
+            let c = row.get::<_, i64>(5)?.max(0) as u64;
+            let err = row.get::<_, i64>(6)?.max(0) as u64;
+            let n1 = row.get::<_, i64>(7)?.max(0) as u64;
+            let dur = row.get::<_, i64>(8)?.max(0) as u64;
+            let db = row.get::<_, i64>(9)?.max(0) as u64;
+            let view = row.get::<_, i64>(10)?.max(0) as u64;
+            let cache = row.get::<_, i64>(11)?.max(0) as u64;
+            let http = row.get::<_, i64>(12)?.max(0) as u64;
+            let app = row.get::<_, i64>(13)?.max(0) as u64;
+            let allocs = row.get::<_, i64>(14)?.max(0) as u64;
+            let approx = row.get::<_, i64>(15)?.max(0) as u64;
+            let gc = row.get::<_, i64>(16)?.max(0) as u64;
+            let raw_wc = row.get::<_, f64>(17)?.max(0.0);
+            let wc = if raw_wc > 0.0 { raw_wc } else { c as f64 };
+            let werr = eff_weight(row.get::<_, f64>(18)?.max(0.0), err as f64, raw_wc);
+            let wn1 = eff_weight(row.get::<_, f64>(19)?.max(0.0), n1 as f64, raw_wc);
+            let wdur = eff_weight(row.get::<_, f64>(20)?.max(0.0), dur as f64, raw_wc);
+            let wdb = eff_weight(row.get::<_, f64>(21)?.max(0.0), db as f64, raw_wc);
+            let wview = eff_weight(row.get::<_, f64>(22)?.max(0.0), view as f64, raw_wc);
+            let wcache = eff_weight(row.get::<_, f64>(23)?.max(0.0), cache as f64, raw_wc);
+            let whttp = eff_weight(row.get::<_, f64>(24)?.max(0.0), http as f64, raw_wc);
+            let wapp = eff_weight(row.get::<_, f64>(25)?.max(0.0), app as f64, raw_wc);
+            let wallocs = eff_weight(row.get::<_, f64>(26)?.max(0.0), allocs as f64, raw_wc);
+            let wgc = eff_weight(row.get::<_, f64>(27)?.max(0.0), gc as f64, raw_wc);
+            let hist_blob: Vec<u8> = row.get(28)?;
 
             count += c;
             error_count += err;
             n_plus_one_count += n1;
-            sum_duration_us += dur;
-            sum_db_us += db;
-            sum_view_us += view;
-            sum_cache_us += cache;
-            sum_http_us += http;
-            sum_app_us += app;
-            sum_allocations += allocs;
             approx_alloc_count += approx;
-            sum_gc_us += gc;
+            weighted_count += wc;
+            weighted_error_count += werr;
+            weighted_n_plus_one_count += wn1;
+            weighted_duration_us += wdur;
+            weighted_db_us += wdb;
+            weighted_view_us += wview;
+            weighted_cache_us += wcache;
+            weighted_http_us += whttp;
+            weighted_app_us += wapp;
+            weighted_allocations += wallocs;
+            weighted_gc_us += wgc;
 
             let m = series.entry(minute).or_default();
             m.count += c;
             m.error_count += err;
-            m.sum_duration_us += dur;
-            m.sum_db_us += db;
-            m.sum_view_us += view;
-            m.sum_cache_us += cache;
-            m.sum_http_us += http;
-            m.sum_app_us += app;
+            m.weighted_count += wc;
+            m.weighted_error_count += werr;
+            m.weighted_duration_us += wdur;
+            m.weighted_db_us += wdb;
+            m.weighted_view_us += wview;
+            m.weighted_cache_us += wcache;
+            m.weighted_http_us += whttp;
+            m.weighted_app_us += wapp;
             if let Some(h) = LatencyHistogram::from_bytes(&hist_blob) {
                 total_hist.merge(&h);
                 m.hist.merge(&h);
@@ -1190,20 +1558,23 @@ impl Store {
         let timeseries: Vec<Value> = series
             .into_iter()
             .map(|(minute, m)| {
-                let d = m.count.max(1) as f64;
+                let d = m.weighted_count.max(m.count.max(1) as f64);
+                let est_c = (m.weighted_count.round() as u64).max(m.count);
                 json!({
                     "timestamp_ms": minute * 60_000,
                     "count": m.count,
+                    "estimated_count": est_c,
                     "error_count": m.error_count,
+                    "estimated_error_count": (m.weighted_error_count.round() as u64).max(m.error_count),
                     "p50_ms": m.hist.quantile_ms(0.50),
                     "p95_ms": m.hist.quantile_ms(0.95),
-                    "mean_ms": round2((m.sum_duration_us as f64 / d) / 1000.0),
+                    "mean_ms": round2((m.weighted_duration_us / d) / 1000.0),
                     "breakdown_ms": {
-                        "db": round2((m.sum_db_us as f64 / d) / 1000.0),
-                        "view": round2((m.sum_view_us as f64 / d) / 1000.0),
-                        "cache": round2((m.sum_cache_us as f64 / d) / 1000.0),
-                        "http": round2((m.sum_http_us as f64 / d) / 1000.0),
-                        "app": round2((m.sum_app_us as f64 / d) / 1000.0),
+                        "db": round2((m.weighted_db_us / d) / 1000.0),
+                        "view": round2((m.weighted_view_us / d) / 1000.0),
+                        "cache": round2((m.weighted_cache_us / d) / 1000.0),
+                        "http": round2((m.weighted_http_us / d) / 1000.0),
+                        "app": round2((m.weighted_app_us / d) / 1000.0),
                     }
                 })
             })
@@ -1211,13 +1582,16 @@ impl Store {
 
         let mut sql_stmt = self.conn.prepare(
             "SELECT sql_fingerprint, sample_sql, MAX(source_location), MAX(call_stack_json),
-                    SUM(exec_count), SUM(tx_count), SUM(n_plus_one_tx_count), SUM(sum_duration_us)
+                    SUM(exec_count), SUM(tx_count), SUM(n_plus_one_tx_count), SUM(sum_duration_us),
+                    SUM(CASE WHEN weighted_tx_count > 0 THEN weighted_exec_count ELSE exec_count END),
+                    SUM(CASE WHEN weighted_tx_count > 0 THEN weighted_tx_count ELSE tx_count END),
+                    SUM(CASE WHEN weighted_tx_count > 0 THEN weighted_duration_us ELSE sum_duration_us END)
              FROM apm_sql_rollups_1m
              WHERE project_id = ?1 AND transaction_name = ?2
                AND bucket_minute >= ?3 AND bucket_minute <= ?4
                AND (?5 IS NULL OR environment = ?5)
              GROUP BY sql_fingerprint
-             ORDER BY SUM(sum_duration_us) DESC
+             ORDER BY SUM(CASE WHEN weighted_tx_count > 0 THEN weighted_duration_us ELSE sum_duration_us END) DESC
              LIMIT 30",
         )?;
         let sql_queries = sql_stmt
@@ -1229,7 +1603,9 @@ impl Store {
                     let exec_count = r.get::<_, i64>(4)?.max(0) as u64;
                     let tx_count = r.get::<_, i64>(5)?.max(1) as u64;
                     let n1_tx = r.get::<_, i64>(6)?.max(0) as u64;
-                    let dur_us = r.get::<_, i64>(7)?.max(0) as u64;
+                    let w_exec = r.get::<_, f64>(8)?.max(exec_count as f64);
+                    let w_tx = r.get::<_, f64>(9)?.max(tx_count as f64).max(1.0);
+                    let w_dur_us = r.get::<_, f64>(10)?.max(0.0);
                     let call_stack =
                         parse_call_stack(call_stack_json.as_deref(), source_location.as_deref());
                     Ok(json!({
@@ -1238,12 +1614,14 @@ impl Store {
                         "source_location": source_location,
                         "call_stack": call_stack,
                         "exec_count": exec_count,
+                        "estimated_exec_count": (w_exec.round() as u64).max(exec_count),
                         "tx_count": tx_count,
-                        "avg_calls_per_tx": round2(exec_count as f64 / tx_count as f64),
+                        "estimated_tx_count": (w_tx.round() as u64).max(tx_count),
+                        "avg_calls_per_tx": round2(w_exec / w_tx),
                         "n_plus_one_tx_count": n1_tx,
                         "is_n_plus_one": n1_tx > 0,
-                        "total_ms": round2(dur_us as f64 / 1000.0),
-                        "avg_ms": round2((dur_us as f64 / exec_count.max(1) as f64) / 1000.0),
+                        "total_ms": round2(w_dur_us / 1000.0),
+                        "avg_ms": round2((w_dur_us / w_exec.max(1.0)) / 1000.0),
                     }))
                 },
             )?
@@ -1251,7 +1629,7 @@ impl Store {
 
         let mut trace_stmt = self.conn.prepare(
             "SELECT event_id, trace_id, status, segment, timestamp_ms, duration_us, db_us, view_us,
-                    cache_us, http_us, app_us, span_count, allocations, allocations_approximate, gc_us, has_n_plus_one, sample_reason, release_name, platform,
+                    cache_us, http_us, app_us, span_count, allocations, allocations_approximate, gc_us, has_n_plus_one, sample_reason, sample_weight, release_name, platform,
                     EXISTS(
                         SELECT 1 FROM apm_profiles p
                         WHERE p.transaction_id = apm_traces.event_id
@@ -1276,6 +1654,7 @@ impl Store {
                     effective_segment.as_deref()
                 ],
                 |r| {
+                    let sw = r.get::<_, f64>(17)?;
                     Ok(json!({
                         "event_id": r.get::<_, String>(0)?,
                         "trace_id": r.get::<_, Option<String>>(1)?,
@@ -1294,9 +1673,10 @@ impl Store {
                         "gc_ms": round2(r.get::<_, i64>(14)?.max(0) as f64 / 1000.0),
                         "has_n_plus_one": r.get::<_, i64>(15)? != 0,
                         "sample_reason": r.get::<_, String>(16)?,
-                        "release": r.get::<_, Option<String>>(17)?,
-                        "platform": r.get::<_, String>(18)?,
-                        "has_profile": r.get::<_, i64>(19)? != 0,
+                        "sample_weight": round2(if sw.is_finite() && sw > 0.0 { sw } else { 1.0 }),
+                        "release": r.get::<_, Option<String>>(18)?,
+                        "platform": r.get::<_, String>(19)?,
+                        "has_profile": r.get::<_, i64>(20)? != 0,
                     }))
                 },
             )?
@@ -1313,34 +1693,67 @@ impl Store {
             Some(&base_tx),
         )?;
         let segments = seg_map.remove(&base_tx).unwrap_or_default();
-        let aggregate_trace =
-            self.compute_aggregate_trace(q, &base_tx, effective_segment.as_deref(), trace_opts)?;
+        let estimated_count = (weighted_count.round() as u64).max(count);
+        let (pop_count, pop_est_count) = if let Some(seg_name) = effective_segment.as_deref() {
+            segments
+                .iter()
+                .find(|s| s["segment"].as_str() == Some(seg_name))
+                .map(|s| {
+                    (
+                        s["count"].as_u64().unwrap_or(0),
+                        s["estimated_count"].as_u64().unwrap_or(0),
+                    )
+                })
+                .unwrap_or((count, estimated_count))
+        } else {
+            (count, estimated_count)
+        };
+        let aggregate_trace = self.compute_aggregate_trace_with_population(
+            q,
+            &base_tx,
+            effective_segment.as_deref(),
+            trace_opts,
+            (pop_count, pop_est_count),
+        )?;
 
-        let cnt = count.max(1) as f64;
-        let rpm = round2(count as f64 / window_minutes);
+        let w_cnt = weighted_count.max(count.max(1) as f64);
+        let rpm = round2(w_cnt / window_minutes);
+        let sampled_rpm = round2(count as f64 / window_minutes);
+        let effective_sample_rate = if weighted_count > 0.0 {
+            round4((count as f64 / weighted_count).clamp(0.0, 1.0))
+        } else {
+            1.0
+        };
         let p50_ms = total_hist.quantile_ms(0.50);
         let p95_ms = total_hist.quantile_ms(0.95);
         let p99_ms = total_hist.quantile_ms(0.99);
         let user_misery = round4(total_hist.user_misery(1_200_000));
         let apdex = round4(total_hist.apdex(300_000));
-        let avg_allocations = (sum_allocations as f64 / cnt).round() as u64;
+        let avg_allocations = (weighted_allocations / w_cnt).round() as u64;
         let allocations_approximate = count > 0 && approx_alloc_count >= count;
-        let avg_gc_ms = round2((sum_gc_us as f64 / cnt) / 1000.0);
+        let avg_gc_ms = round2((weighted_gc_us / w_cnt) / 1000.0);
 
         Ok(Some(json!({
             "project_id": q.project_id,
             "transaction": base_tx,
+            "handler": handler_name,
+            "http_route": route_name,
             "active_segment": effective_segment,
             "op": op,
             "platform": platform,
             "count": count,
+            "estimated_count": estimated_count,
+            "effective_sample_rate": effective_sample_rate,
             "rpm": rpm,
+            "sampled_rpm": sampled_rpm,
             "error_count": error_count,
+            "estimated_error_count": (weighted_error_count.round() as u64).max(error_count),
             "n_plus_one_count": n_plus_one_count,
+            "estimated_n_plus_one_count": (weighted_n_plus_one_count.round() as u64).max(n_plus_one_count),
             "p50_ms": p50_ms,
             "p95_ms": p95_ms,
             "p99_ms": p99_ms,
-            "mean_ms": round2((sum_duration_us as f64 / cnt) / 1000.0),
+            "mean_ms": round2((weighted_duration_us / w_cnt) / 1000.0),
             "user_misery": user_misery,
             "apdex": apdex,
             "avg_allocations": avg_allocations,
@@ -1349,11 +1762,11 @@ impl Store {
             "high_allocations": !allocations_approximate && self.high_allocations_warn > 0 && avg_allocations >= self.high_allocations_warn,
             "segments": segments,
             "breakdown_ms": {
-                "db": round2((sum_db_us as f64 / cnt) / 1000.0),
-                "view": round2((sum_view_us as f64 / cnt) / 1000.0),
-                "cache": round2((sum_cache_us as f64 / cnt) / 1000.0),
-                "http": round2((sum_http_us as f64 / cnt) / 1000.0),
-                "app": round2((sum_app_us as f64 / cnt) / 1000.0),
+                "db": round2((weighted_db_us / w_cnt) / 1000.0),
+                "view": round2((weighted_view_us / w_cnt) / 1000.0),
+                "cache": round2((weighted_cache_us / w_cnt) / 1000.0),
+                "http": round2((weighted_http_us / w_cnt) / 1000.0),
+                "app": round2((weighted_app_us / w_cnt) / 1000.0),
                 "gc": avg_gc_ms,
             },
             "histogram": total_hist.distribution(),
@@ -1364,6 +1777,42 @@ impl Store {
             "profile_count": profile_count,
             "top_functions": top_functions,
         })))
+    }
+
+    pub(crate) fn resolve_transaction_alias(
+        &self,
+        project_id: i64,
+        requested: &str,
+        since_min: i64,
+        until_min: i64,
+        environment: Option<&str>,
+    ) -> Result<Option<String>> {
+        let exact: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM apm_rollups_1m
+             WHERE project_id = ?1 AND transaction_name = ?2
+               AND bucket_minute >= ?3 AND bucket_minute <= ?4
+               AND (?5 IS NULL OR environment = ?5)",
+            params![project_id, requested, since_min, until_min, environment],
+            |r| r.get(0),
+        )?;
+        if exact > 0 {
+            return Ok(None);
+        }
+        self.conn
+            .query_row(
+                "SELECT transaction_name FROM apm_rollups_1m
+                 WHERE project_id = ?1
+                   AND (handler_name = ?2 OR route_name = ?2)
+                   AND bucket_minute >= ?3 AND bucket_minute <= ?4
+                   AND (?5 IS NULL OR environment = ?5)
+                 GROUP BY transaction_name
+                 ORDER BY SUM(count) DESC
+                 LIMIT 1",
+                params![project_id, requested, since_min, until_min, environment],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
     }
 
     pub fn apm_n_plus_one(
@@ -1379,13 +1828,16 @@ impl Store {
         let limit = limit.clamp(1, 100);
         let mut stmt = self.conn.prepare(
             "SELECT transaction_name, sql_fingerprint, sample_sql, MAX(source_location), MAX(call_stack_json),
-                    SUM(exec_count), SUM(tx_count), SUM(n_plus_one_tx_count), SUM(sum_duration_us)
+                    SUM(exec_count), SUM(tx_count), SUM(n_plus_one_tx_count), SUM(sum_duration_us),
+                    SUM(CASE WHEN weighted_tx_count > 0 THEN weighted_exec_count ELSE exec_count END),
+                    SUM(CASE WHEN weighted_tx_count > 0 THEN weighted_tx_count ELSE tx_count END),
+                    SUM(CASE WHEN weighted_tx_count > 0 THEN weighted_duration_us ELSE sum_duration_us END)
              FROM apm_sql_rollups_1m
              WHERE project_id = ?1 AND bucket_minute >= ?2 AND bucket_minute <= ?3
                AND (?4 IS NULL OR environment = ?4)
              GROUP BY transaction_name, sql_fingerprint
              HAVING SUM(n_plus_one_tx_count) > 0
-             ORDER BY SUM(sum_duration_us) DESC
+             ORDER BY SUM(CASE WHEN weighted_tx_count > 0 THEN weighted_duration_us ELSE sum_duration_us END) DESC
              LIMIT ?5",
         )?;
         let items = stmt
@@ -1397,7 +1849,9 @@ impl Store {
                     let exec_count = r.get::<_, i64>(5)?.max(0) as u64;
                     let tx_count = r.get::<_, i64>(6)?.max(1) as u64;
                     let n1_tx = r.get::<_, i64>(7)?.max(0) as u64;
-                    let dur_us = r.get::<_, i64>(8)?.max(0) as u64;
+                    let w_exec = r.get::<_, f64>(9)?.max(exec_count as f64);
+                    let w_tx = r.get::<_, f64>(10)?.max(tx_count as f64).max(1.0);
+                    let w_dur_us = r.get::<_, f64>(11)?.max(0.0);
                     let call_stack =
                         parse_call_stack(call_stack_json.as_deref(), source_location.as_deref());
                     Ok(json!({
@@ -1407,10 +1861,12 @@ impl Store {
                         "source_location": source_location,
                         "call_stack": call_stack,
                         "exec_count": exec_count,
+                        "estimated_exec_count": (w_exec.round() as u64).max(exec_count),
                         "tx_count": tx_count,
-                        "avg_calls_per_tx": round2(exec_count as f64 / tx_count as f64),
+                        "estimated_tx_count": (w_tx.round() as u64).max(tx_count),
+                        "avg_calls_per_tx": round2(w_exec / w_tx),
                         "n_plus_one_tx_count": n1_tx,
-                        "total_ms": round2(dur_us as f64 / 1000.0),
+                        "total_ms": round2(w_dur_us / 1000.0),
                     }))
                 },
             )?
@@ -1428,9 +1884,9 @@ impl Store {
         let row: Option<ApmTraceRecord> = self
             .conn
             .query_row(
-                "SELECT event_id, project_id, trace_id, transaction_name, segment, environment, release_name,
+                "SELECT event_id, project_id, trace_id, transaction_name, handler_name, route_name, segment, environment, release_name,
                         platform, op, status, timestamp_ms, duration_us, db_us, view_us, cache_us, http_us,
-                        app_us, span_count, allocations, allocations_approximate, gc_us, has_n_plus_one, sample_reason, payload_zstd
+                        app_us, span_count, allocations, allocations_approximate, gc_us, has_n_plus_one, sample_reason, sample_weight, payload_zstd
                  FROM apm_traces
                  WHERE event_id = ?1 OR trace_id = ?1
                  ORDER BY timestamp_ms DESC
@@ -1442,26 +1898,29 @@ impl Store {
                         project_id: r.get(1)?,
                         trace_id: r.get(2)?,
                         transaction_name: r.get(3)?,
-                        segment: r.get(4)?,
-                        environment: r.get(5)?,
-                        release_name: r.get(6)?,
-                        platform: r.get(7)?,
-                        op: r.get(8)?,
-                        status: r.get(9)?,
-                        timestamp_ms: r.get(10)?,
-                        duration_us: r.get::<_, i64>(11)?.max(0) as u64,
-                        db_us: r.get::<_, i64>(12)?.max(0) as u64,
-                        view_us: r.get::<_, i64>(13)?.max(0) as u64,
-                        cache_us: r.get::<_, i64>(14)?.max(0) as u64,
-                        http_us: r.get::<_, i64>(15)?.max(0) as u64,
-                        app_us: r.get::<_, i64>(16)?.max(0) as u64,
-                        span_count: r.get::<_, i64>(17)?.max(0) as u32,
-                        allocations: r.get::<_, i64>(18)?.max(0) as u64,
-                        allocations_approximate: r.get::<_, i64>(19)? != 0,
-                        gc_us: r.get::<_, i64>(20)?.max(0) as u64,
-                        has_n_plus_one: r.get::<_, i64>(21)? != 0,
-                        sample_reason: r.get(22)?,
-                        payload_zstd: r.get(23)?,
+                        handler_name: r.get(4)?,
+                        route_name: r.get(5)?,
+                        segment: r.get(6)?,
+                        environment: r.get(7)?,
+                        release_name: r.get(8)?,
+                        platform: r.get(9)?,
+                        op: r.get(10)?,
+                        status: r.get(11)?,
+                        timestamp_ms: r.get(12)?,
+                        duration_us: r.get::<_, i64>(13)?.max(0) as u64,
+                        db_us: r.get::<_, i64>(14)?.max(0) as u64,
+                        view_us: r.get::<_, i64>(15)?.max(0) as u64,
+                        cache_us: r.get::<_, i64>(16)?.max(0) as u64,
+                        http_us: r.get::<_, i64>(17)?.max(0) as u64,
+                        app_us: r.get::<_, i64>(18)?.max(0) as u64,
+                        span_count: r.get::<_, i64>(19)?.max(0) as u32,
+                        allocations: r.get::<_, i64>(20)?.max(0) as u64,
+                        allocations_approximate: r.get::<_, i64>(21)? != 0,
+                        gc_us: r.get::<_, i64>(22)?.max(0) as u64,
+                        has_n_plus_one: r.get::<_, i64>(23)? != 0,
+                        sample_reason: r.get(24)?,
+                        sample_weight: r.get(25)?,
+                        payload_zstd: r.get(26)?,
                     })
                 },
             )
@@ -1521,6 +1980,8 @@ impl Store {
             "project_id": trace.project_id,
             "trace_id": trace.trace_id,
             "transaction": trace.transaction_name,
+            "handler": trace.handler_name,
+            "http_route": trace.route_name,
             "segment": trace.segment,
             "environment": trace.environment,
             "release": trace.release_name,
@@ -1543,6 +2004,7 @@ impl Store {
             "gc_ms": round2(trace.gc_us as f64 / 1000.0),
             "has_n_plus_one": trace.has_n_plus_one,
             "sample_reason": trace.sample_reason,
+            "sample_weight": round2(if trace.sample_weight.is_finite() && trace.sample_weight > 0.0 { trace.sample_weight } else { 1.0 }),
             "linked_errors": linked_errors,
             "correlated_logs": correlated_logs,
             "event_sequence": event_sequence,
@@ -1973,6 +2435,14 @@ pub fn infer_git_sha_from_release(release_name: &str) -> Option<String> {
 
 fn matches_op_class(op: &str, op_class: &str) -> bool {
     oxi_ingest::dialect::matches_tx_op_class(op, op_class)
+}
+
+fn eff_weight(weighted: f64, raw: f64, row_weighted_count: f64) -> f64 {
+    if row_weighted_count > 0.0 {
+        weighted
+    } else {
+        raw
+    }
 }
 
 fn round2(v: f64) -> f64 {

@@ -93,8 +93,8 @@ module Oxiscope
         ::Oxiscope.extract_in_app_stack(skip: skip + 1)
       end
 
-      def annotate_request_telemetry(allocations:, content_type: nil)
-        ::Oxiscope.annotate_request_telemetry(allocations: allocations, content_type: content_type)
+      def annotate_request_telemetry(allocations: nil, content_type: nil, **kwargs)
+        ::Oxiscope.annotate_request_telemetry(allocations: allocations, content_type: content_type, **kwargs)
       end
 
       def trace_middleware(name, &block)
