@@ -275,6 +275,10 @@ fn render_markdown(value: &Value, view: RenderView) -> String {
                 issue["count"].as_i64().unwrap_or(0),
                 issue["culprit"].as_str().unwrap_or("-")
             );
+            let event = &value["event"];
+            write_issue_metadata(&mut out, value, issue, event);
+            write_issue_event_details(&mut out, event);
+            write_issue_problem(&mut out, issue, event);
             if let Some(frames) = value["in_app_frames"].as_array()
                 && !frames.is_empty()
             {
@@ -289,6 +293,7 @@ fn render_markdown(value: &Value, view: RenderView) -> String {
                     );
                 }
             }
+            write_linked_trace(&mut out, &value["linked_trace"]);
             if let Some(logs) = value["correlated_logs"].as_array()
                 && !logs.is_empty()
             {
@@ -302,6 +307,7 @@ fn render_markdown(value: &Value, view: RenderView) -> String {
                     );
                 }
             }
+            write_next_commands(&mut out, &value["next_commands"]);
         }
         RenderView::Endpoints => {
             let _ = writeln!(out, "## APM Endpoints");
@@ -547,6 +553,211 @@ fn render_markdown(value: &Value, view: RenderView) -> String {
         }
     }
     out.trim_end().to_owned()
+}
+
+const ISSUE_CONTEXT_MAX_TAGS: usize = 20;
+
+/// Renders a JSON scalar as plain text; containers and null become `None`.
+fn scalar_text(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::Bool(b) => Some(b.to_string()),
+        _ => None,
+    }
+}
+
+/// Like [`scalar_text`] but treats empty strings as absent.
+fn non_empty_text(v: &Value) -> Option<String> {
+    scalar_text(v).filter(|s| !s.is_empty())
+}
+
+fn write_issue_metadata(out: &mut String, value: &Value, issue: &Value, event: &Value) {
+    let pick = |key: &str| non_empty_text(&issue[key]).or_else(|| non_empty_text(&event[key]));
+    let fields = [
+        ("project", non_empty_text(&issue["project_id"]), false),
+        ("level", pick("level"), false),
+        ("platform", pick("platform"), false),
+        ("env", non_empty_text(&event["environment"]), false),
+        ("release", non_empty_text(&event["release"]), false),
+        ("server", non_empty_text(&event["server_name"]), false),
+        (
+            "event",
+            non_empty_text(&issue["latest_event_id"])
+                .or_else(|| non_empty_text(&event["event_id"])),
+            true,
+        ),
+        ("trace", non_empty_text(&value["trace_id"]), true),
+    ];
+    let parts: Vec<String> = fields
+        .into_iter()
+        .filter_map(|(key, val, code)| {
+            val.map(|v| {
+                if code {
+                    format!("{key}=`{v}`")
+                } else {
+                    format!("{key}={v}")
+                }
+            })
+        })
+        .collect();
+    if !parts.is_empty() {
+        let _ = writeln!(out, "{}", parts.join(" "));
+    }
+}
+
+fn write_issue_event_details(out: &mut String, event: &Value) {
+    let mut tags = event_tags(&event["tags"]);
+    if !tags.is_empty() {
+        tags.sort();
+        let extra = tags.len().saturating_sub(ISSUE_CONTEXT_MAX_TAGS);
+        let shown: Vec<String> = tags
+            .iter()
+            .take(ISSUE_CONTEXT_MAX_TAGS)
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
+        let suffix = if extra > 0 {
+            format!(" (+{extra} more)")
+        } else {
+            String::new()
+        };
+        let _ = writeln!(out, "tags: {}{suffix}", shown.join(", "));
+    }
+    if let Some(url) = non_empty_text(&event["request"]["url"]) {
+        match non_empty_text(&event["request"]["method"]) {
+            Some(method) => {
+                let _ = writeln!(out, "request: {method} {url}");
+            }
+            None => {
+                let _ = writeln!(out, "request: {url}");
+            }
+        }
+    }
+    if let Some(contexts) = event["contexts"].as_object() {
+        let mut names: Vec<&String> = contexts.keys().filter(|k| *k != "trace").collect();
+        names.sort();
+        let parts: Vec<String> = names
+            .into_iter()
+            .filter_map(|name| summarize_context(name, &contexts[name]))
+            .collect();
+        if !parts.is_empty() {
+            let _ = writeln!(out, "contexts: {}", parts.join(", "));
+        }
+    }
+}
+
+/// Collects `(key, value)` tag pairs from either a JSON object or Sentry's
+/// `[[key, value], ...]` array form, skipping malformed entries.
+fn event_tags(tags: &Value) -> Vec<(String, String)> {
+    match tags {
+        Value::Object(map) => map
+            .iter()
+            .map(|(k, v)| (k.clone(), scalar_text(v).unwrap_or_default()))
+            .collect(),
+        Value::Array(items) => items
+            .iter()
+            .filter_map(|pair| match pair.as_array().map(Vec::as_slice) {
+                Some([Value::String(k), v]) => {
+                    Some((k.clone(), scalar_text(v).unwrap_or_default()))
+                }
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Summarizes one Sentry context as `name=<name> <version>` when it carries a
+/// `name`, otherwise as `name(k=v ...)` over its scalar fields. Nested objects
+/// are never dumped; a context with no scalar fields is omitted.
+fn summarize_context(name: &str, ctx: &Value) -> Option<String> {
+    let obj = ctx.as_object()?;
+    if let Some(label) = non_empty_text(&ctx["name"]) {
+        return Some(match non_empty_text(&ctx["version"]) {
+            Some(version) => format!("{name}={label} {version}"),
+            None => format!("{name}={label}"),
+        });
+    }
+    let mut fields: Vec<(&String, String)> = obj
+        .iter()
+        .filter(|(k, _)| *k != "type")
+        .filter_map(|(k, v)| non_empty_text(v).map(|t| (k, t)))
+        .collect();
+    if fields.is_empty() {
+        return None;
+    }
+    fields.sort();
+    let joined: Vec<String> = fields.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    Some(format!("{name}({})", joined.join(" ")))
+}
+
+/// Emits `### Exception` from `event.exception.values`, falling back to a
+/// `### Message` section when the event message adds information beyond the
+/// issue title.
+fn write_issue_problem(out: &mut String, issue: &Value, event: &Value) {
+    let exceptions: Vec<String> = event
+        .pointer("/exception/values")
+        .and_then(Value::as_array)
+        .map(|values| {
+            values
+                .iter()
+                .filter_map(|exc| {
+                    match (non_empty_text(&exc["type"]), non_empty_text(&exc["value"])) {
+                        (Some(t), Some(v)) => Some(format!("- **{t}**: {v}")),
+                        (Some(t), None) => Some(format!("- **{t}**")),
+                        (None, Some(v)) => Some(format!("- {v}")),
+                        (None, None) => None,
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if !exceptions.is_empty() {
+        let _ = writeln!(out, "\n### Exception\n{}", exceptions.join("\n"));
+        return;
+    }
+    let message = [
+        &event["message"],
+        &event["message"]["formatted"],
+        &event["logentry"]["formatted"],
+        &event["logentry"]["message"],
+    ]
+    .into_iter()
+    .find_map(|v| v.as_str().filter(|s| !s.trim().is_empty()));
+    if let Some(msg) = message
+        && msg.trim() != issue["title"].as_str().unwrap_or("").trim()
+    {
+        let _ = writeln!(out, "\n### Message\n{msg}");
+    }
+}
+
+fn write_linked_trace(out: &mut String, trace: &Value) {
+    if !trace.is_object() {
+        return;
+    }
+    let _ = writeln!(
+        out,
+        "\n### Linked Trace\n- `{}` **{}** ({:.2}ms, spans={}, n+1={})",
+        trace["trace_id"].as_str().unwrap_or(""),
+        trace["transaction"].as_str().unwrap_or(""),
+        trace["duration_ms"].as_f64().unwrap_or(0.0),
+        trace["span_count"].as_u64().unwrap_or(0),
+        trace["has_n_plus_one"].as_bool().unwrap_or(false)
+    );
+}
+
+fn write_next_commands(out: &mut String, cmds: &Value) {
+    let cmds: Vec<&str> = cmds
+        .as_array()
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    if cmds.is_empty() {
+        return;
+    }
+    let _ = writeln!(out, "\n### Next Commands");
+    for c in cmds {
+        let _ = writeln!(out, "- `{c}`");
+    }
 }
 
 #[cfg(test)]
@@ -822,5 +1033,332 @@ mod tests {
         )
         .unwrap();
         assert!(generic.contains("re-run with --full"));
+    }
+
+    fn issue_ctx_md(value: &Value) -> String {
+        render_output(
+            value,
+            RenderView::IssueContext,
+            OutputFormat::Md,
+            None,
+            false,
+        )
+        .unwrap()
+    }
+
+    fn base_issue() -> Value {
+        json!({
+            "id": "iss_1",
+            "title": "Payment gateway timeout",
+            "category": "error",
+            "status": "unresolved",
+            "count": 4,
+            "culprit": null,
+            "project_id": 1,
+            "level": "error",
+            "platform": "ruby",
+            "latest_event_id": "0123456789abcdef0123456789abcdef"
+        })
+    }
+
+    #[test]
+    fn issue_context_md_minimal_payload_renders_exactly_two_lines() {
+        let md = issue_ctx_md(&json!({
+            "issue": {"id": "iss_1", "title": "Boom", "category": "error", "status": "unresolved", "count": 1},
+            "event": null,
+            "trace_id": null,
+            "in_app_frames": [],
+            "linked_trace": null,
+            "correlated_logs": [],
+            "next_commands": []
+        }));
+        assert_eq!(
+            md,
+            "## Issue `iss_1` — Boom\ncategory=error status=unresolved count=1 culprit=-"
+        );
+    }
+
+    #[test]
+    fn issue_context_md_message_event_keeps_debugging_fields() {
+        let md = issue_ctx_md(&json!({
+            "issue": base_issue(),
+            "event": {
+                "event_id": "0123456789abcdef0123456789abcdef",
+                "level": "error",
+                "platform": "ruby",
+                "environment": "production",
+                "release": "app@1.0.0",
+                "server_name": "app-node-1",
+                "message": "Gateway returned 504 for order 4821",
+                "tags": {"region": "us-east-1", "customer_tier": "enterprise", "retries": 3},
+                "request": {"method": "POST", "url": "https://web-api.example.com/orders/4821/pay"},
+                "contexts": {
+                    "runtime": {"name": "ruby", "version": "3.3.4", "type": "runtime"},
+                    "os": {"name": "Linux"},
+                    "app": {"app_name": "demo-app", "app_version": "1.0.0", "build": {"nested": true}},
+                    "blob": {"deep": {"x": 1}},
+                    "trace": {"trace_id": "abc"}
+                }
+            },
+            "trace_id": null,
+            "in_app_frames": [],
+            "linked_trace": null,
+            "correlated_logs": [],
+            "next_commands": ["oxi issue resolve iss_1"]
+        }));
+        let expected = "## Issue `iss_1` — Payment gateway timeout\n\
+category=error status=unresolved count=4 culprit=-\n\
+project=1 level=error platform=ruby env=production release=app@1.0.0 server=app-node-1 event=`0123456789abcdef0123456789abcdef`\n\
+tags: customer_tier=enterprise, region=us-east-1, retries=3\n\
+request: POST https://web-api.example.com/orders/4821/pay\n\
+contexts: app(app_name=demo-app app_version=1.0.0), os=Linux, runtime=ruby 3.3.4\n\
+\n\
+### Message\n\
+Gateway returned 504 for order 4821\n\
+\n\
+### Next Commands\n\
+- `oxi issue resolve iss_1`";
+        assert_eq!(md, expected);
+    }
+
+    #[test]
+    fn issue_context_md_full_exception_payload() {
+        let md = issue_ctx_md(&json!({
+            "issue": {"id": "iss_2", "title": "StatementTimeout", "category": "error", "status": "unresolved", "count": 9, "culprit": "OrdersController#create"},
+            "event": {
+                "event_id": "ffffffffffffffffffffffffffffffff",
+                "level": "fatal",
+                "platform": "python",
+                "environment": "staging",
+                "message": "ignored because exception wins",
+                "exception": {"values": [
+                    {"type": "ActiveRecord::StatementTimeout", "value": "canceling statement"},
+                    {"type": "PG::QueryCanceled"},
+                    {"value": "bare value"},
+                    {}
+                ]},
+                "tags": [["host", "app-node-1"], ["browser", "Chrome"], ["bad"], [1, 2]],
+                "request": {"url": "https://web-api.example.com/orders"}
+            },
+            "trace_id": "1234567890abcdef1234567890abcdef",
+            "in_app_frames": [{"filename": "app/controllers/orders_controller.rb", "lineno": 27, "function": "create"}],
+            "linked_trace": {
+                "trace_id": "1234567890abcdef1234567890abcdef",
+                "transaction": "OrdersController#create",
+                "duration_ms": 1500.0,
+                "span_count": 12,
+                "has_n_plus_one": true
+            },
+            "correlated_logs": [{"level": "error", "body": "statement timeout"}],
+            "next_commands": [
+                "oxi trace 1234567890abcdef1234567890abcdef",
+                "oxi issue resolve iss_2"
+            ]
+        }));
+        let expected = "## Issue `iss_2` — StatementTimeout\n\
+category=error status=unresolved count=9 culprit=OrdersController#create\n\
+level=fatal platform=python env=staging event=`ffffffffffffffffffffffffffffffff` trace=`1234567890abcdef1234567890abcdef`\n\
+tags: browser=Chrome, host=app-node-1\n\
+request: https://web-api.example.com/orders\n\
+\n\
+### Exception\n\
+- **ActiveRecord::StatementTimeout**: canceling statement\n\
+- **PG::QueryCanceled**\n\
+- bare value\n\
+\n\
+### Top In-App Frames\n\
+- `app/controllers/orders_controller.rb`:`27` in `create`\n\
+\n\
+### Linked Trace\n\
+- `1234567890abcdef1234567890abcdef` **OrdersController#create** (1500.00ms, spans=12, n+1=true)\n\
+\n\
+### Correlated Logs (1)\n\
+- [error] statement timeout\n\
+\n\
+### Next Commands\n\
+- `oxi trace 1234567890abcdef1234567890abcdef`\n\
+- `oxi issue resolve iss_2`";
+        assert_eq!(md, expected);
+    }
+
+    #[test]
+    fn issue_context_md_message_fallbacks_and_title_dedup() {
+        let render_msg = |event: Value| {
+            issue_ctx_md(&json!({
+                "issue": {"id": "i", "title": "Same as title", "category": "error", "status": "unresolved", "count": 1},
+                "event": event
+            }))
+        };
+        assert!(
+            render_msg(json!({"message": {"formatted": "from formatted"}}))
+                .ends_with("### Message\nfrom formatted")
+        );
+        assert!(
+            render_msg(json!({"logentry": {"formatted": "from logentry formatted"}}))
+                .ends_with("### Message\nfrom logentry formatted")
+        );
+        assert!(
+            render_msg(json!({"message": "", "logentry": {"message": "from logentry message"}}))
+                .ends_with("### Message\nfrom logentry message")
+        );
+        let same = render_msg(json!({"message": "Same as title"}));
+        assert!(!same.contains("### Message"));
+        let empty_exc = render_msg(json!({"exception": {"values": []}, "message": "fallback msg"}));
+        assert!(empty_exc.ends_with("### Message\nfallback msg"));
+        assert!(!empty_exc.contains("### Exception"));
+    }
+
+    #[test]
+    fn issue_context_md_tags_cap_and_edge_shapes() {
+        let tags_line = |tags: Value| {
+            let md = issue_ctx_md(&json!({
+                "issue": {"id": "i", "title": "t"},
+                "event": {"tags": tags}
+            }));
+            md.lines()
+                .find(|l| l.starts_with("tags: "))
+                .map(str::to_owned)
+        };
+        let twenty: serde_json::Map<String, Value> =
+            (0..20).map(|i| (format!("k{i:02}"), json!(i))).collect();
+        let line = tags_line(Value::Object(twenty)).unwrap();
+        assert!(line.starts_with("tags: k00=0, k01=1"));
+        assert!(line.ends_with("k19=19"));
+        assert!(!line.contains("more"));
+
+        let twenty_one: Vec<Value> = (0..21)
+            .rev()
+            .map(|i| json!([format!("k{i:02}"), i]))
+            .collect();
+        let line = tags_line(Value::Array(twenty_one)).unwrap();
+        assert!(line.starts_with("tags: k00=0, "));
+        assert!(line.ends_with("k19=19 (+1 more)"));
+        assert!(!line.contains("k20"));
+
+        assert!(tags_line(json!({})).is_none());
+        assert!(tags_line(json!([])).is_none());
+        assert!(tags_line(json!("not-tags")).is_none());
+        assert_eq!(
+            tags_line(json!({"flag": true, "none": null})).unwrap(),
+            "tags: flag=true, none="
+        );
+    }
+
+    #[test]
+    fn issue_context_md_request_and_contexts_edge_cases() {
+        let md = issue_ctx_md(&json!({
+            "issue": {"id": "i", "title": "t"},
+            "event": {
+                "request": {"method": "GET", "url": ""},
+                "contexts": {"trace": {"trace_id": "x"}, "blob": {"deep": {"x": 1}}}
+            }
+        }));
+        assert!(!md.contains("request:"));
+        assert!(!md.contains("contexts:"));
+        assert_eq!(md.lines().count(), 2);
+
+        let md = issue_ctx_md(&json!({
+            "issue": {"id": "i", "title": "t"},
+            "event": {"contexts": {"device": {"model": "x1", "arch": "arm64", "type": "device"}, "gpu": {"version": "2"}}}
+        }));
+        assert!(md.contains("contexts: device(arch=arm64 model=x1), gpu(version=2)"));
+    }
+
+    #[test]
+    fn issue_context_md_performance_issue_with_null_event() {
+        let md = issue_ctx_md(&json!({
+            "issue": {"id": "perf_1", "title": "N+1 Query", "category": "performance", "status": "unresolved", "count": 2, "culprit": "Orders#index", "project_id": 3},
+            "event": null,
+            "trace_id": "abcd",
+            "linked_trace": {"trace_id": "abcd", "transaction": "Orders#index"},
+            "next_commands": ["oxi trace abcd", 5]
+        }));
+        let expected = "## Issue `perf_1` — N+1 Query\n\
+category=performance status=unresolved count=2 culprit=Orders#index\n\
+project=3 trace=`abcd`\n\
+\n\
+### Linked Trace\n\
+- `abcd` **Orders#index** (0.00ms, spans=0, n+1=false)\n\
+\n\
+### Next Commands\n\
+- `oxi trace abcd`";
+        assert_eq!(md, expected);
+    }
+
+    #[test]
+    fn issue_context_md_respects_max_bytes() {
+        let value = json!({
+            "issue": base_issue(),
+            "event": {"environment": "production", "release": "app@1.0.0", "tags": {"region": "us-east-1"}},
+            "next_commands": ["oxi issue resolve iss_1"]
+        });
+        let md = render_output(
+            &value,
+            RenderView::IssueContext,
+            OutputFormat::Md,
+            Some(120),
+            false,
+        )
+        .unwrap();
+        assert!(md.contains("(truncated at "));
+        assert!(md.starts_with("## Issue `iss_1`"));
+        let full = render_output(
+            &value,
+            RenderView::IssueContext,
+            OutputFormat::Md,
+            Some(120),
+            true,
+        )
+        .unwrap();
+        assert!(full.contains("tags: region=us-east-1"));
+        assert!(full.contains("### Next Commands"));
+    }
+
+    #[test]
+    fn issue_context_md_from_real_store_renders_event_fields() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = oxi_catalog::Store::open(tmp.path()).unwrap();
+        store
+            .ingest(vec![json!({
+                "event_id": "0123456789abcdef0123456789abcdef",
+                "level": "error",
+                "platform": "ruby",
+                "environment": "production",
+                "release": "app@1.0.0",
+                "server_name": "app-node-1",
+                "logentry": {"formatted": "Payment gateway timeout for order 4821"},
+                "tags": {"region": "us-east-1", "feature": "checkout"},
+                "request": {"method": "POST", "url": "https://web-api.example.com/orders/4821/pay"},
+                "contexts": {"runtime": {"name": "ruby", "version": "3.3.4"}}
+            })])
+            .unwrap();
+        let issues = store
+            .issues_filtered(&oxi_catalog::IssueListQuery {
+                project_id: Some(1),
+                status: None,
+                category: None,
+                limit: 10,
+                offset: 0,
+            })
+            .unwrap();
+        let id = issues["items"][0]["id"].as_str().unwrap().to_owned();
+        let ctx = store.issue_context(&id).unwrap().unwrap();
+        assert!(ctx["in_app_frames"].as_array().unwrap().is_empty());
+        assert!(ctx["correlated_logs"].as_array().unwrap().is_empty());
+        let md = issue_ctx_md(&ctx);
+        assert!(md.contains("project=1 level=error platform=ruby env=production release=app@1.0.0 server=app-node-1 event=`0123456789abcdef0123456789abcdef`"), "{md}");
+        assert!(
+            md.contains("tags: feature=checkout, region=us-east-1"),
+            "{md}"
+        );
+        assert!(
+            md.contains("request: POST https://web-api.example.com/orders/4821/pay"),
+            "{md}"
+        );
+        assert!(md.contains("contexts: runtime=ruby 3.3.4"), "{md}");
+        assert!(
+            md.contains(&format!("### Next Commands\n- `oxi issue resolve {id}`")),
+            "{md}"
+        );
     }
 }
