@@ -4,6 +4,16 @@ All notable changes to Oxiscope are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and releases adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.2] - 2026-12-12
+
+### Fixed
+
+- **Pre-reserved Master–Detail Split Workspace on Endpoints (`#31`)**: Replaced the single-scroll stacked Endpoints layout on `>= 1080px` viewports with a pre-reserved flush split workspace (left `EndpointsRail` with pinned sort/filter controls + right `WindowOverviewPanel` default, pinned `EndpointDetailStudio` section sub-tabs, and in-pane `TraceStudio` drill-down with `← Back to <endpoint>`) so clicking any endpoint or exemplar trace on long lists (`36+` endpoints) opens immediately inside the viewport without scrolling or column shifts, with a responsive sticky-header Drill-Down fallback on `< 1080px` screens and matching split layout in the embedded fallback `ui.html`.
+
+### Changed
+
+- **Daily-operations 2-row UI header**: Removed static framework/license badges from the top bar in favor of operational triage controls: live ingest/worker pipeline health indicator, `Project` and auto-discovered `Environment` switchers, clickable latest `Release` pill (backed by Detected Deploys traffic on the `Releases` tab), Quick Trace/Event ID jump input, segmented time-window selector, `Live` auto-refresh interval toggle, last-synced timestamp, live per-tab counts, and one-click unresolved `Errors` / `Perf` triage chips.
+
 ## [0.5.1] - 2026-12-07
 
 ### Added
