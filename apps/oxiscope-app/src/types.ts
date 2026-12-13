@@ -321,3 +321,28 @@ export interface MonitorItem {
   ok_count: number;
   error_count: number;
 }
+
+export interface QueueHealth {
+  worker_alive: boolean;
+  apm_alive: boolean;
+  pending_events: number;
+  pending_bytes?: number;
+  indexed_events?: number;
+  indexing_errors_since_start: number;
+}
+
+export interface DeployItem {
+  release: string;
+  environment: string;
+  deployed_at_ms: number;
+  first_seen_ms: number;
+  last_seen_ms: number;
+  tx_count: number;
+  error_count: number;
+  error_rate: number;
+  total_sessions: number;
+  crash_free_rate: number | null;
+  git_sha?: string | null;
+  description?: string | null;
+  source?: string;
+}

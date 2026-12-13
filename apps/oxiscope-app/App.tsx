@@ -1,5 +1,6 @@
 import {
   batch,
+  computed,
   mount,
   platform,
   Scroll,
@@ -8,8 +9,10 @@ import {
   Text,
   UrlScheme,
   View,
+  windowSize,
 } from "nsh";
-import { Dialog, Input } from "nsh/base";
+import type { JSX, ScrollRef } from "nsh";
+import { Button, Dialog, Input, ResizablePanel, ResizablePanelGroup } from "nsh/base";
 import { Window } from "nsh/desktop";
 import {
   apiRequest,
@@ -21,9 +24,17 @@ import {
   STORAGE_TOKEN_KEY,
   STORAGE_URL_KEY,
 } from "./src/api";
-import { EndpointDetailStudio, EndpointsTable } from "./src/EndpointStudio";
+import {
+  type DetailSectionTab,
+  EndpointDetailStudio,
+  EndpointsRail,
+  type EndpointSortKey,
+  EndpointsTable,
+  WindowOverviewPanel,
+} from "./src/EndpointStudio";
 import { TraceStudio } from "./src/TraceStudio";
 import type {
+  DeployItem,
   EndpointDetail,
   EndpointItem,
   IssueItem,
@@ -31,6 +42,7 @@ import type {
   LogPatternItem,
   MonitorItem,
   Project,
+  QueueHealth,
   ReleaseItem,
   SqlQueryItem,
   TraceDetail,
@@ -39,6 +51,64 @@ import type {
 import { ActionBtn, Badge, Card, isInAppFrameLine, PALETTE } from "./src/ui";
 
 type MainTab = "endpoints" | "n1" | "issues" | "logs" | "releases" | "monitors";
+
+function SegTrack(props: { children: JSX.Element }) {
+  return (
+    <View
+      style={{
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 2,
+        padding: 2,
+        borderRadius: 7,
+        backgroundColor: PALETTE.bg,
+        borderColor: PALETTE.border,
+        borderWidth: 1,
+      }}
+    >
+      {props.children}
+    </View>
+  );
+}
+
+function SegBtn(props: {
+  label: string;
+  active?: boolean;
+  onPress: () => void;
+  testID?: string;
+}) {
+  return (
+    <Button
+      testID={props.testID}
+      selected={Boolean(props.active)}
+      onPress={props.onPress}
+      class="cursor-pointer"
+      hoverStyle={{ borderColor: PALETTE.accent }}
+      style={{
+        backgroundColor: props.active ? "rgba(91,140,255,0.22)" : "transparent",
+        borderColor: props.active ? PALETTE.accent : "transparent",
+        borderWidth: 1,
+        borderRadius: 5,
+        paddingHorizontal: 8,
+        paddingVertical: 3,
+      }}
+    >
+      <Text
+        style={{
+          color: props.active ? "#ffffff" : PALETTE.muted,
+          fontSize: 11,
+          fontWeight: props.active ? "700" : "500",
+        }}
+      >
+        {props.label}
+      </Text>
+    </Button>
+  );
+}
+
+function HeaderDivider() {
+  return <View style={{ width: 1, height: 16, backgroundColor: PALETTE.border }} />;
+}
 
 function App() {
   const proxyCfg = readHostProxyConfig();
@@ -60,12 +130,43 @@ function App() {
   const infoMsg = signal("");
 
   const endpoints = signal<EndpointItem[]>([]);
+  const endpointFilter = signal("");
+  const endpointSort = signal<EndpointSortKey>("impact");
+  const selectedTx = signal<string | null>(null);
+  const detailLoading = signal(false);
   const endpointDetail = signal<EndpointDetail | null>(null);
+  const detailSectionTab = signal<DetailSectionTab>("overview");
   const aggRange = signal<"full" | "fastest" | "slowest">("full");
   const aggNodeId = signal<number | null>(null);
   const aggPinnedUntil = signal<number | null>(null);
   const traceNodeDetail = signal<TraceNodeDetail | null>(null);
   const traceDetail = signal<TraceDetail | null>(null);
+
+  let detailScrollRef: ScrollRef | null = null;
+  function resetDetailScroll() {
+    queueMicrotask(() => {
+      try {
+        detailScrollRef?.scrollTo({ y: 0, animated: false });
+      } catch {
+        // Ignore if scroll container was unmounted cleanly.
+      }
+    });
+  }
+
+  const hasDetailOpen = computed(
+    () => selectedTx() !== null || endpointDetail() !== null || traceDetail() !== null || detailLoading(),
+  );
+  const isWideViewport = computed(() => (windowSize()?.width ?? 1280) >= 1080);
+
+  function closeAllDetail() {
+    batch(() => {
+      selectedTx.set(null);
+      detailLoading.set(false);
+      endpointDetail.set(null);
+      traceNodeDetail.set(null);
+      traceDetail.set(null);
+    });
+  }
   const n1Items = signal<SqlQueryItem[]>([]);
   const issues = signal<IssueItem[]>([]);
   const issueCategory = signal("");
@@ -77,6 +178,96 @@ function App() {
   const logPatterns = signal<LogPatternItem[]>([]);
   const releases = signal<ReleaseItem[]>([]);
   const monitors = signal<MonitorItem[]>([]);
+
+  const queueHealth = signal<QueueHealth | null>(null);
+  const deploys = signal<DeployItem[]>([]);
+  const unresolvedCounts = signal<{ errors: number; perf: number; total: number }>({
+    errors: 0,
+    perf: 0,
+    total: 0,
+  });
+  const n1Count = signal(0);
+  const monitorCounts = signal<{ total: number; failing: number }>({ total: 0, failing: 0 });
+  const lastSyncedAt = signal<number | null>(null);
+  const autoRefreshSec = signal<0 | 15 | 30 | 60>(0);
+  const quickJumpQuery = signal("");
+  let autoRefreshTimer: ReturnType<typeof setInterval> | null = null;
+
+  const knownEnvs = computed(() => {
+    const seen = new Set<string>();
+    for (const d of deploys()) {
+      if (d.environment) seen.add(d.environment);
+    }
+    for (const r of releases()) {
+      if (r.environment) seen.add(r.environment);
+    }
+    if (envFilter().trim()) seen.add(envFilter().trim());
+    return [...seen].sort((a, b) => {
+      if (a === "production") return -1;
+      if (b === "production") return 1;
+      return a.localeCompare(b);
+    });
+  });
+
+  const latestDeploy = computed(() => {
+    const env = envFilter().trim();
+    const list = deploys()
+      .filter((d) => !env || d.environment === env)
+      .slice()
+      .sort((a, b) => (b.last_seen_ms || b.deployed_at_ms) - (a.last_seen_ms || a.deployed_at_ms));
+    return list[0] ?? null;
+  });
+
+  const pipelineStatus = computed<"ok" | "warn" | "err" | "muted">(() => {
+    if (statusMsg()) return "err";
+    const q = queueHealth();
+    if (q !== null) {
+      if (!q.worker_alive || !q.apm_alive) return "err";
+      if (q.indexing_errors_since_start > 0 || q.pending_events > 50) return "warn";
+    }
+    if (lastSyncedAt() !== null) return "ok";
+    return "muted";
+  });
+
+  function shortServerHost(): string {
+    return serverUrl().replace(/^https?:\/\//i, "").replace(/\/+$/, "") || "disconnected";
+  }
+
+  function formatSyncTime(ts: number | null): string {
+    if (!ts) return "Refresh";
+    const d = new Date(ts);
+    const hh = String(d.getHours()).padStart(2, "0");
+    const mm = String(d.getMinutes()).padStart(2, "0");
+    const ss = String(d.getSeconds()).padStart(2, "0");
+    return `${hh}:${mm}:${ss}`;
+  }
+
+  function cycleAutoRefresh() {
+    const order: Array<0 | 15 | 30 | 60> = [0, 15, 30, 60];
+    const next = order[(order.indexOf(autoRefreshSec()) + 1) % order.length];
+    autoRefreshSec.set(next);
+    if (autoRefreshTimer !== null) {
+      clearInterval(autoRefreshTimer);
+      autoRefreshTimer = null;
+    }
+    if (next > 0) {
+      autoRefreshTimer = setInterval(() => {
+        if (!loading() && !authOpen()) {
+          loadTabData({ autoWiden: false, refreshOpenDetail: true });
+        }
+      }, next * 1000);
+    }
+  }
+
+  async function handleQuickTraceJump(raw: string) {
+    const clean = raw.trim().replace(/^(trace|event)=/i, "").trim();
+    if (!clean) return;
+    currentTab.set("endpoints");
+    await openTraceDetail(clean);
+    if (traceDetail() !== null) {
+      quickJumpQuery.set("");
+    }
+  }
 
   function timeRange(mins = windowMins()) {
     const until = Date.now();
@@ -111,7 +302,11 @@ function App() {
     }
   }
 
-  async function loadTabData(opts?: { autoWiden?: boolean; preferNonEmptyProject?: boolean }) {
+  async function loadTabData(opts?: {
+    autoWiden?: boolean;
+    preferNonEmptyProject?: boolean;
+    refreshOpenDetail?: boolean;
+  }) {
     if (!proxyCfg.proxyAuth && !apiToken().trim()) {
       authOpen.set(true);
       return;
@@ -184,11 +379,20 @@ function App() {
           }
         }
         endpoints.set(items);
+        if (selectedTx() !== null) {
+          if (!items.some((e) => e.transaction === selectedTx())) {
+            closeAllDetail();
+          } else if (opts?.refreshOpenDetail) {
+            await openEndpointDetail(selectedTx()!);
+          }
+        }
       } else if (tab === "n1") {
         const res = await callApi<{ items: SqlQueryItem[] }>(
           `/api/v1/apm/n-plus-one?project_id=${projectId()}&since_ms=${since}&until_ms=${until}&limit=50${envQs}`,
         );
-        n1Items.set(res.items ?? []);
+        const rows = res.items ?? [];
+        n1Items.set(rows);
+        n1Count.set(rows.length);
       } else if (tab === "issues") {
         const catQs = issueCategory() ? `&category=${encodeURIComponent(issueCategory())}` : "";
         const stQs = issueStatus() ? `&status=${encodeURIComponent(issueStatus())}` : "";
@@ -224,8 +428,55 @@ function App() {
         const res = await callApi<{ items: MonitorItem[] }>(
           `/api/v1/monitors?project_id=${projectId()}&limit=50${envQs}`,
         );
-        monitors.set(res.items ?? []);
+        const rows = res.items ?? [];
+        monitors.set(rows);
+        monitorCounts.set({
+          total: rows.length,
+          failing: rows.filter((m) => m.last_status !== "ok" && m.last_status !== "in_progress").length,
+        });
       }
+
+      const settledRange = timeRange();
+      const pid = projectId();
+      await Promise.allSettled([
+        callApi<QueueHealth>("/api/v1/queue").then((q) => queueHealth.set(q)),
+        callApi<{ items: DeployItem[] }>(
+          `/api/v1/deploys?project_id=${pid}&since_ms=${settledRange.until - 30 * 86400_000}&until_ms=${settledRange.until}&limit=25`,
+        ).then((r) => deploys.set(r.items ?? [])),
+        callApi<{ items: IssueItem[] }>(
+          `/api/v1/issues?project_id=${pid}&status=unresolved&limit=100`,
+        ).then((r) => {
+          const list = r.items ?? [];
+          let errors = 0;
+          let perf = 0;
+          for (const it of list) {
+            if (it.category === "error") errors += 1;
+            else if (it.category === "performance") perf += 1;
+          }
+          unresolvedCounts.set({ errors, perf, total: list.length });
+        }),
+        ...(tab !== "n1"
+          ? [
+              callApi<{ items: SqlQueryItem[] }>(
+                `/api/v1/apm/n-plus-one?project_id=${pid}&since_ms=${settledRange.since}&until_ms=${settledRange.until}&limit=50${envQs}`,
+              ).then((r) => n1Count.set((r.items ?? []).length)),
+            ]
+          : []),
+        ...(tab !== "monitors"
+          ? [
+              callApi<{ items: MonitorItem[] }>(
+                `/api/v1/monitors?project_id=${pid}&limit=50${envQs}`,
+              ).then((r) => {
+                const list = r.items ?? [];
+                monitorCounts.set({
+                  total: list.length,
+                  failing: list.filter((m) => m.last_status !== "ok" && m.last_status !== "in_progress").length,
+                });
+              }),
+            ]
+          : []),
+      ]);
+      lastSyncedAt.set(Date.now());
     } catch (err) {
       statusMsg.set(String(err));
     } finally {
@@ -237,6 +488,18 @@ function App() {
     txName: string,
     opts?: { range?: "full" | "fastest" | "slowest"; nodeId?: number | null; pinnedUntil?: number | null },
   ) {
+    const isNewTx = selectedTx() !== txName && opts?.nodeId === undefined && opts?.pinnedUntil === undefined;
+    batch(() => {
+      selectedTx.set(txName);
+      detailLoading.set(true);
+      if (isNewTx) {
+        traceDetail.set(null);
+        traceNodeDetail.set(null);
+      }
+    });
+    if (isNewTx) {
+      resetDetailScroll();
+    }
     const range = opts?.range ?? "full";
     const nodeId = opts?.nodeId ?? null;
     try {
@@ -249,14 +512,17 @@ function App() {
       const detail = await callApi<EndpointDetail>(
         `/api/v1/apm/endpoints/detail?project_id=${projectId()}&transaction=${encodeURIComponent(txName)}&since_ms=${since}&until_ms=${effectiveUntil}${envQs}${rangeQs}${nodeQs}`,
       );
+      if (selectedTx() !== txName) return;
       batch(() => {
         aggRange.set(range);
         aggNodeId.set(nodeId);
         aggPinnedUntil.set(detail.aggregate_trace?.pinned_until_ms ?? effectiveUntil);
         traceNodeDetail.set(null);
         endpointDetail.set(detail);
+        detailLoading.set(false);
       });
     } catch (err) {
+      detailLoading.set(false);
       statusMsg.set(String(err));
     }
   }
@@ -284,6 +550,7 @@ function App() {
         `/api/v1/apm/traces/${encodeURIComponent(eventOrTraceId)}`,
       );
       traceDetail.set(tr);
+      resetDetailScroll();
     } catch (err) {
       statusMsg.set(String(err));
     }
@@ -395,89 +662,346 @@ function App() {
     ["job", "Jobs"],
   ];
 
-  const targetBadge = platform.os === "web" ? "NSH Web" : `NSH Desktop (${platform.os})`;
+  function renderActiveDetailContent() {
+    return (
+      <View style={{ gap: 14 }}>
+        <If
+          when={traceDetail() !== null}
+          else={
+            <EndpointDetailStudio
+              detail={endpointDetail}
+              loading={detailLoading}
+              selectedTx={selectedTx}
+              latencyRange={aggRange}
+              expandedNodeId={aggNodeId}
+              selectedTraceNode={traceNodeDetail}
+              sectionTab={detailSectionTab}
+              onChangeSectionTab={(t) => {
+                detailSectionTab.set(t);
+                resetDetailScroll();
+              }}
+              onChangeAggregateSlice={(range, nodeId) => {
+                const tx = endpointDetail()?.transaction;
+                if (tx) {
+                  openEndpointDetail(tx, {
+                    range,
+                    nodeId,
+                    pinnedUntil: aggPinnedUntil(),
+                  });
+                }
+              }}
+              onInspectTraceNode={(nodeId) => openTraceNodeDetail(nodeId)}
+              onClose={closeAllDetail}
+              onSelectTrace={(ev) => openTraceDetail(ev)}
+            />
+          }
+        >
+          <TraceStudio
+            trace={traceDetail}
+            backLabel={() =>
+              endpointDetail()?.transaction ? `← Back to ${endpointDetail()!.transaction}` : "← Back"
+            }
+            onBackToEndpoint={
+              endpointDetail() !== null
+                ? () => {
+                    traceDetail.set(null);
+                    resetDetailScroll();
+                  }
+                : undefined
+            }
+            onClose={() => {
+              traceDetail.set(null);
+              resetDetailScroll();
+            }}
+          />
+        </If>
+      </View>
+    );
+  }
+
+  function tabLabel(tab: MainTab, base: string): string {
+    switch (tab) {
+      case "endpoints":
+        return endpoints().length > 0 ? `${base} (${endpoints().length})` : base;
+      case "n1":
+        return n1Count() > 0 ? `${base} (${n1Count()})` : base;
+      case "issues":
+        return unresolvedCounts().total > 0 ? `${base} (${unresolvedCounts().total})` : base;
+      case "releases": {
+        const n = Math.max(releases().length, deploys().length);
+        return n > 0 ? `${base} (${n})` : base;
+      }
+      case "monitors": {
+        const mc = monitorCounts();
+        if (mc.failing > 0) return `${base} (${mc.failing}!)`;
+        return mc.total > 0 ? `${base} (${mc.total})` : base;
+      }
+      default:
+        return base;
+    }
+  }
+
+  const pipelineDotColor = () => {
+    switch (pipelineStatus()) {
+      case "ok":
+        return PALETTE.ok;
+      case "warn":
+        return PALETTE.warn;
+      case "err":
+        return PALETTE.danger;
+      default:
+        return PALETTE.muted;
+    }
+  };
 
   return (
     <View style={{ flex: 1, backgroundColor: PALETTE.bg }}>
       <View
+        testID="app-header"
         style={{
           backgroundColor: PALETTE.surface,
           borderBottomColor: PALETTE.border,
           borderBottomWidth: 1,
-          paddingHorizontal: 18,
-          paddingVertical: 12,
-          gap: 10,
+          paddingHorizontal: 16,
+          paddingVertical: 10,
+          gap: 8,
         }}
       >
-        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 10 }}>
+        {/* Row 1: Operational Scope (Left) + Trace Jump / Time Window / Sync / Host (Right) */}
+        <View
+          testID="header-row-1"
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "space-between",
+            flexWrap: "wrap",
+            gap: 10,
+          }}
+        >
           <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-            <Text style={{ color: PALETTE.text, fontSize: 17, fontWeight: "700" }}>Oxiscope Studio</Text>
-            <Badge label="Apache-2.0" tone="accent" />
-            <Badge label={targetBadge} tone="ok" />
-            <Badge label="Skylight + OTel + Sentry" tone="muted" />
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 7 }}>
+              <View
+                testID="pipeline-status-dot"
+                style={{
+                  width: 8,
+                  height: 8,
+                  borderRadius: 999,
+                  backgroundColor: pipelineDotColor(),
+                }}
+              />
+              <Text style={{ color: PALETTE.text, fontSize: 16, fontWeight: "700" }}>Oxiscope</Text>
+            </View>
+
+            <If when={projects().length > 0}>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                <HeaderDivider />
+                <Text style={{ color: PALETTE.muted, fontSize: 11 }}>Project</Text>
+                <SegTrack>
+                  <Each of={projects()} key={(p) => p.id}>
+                    {(p) => (
+                      <SegBtn
+                        testID={`project-btn-${p().id}`}
+                        label={projects().length === 1 ? p().slug : `${p().id}:${p().slug}`}
+                        active={projectId() === p().id}
+                        onPress={() => {
+                          projectId.set(p().id);
+                          closeAllDetail();
+                          infoMsg.set("");
+                          loadTabData({ autoWiden: true });
+                        }}
+                      />
+                    )}
+                  </Each>
+                </SegTrack>
+              </View>
+            </If>
+
+            <If when={knownEnvs().length > 0}>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                <HeaderDivider />
+                <Text style={{ color: PALETTE.muted, fontSize: 11 }}>Env</Text>
+                <SegTrack>
+                  <SegBtn
+                    testID="env-btn-all"
+                    label="All"
+                    active={envFilter().trim() === ""}
+                    onPress={() => {
+                      envFilter.set("");
+                      loadTabData({ autoWiden: false, refreshOpenDetail: true });
+                    }}
+                  />
+                  <Each of={knownEnvs()} key={(e) => e}>
+                    {(e) => (
+                      <SegBtn
+                        testID={`env-btn-${e()}`}
+                        label={e()}
+                        active={envFilter().trim() === e()}
+                        onPress={() => {
+                          envFilter.set(e());
+                          loadTabData({ autoWiden: false, refreshOpenDetail: true });
+                        }}
+                      />
+                    )}
+                  </Each>
+                </SegTrack>
+              </View>
+            </If>
+
+            <If when={latestDeploy() !== null}>
+              <Button
+                testID="header-release-chip"
+                onPress={() => {
+                  currentTab.set("releases");
+                  loadTabData();
+                }}
+                class="cursor-pointer"
+                hoverStyle={{ borderColor: PALETTE.accent }}
+                style={{
+                  backgroundColor: PALETTE.surface2,
+                  borderColor: PALETTE.border,
+                  borderWidth: 1,
+                  borderRadius: 999,
+                  paddingHorizontal: 9,
+                  paddingVertical: 3,
+                }}
+              >
+                <Text style={{ color: PALETTE.text, fontSize: 11, fontWeight: "600" }}>
+                  {`Release · ${latestDeploy()!.release}`}
+                </Text>
+              </Button>
+            </If>
+
+            <If when={queueHealth() !== null && (!queueHealth()!.worker_alive || !queueHealth()!.apm_alive)}>
+              <Badge label="Worker Degraded" tone="err" />
+            </If>
+            <If
+              when={
+                queueHealth() !== null &&
+                queueHealth()!.worker_alive &&
+                queueHealth()!.apm_alive &&
+                (queueHealth()!.indexing_errors_since_start > 0 || queueHealth()!.pending_events > 50)
+              }
+            >
+              <Badge label={`Queue Backlog (${queueHealth()!.pending_events})`} tone="warn" />
+            </If>
           </View>
 
           <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-            <Each of={windowChoices} key={(w) => w[0]}>
-              {(w) => (
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+              <Input
+                testID="header-trace-jump-input"
+                value={quickJumpQuery()}
+                onChange={({ value }) => quickJumpQuery.set(value)}
+                onSubmit={() => handleQuickTraceJump(quickJumpQuery())}
+                placeholder="Jump to trace / event ID..."
+                style={{
+                  width: 170,
+                  fontSize: 11,
+                  paddingHorizontal: 8,
+                  paddingVertical: 4,
+                  borderRadius: 6,
+                  borderWidth: 1,
+                  borderColor: PALETTE.border,
+                  backgroundColor: PALETTE.bg,
+                  color: PALETTE.text,
+                }}
+              />
+              <If when={quickJumpQuery().trim().length > 0}>
                 <ActionBtn
-                  testID={`window-btn-${w()[0]}`}
-                  label={w()[1]}
+                  testID="header-trace-jump-btn"
+                  label="Go"
                   small
-                  active={windowMins() === w()[0]}
-                  onPress={() => {
-                    infoMsg.set("");
-                    windowMins.set(w()[0]);
-                    loadTabData({ autoWiden: false });
-                  }}
+                  primary
+                  onPress={() => handleQuickTraceJump(quickJumpQuery())}
                 />
-              )}
-            </Each>
-            <Each of={opChoices} key={(o) => o[0]}>
-              {(o) => (
-                <ActionBtn
-                  label={o()[1]}
-                  small
-                  active={opClass() === o()[0]}
-                  onPress={() => {
-                    opClass.set(o()[0]);
-                    loadTabData();
-                  }}
-                />
-              )}
-            </Each>
+              </If>
+            </View>
+
+            <SegTrack>
+              <Each of={windowChoices} key={(w) => w[0]}>
+                {(w) => (
+                  <SegBtn
+                    testID={`window-btn-${w()[0]}`}
+                    label={w()[1]}
+                    active={windowMins() === w()[0]}
+                    onPress={() => {
+                      infoMsg.set("");
+                      windowMins.set(w()[0]);
+                      loadTabData({ autoWiden: false, refreshOpenDetail: true });
+                    }}
+                  />
+                )}
+              </Each>
+            </SegTrack>
+
             <ActionBtn
-              label={loading() ? "Loading..." : "Refresh"}
+              testID="auto-refresh-btn"
+              label={autoRefreshSec() > 0 ? `Live ${autoRefreshSec()}s` : "Live: Off"}
               small
-              primary
-              onPress={() => loadTabData({ autoWiden: false })}
-              testID="refresh-btn"
+              active={autoRefreshSec() > 0}
+              onPress={cycleAutoRefresh}
             />
+
+            <ActionBtn
+              testID="refresh-btn"
+              label={loading() ? "Syncing..." : `↻ ${formatSyncTime(lastSyncedAt())}`}
+              small
+              primary={loading()}
+              onPress={() => loadTabData({ autoWiden: false, refreshOpenDetail: true })}
+            />
+
             <If
               when={!proxyCfg.proxyAuth}
               else={<Badge label={proxyCfg.allowWrites ? "Host Auth" : "Host Auth · Read-Only"} tone="ok" />}
             >
-              <ActionBtn
-                label="Connect"
-                small
+              <Button
+                testID="connect-btn"
                 onPress={() => {
                   draftUrl.set(serverUrl());
                   draftToken.set(apiToken());
                   authOpen.set(true);
                 }}
-                testID="connect-btn"
-              />
+                class="cursor-pointer"
+                hoverStyle={{ borderColor: PALETTE.accent }}
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 6,
+                  backgroundColor: PALETTE.surface2,
+                  borderColor: PALETTE.border,
+                  borderWidth: 1,
+                  borderRadius: 6,
+                  paddingHorizontal: 9,
+                  paddingVertical: 4,
+                }}
+              >
+                <View style={{ width: 6, height: 6, borderRadius: 999, backgroundColor: pipelineDotColor() }} />
+                <Text style={{ color: PALETTE.text, fontSize: 11, fontWeight: "600" }}>{shortServerHost()}</Text>
+              </Button>
             </If>
           </View>
         </View>
 
-        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
-          <View style={{ flexDirection: "row", gap: 6, flexWrap: "wrap" }}>
+        {/* Row 2: Primary Navigation with Live Counts (Left) + Actionable Triage & Traffic Filter (Right) */}
+        <View
+          testID="header-row-2"
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "space-between",
+            flexWrap: "wrap",
+            gap: 8,
+            paddingTop: 6,
+            borderTopColor: PALETTE.border,
+            borderTopWidth: 1,
+          }}
+        >
+          <View style={{ flexDirection: "row", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
             <Each of={navTabs} key={(t) => t[0]}>
               {(t) => (
                 <ActionBtn
                   testID={`nav-${t()[0]}`}
-                  label={t()[1]}
+                  label={tabLabel(t()[0], t()[1])}
                   small
                   active={currentTab() === t()[0]}
                   onPress={() => {
@@ -489,28 +1013,87 @@ function App() {
             </Each>
           </View>
 
-          <If when={projects().length > 0}>
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-              <Text style={{ color: PALETTE.muted, fontSize: 11 }}>Project:</Text>
-              <Each of={projects()} key={(p) => p.id}>
-                {(p) => (
-                  <ActionBtn
-                    testID={`project-btn-${p().id}`}
-                    label={`${p().id}:${p().slug}`}
-                    small
-                    active={projectId() === p().id}
-                    onPress={() => {
-                      projectId.set(p().id);
-                      endpointDetail.set(null);
-                      traceDetail.set(null);
-                      infoMsg.set("");
-                      loadTabData({ autoWiden: true });
-                    }}
-                  />
-                )}
-              </Each>
-            </View>
-          </If>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+            <If when={unresolvedCounts().errors > 0}>
+              <Button
+                testID="header-chip-errors"
+                onPress={() => {
+                  batch(() => {
+                    issueCategory.set("error");
+                    issueStatus.set("unresolved");
+                    currentTab.set("issues");
+                  });
+                  loadTabData();
+                }}
+                class="cursor-pointer"
+                hoverStyle={{ borderColor: PALETTE.danger }}
+                style={{
+                  backgroundColor: "rgba(255,92,119,0.16)",
+                  borderColor: PALETTE.danger,
+                  borderWidth: 1,
+                  borderRadius: 999,
+                  paddingHorizontal: 9,
+                  paddingVertical: 3,
+                }}
+              >
+                <Text style={{ color: PALETTE.danger, fontSize: 11, fontWeight: "700" }}>
+                  {`${unresolvedCounts().errors} Errors`}
+                </Text>
+              </Button>
+            </If>
+
+            <If when={unresolvedCounts().perf > 0}>
+              <Button
+                testID="header-chip-perf"
+                onPress={() => {
+                  batch(() => {
+                    issueCategory.set("performance");
+                    issueStatus.set("unresolved");
+                    currentTab.set("issues");
+                  });
+                  loadTabData();
+                }}
+                class="cursor-pointer"
+                hoverStyle={{ borderColor: PALETTE.warn }}
+                style={{
+                  backgroundColor: "rgba(255,176,32,0.16)",
+                  borderColor: PALETTE.warn,
+                  borderWidth: 1,
+                  borderRadius: 999,
+                  paddingHorizontal: 9,
+                  paddingVertical: 3,
+                }}
+              >
+                <Text style={{ color: PALETTE.warn, fontSize: 11, fontWeight: "700" }}>
+                  {`${unresolvedCounts().perf} Perf`}
+                </Text>
+              </Button>
+            </If>
+
+            <If when={currentTab() === "endpoints"}>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                <If when={unresolvedCounts().errors > 0 || unresolvedCounts().perf > 0}>
+                  <HeaderDivider />
+                </If>
+                <Text style={{ color: PALETTE.muted, fontSize: 11 }}>Traffic</Text>
+                <SegTrack>
+                  <Each of={opChoices} key={(o) => o[0]}>
+                    {(o) => (
+                      <SegBtn
+                        testID={`op-btn-${o()[0]}`}
+                        label={o()[1]}
+                        active={opClass() === o()[0]}
+                        onPress={() => {
+                          opClass.set(o()[0]);
+                          loadTabData();
+                        }}
+                      />
+                    )}
+                  </Each>
+                </SegTrack>
+              </View>
+            </If>
+          </View>
         </View>
 
         <If when={Boolean(infoMsg())}>
@@ -521,46 +1104,180 @@ function App() {
         </If>
       </View>
 
-      <Scroll style={{ flex: 1 }}>
-        <View style={{ padding: 18, gap: 16 }}>
-          <If when={currentTab() === "endpoints"}>
-            <View style={{ gap: 16 }}>
-              <EndpointsTable
-                items={endpoints}
-                projectLabel={activeProjectLabel}
-                windowLabel={activeWindowLabel}
-                onWidenWindow={() => {
-                  windowMins.set(43200);
-                  infoMsg.set("");
-                  loadTabData({ autoWiden: false });
-                }}
-                onSelectEndpoint={(tx) => openEndpointDetail(tx)}
-              />
-              <EndpointDetailStudio
-                detail={endpointDetail}
-                latencyRange={aggRange}
-                expandedNodeId={aggNodeId}
-                selectedTraceNode={traceNodeDetail}
-                onChangeAggregateSlice={(range, nodeId) => {
-                  const tx = endpointDetail()?.transaction;
-                  if (tx) {
-                    openEndpointDetail(tx, {
-                      range,
-                      nodeId,
-                      pinnedUntil: aggPinnedUntil(),
-                    });
-                  }
-                }}
-                onInspectTraceNode={(nodeId) => openTraceNodeDetail(nodeId)}
-                onClose={() => {
-                  endpointDetail.set(null);
-                  traceNodeDetail.set(null);
-                }}
-                onSelectTrace={(ev) => openTraceDetail(ev)}
-              />
-              <TraceStudio trace={traceDetail} onClose={() => traceDetail.set(null)} />
-            </View>
-          </If>
+      <View style={{ flex: 1 }}>
+        <If when={currentTab() === "endpoints"}>
+          <View style={{ flex: 1 }}>
+            {/* Pre-reserved flush Master-Detail Split (>=1080px) with Drill-Down fallback (<1080px) */}
+            <If
+              when={isWideViewport()}
+              else={
+                  <If
+                    when={hasDetailOpen()}
+                    else={
+                      <Scroll style={{ flex: 1 }}>
+                        <View style={{ padding: 18 }}>
+                          <EndpointsTable
+                            items={endpoints}
+                            projectLabel={activeProjectLabel}
+                            windowLabel={activeWindowLabel}
+                            selectedTx={selectedTx}
+                            denseTable={() => true}
+                            filterQuery={endpointFilter}
+                            onFilterChange={(q) => endpointFilter.set(q)}
+                            onWidenWindow={() => {
+                              windowMins.set(43200);
+                              infoMsg.set("");
+                              loadTabData({ autoWiden: false });
+                            }}
+                            onSelectEndpoint={(tx) => openEndpointDetail(tx)}
+                          />
+                        </View>
+                      </Scroll>
+                    }
+                  >
+                    <View style={{ flex: 1 }}>
+                      <View
+                        style={{
+                          flexDirection: "row",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          paddingHorizontal: 18,
+                          paddingVertical: 10,
+                          backgroundColor: PALETTE.surface2,
+                          borderBottomColor: PALETTE.border,
+                          borderBottomWidth: 1,
+                          gap: 8,
+                          flexWrap: "wrap",
+                        }}
+                      >
+                        <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                          <ActionBtn
+                            label={`← All Endpoints (${endpoints().length})`}
+                            small
+                            onPress={closeAllDetail}
+                            testID="split-narrow-back"
+                          />
+                          <Text style={{ color: PALETTE.text, fontSize: 13, fontWeight: "700" }}>
+                            {traceDetail() ? traceDetail()!.transaction : (selectedTx() ?? endpointDetail()?.transaction ?? "")}
+                          </Text>
+                        </View>
+                        <ActionBtn label="Close Detail" small onPress={closeAllDetail} />
+                      </View>
+                      <Scroll ref={(el) => { detailScrollRef = el; }} style={{ flex: 1 }}>
+                        <View style={{ padding: 18 }}>{renderActiveDetailContent()}</View>
+                      </Scroll>
+                    </View>
+                  </If>
+                }
+              >
+                <ResizablePanelGroup
+                  axis="horizontal"
+                  style={{ flex: 1 }}
+                  handleStyle={{ backgroundColor: PALETTE.border, width: 2 }}
+                  handleThumbStyle={{ backgroundColor: PALETTE.muted, width: 2, height: 28, borderRadius: 999 }}
+                >
+                  <ResizablePanel size={370} minSize={300} maxSize={540} fixed>
+                    <EndpointsRail
+                      items={endpoints}
+                      projectLabel={activeProjectLabel}
+                      windowLabel={activeWindowLabel}
+                      selectedTx={selectedTx}
+                      sortBy={endpointSort}
+                      onChangeSort={(s) => endpointSort.set(s)}
+                      filterQuery={endpointFilter}
+                      onFilterChange={(q) => endpointFilter.set(q)}
+                      onWidenWindow={() => {
+                        windowMins.set(43200);
+                        infoMsg.set("");
+                        loadTabData({ autoWiden: false });
+                      }}
+                      onSelectEndpoint={(tx) => openEndpointDetail(tx)}
+                    />
+                  </ResizablePanel>
+                  <ResizablePanel minSize={520}>
+                    <If
+                      when={hasDetailOpen()}
+                      else={
+                        <WindowOverviewPanel
+                          items={endpoints}
+                          projectLabel={activeProjectLabel}
+                          windowLabel={activeWindowLabel}
+                          onSelectEndpoint={(tx) => openEndpointDetail(tx)}
+                          onWidenWindow={() => {
+                            windowMins.set(43200);
+                            infoMsg.set("");
+                            loadTabData({ autoWiden: false });
+                          }}
+                        />
+                      }
+                    >
+                      <If
+                        when={traceDetail() !== null}
+                        else={
+                          <EndpointDetailStudio
+                            detail={endpointDetail}
+                            loading={detailLoading}
+                            selectedTx={selectedTx}
+                            pinned={() => true}
+                            closeLabel={() => "Overview"}
+                            scrollRef={(el) => { detailScrollRef = el; }}
+                            latencyRange={aggRange}
+                            expandedNodeId={aggNodeId}
+                            selectedTraceNode={traceNodeDetail}
+                            sectionTab={detailSectionTab}
+                            onChangeSectionTab={(t) => {
+                              detailSectionTab.set(t);
+                              resetDetailScroll();
+                            }}
+                            onChangeAggregateSlice={(range, nodeId) => {
+                              const tx = endpointDetail()?.transaction;
+                              if (tx) {
+                                openEndpointDetail(tx, {
+                                  range,
+                                  nodeId,
+                                  pinnedUntil: aggPinnedUntil(),
+                                });
+                              }
+                            }}
+                            onInspectTraceNode={(nodeId) => openTraceNodeDetail(nodeId)}
+                            onClose={closeAllDetail}
+                            onSelectTrace={(ev) => openTraceDetail(ev)}
+                          />
+                        }
+                      >
+                        <Scroll ref={(el) => { detailScrollRef = el; }} style={{ flex: 1 }}>
+                          <View style={{ padding: 18 }}>
+                            <TraceStudio
+                              trace={traceDetail}
+                              backLabel={() =>
+                                endpointDetail()?.transaction ? `← Back to ${endpointDetail()!.transaction}` : "← Back"
+                              }
+                              onBackToEndpoint={
+                                endpointDetail() !== null
+                                  ? () => {
+                                      traceDetail.set(null);
+                                      resetDetailScroll();
+                                    }
+                                  : undefined
+                              }
+                              onClose={() => {
+                                traceDetail.set(null);
+                                resetDetailScroll();
+                              }}
+                            />
+                          </View>
+                        </Scroll>
+                      </If>
+                    </If>
+                  </ResizablePanel>
+                </ResizablePanelGroup>
+              </If>
+          </View>
+        </If>
+
+        <If when={currentTab() !== "endpoints"}>
+          <Scroll style={{ flex: 1 }}>
+            <View style={{ padding: 18, gap: 16 }}>
 
           <If when={currentTab() === "n1"}>
             <Card>
@@ -739,25 +1456,77 @@ function App() {
           </If>
 
           <If when={currentTab() === "releases"}>
-            <Card>
-              <Text style={{ color: PALETTE.text, fontSize: 15, fontWeight: "700" }}>Release Health (Sessions)</Text>
-              <View style={{ gap: 6 }}>
-                <Each of={releases()} key={(r) => `${r.release}:${r.environment}`}>
-                  {(rAcc) => {
-                    const r = () => rAcc();
-                    return (
-                      <View style={{ padding: 10, borderRadius: 8, backgroundColor: PALETTE.surface2, flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
-                        <View>
-                          <Text style={{ color: PALETTE.text, fontSize: 13, fontWeight: "700" }}>{r().release}</Text>
-                          <Text style={{ color: PALETTE.muted, fontSize: 11 }}>{`${r().environment} · ${r().total_sessions} sessions (${r().crashed_sessions} crashed)`}</Text>
-                        </View>
-                        <Badge label={`${(r().crash_free_rate * 100).toFixed(2)}% crash-free`} tone={r().crash_free_rate >= 0.99 ? "ok" : "err"} />
-                      </View>
-                    );
-                  }}
-                </Each>
-              </View>
-            </Card>
+            <View style={{ gap: 14 }}>
+              <Card>
+                <Text style={{ color: PALETTE.text, fontSize: 15, fontWeight: "700" }}>
+                  Detected Deploys &amp; Release Traffic
+                </Text>
+                <If
+                  when={deploys().length > 0}
+                  else={<Text style={{ color: PALETTE.muted, fontSize: 12 }}>No deploy activity recorded in the last 30d.</Text>}
+                >
+                  <View style={{ gap: 6 }}>
+                    <Each of={deploys()} key={(d) => `${d.release}:${d.environment}`}>
+                      {(dAcc) => {
+                        const d = () => dAcc();
+                        const errPct = `${(d().error_rate * 100).toFixed(2)}%`;
+                        return (
+                          <View
+                            testID={`deploy-row-${d().release}`}
+                            style={{
+                              padding: 10,
+                              borderRadius: 8,
+                              backgroundColor: PALETTE.surface2,
+                              flexDirection: "row",
+                              justifyContent: "space-between",
+                              alignItems: "center",
+                              flexWrap: "wrap",
+                              gap: 8,
+                            }}
+                          >
+                            <View style={{ gap: 2 }}>
+                              <Text style={{ color: PALETTE.text, fontSize: 13, fontWeight: "700" }}>{d().release}</Text>
+                              <Text style={{ color: PALETTE.muted, fontSize: 11 }}>
+                                {`${d().environment} · ${d().tx_count} txs · ${d().error_count} errors`}
+                              </Text>
+                            </View>
+                            <Badge
+                              label={`${errPct} error rate`}
+                              tone={d().error_rate >= 0.05 ? "err" : d().error_rate > 0 ? "warn" : "ok"}
+                            />
+                          </View>
+                        );
+                      }}
+                    </Each>
+                  </View>
+                </If>
+              </Card>
+
+              <Card>
+                <Text style={{ color: PALETTE.text, fontSize: 15, fontWeight: "700" }}>Release Health (Sessions)</Text>
+                <If
+                  when={releases().length > 0}
+                  else={<Text style={{ color: PALETTE.muted, fontSize: 12 }}>No client session telemetry in this window.</Text>}
+                >
+                  <View style={{ gap: 6 }}>
+                    <Each of={releases()} key={(r) => `${r.release}:${r.environment}`}>
+                      {(rAcc) => {
+                        const r = () => rAcc();
+                        return (
+                          <View style={{ padding: 10, borderRadius: 8, backgroundColor: PALETTE.surface2, flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
+                            <View>
+                              <Text style={{ color: PALETTE.text, fontSize: 13, fontWeight: "700" }}>{r().release}</Text>
+                              <Text style={{ color: PALETTE.muted, fontSize: 11 }}>{`${r().environment} · ${r().total_sessions} sessions (${r().crashed_sessions} crashed)`}</Text>
+                            </View>
+                            <Badge label={`${(r().crash_free_rate * 100).toFixed(2)}% crash-free`} tone={r().crash_free_rate >= 0.99 ? "ok" : "err"} />
+                          </View>
+                        );
+                      }}
+                    </Each>
+                  </View>
+                </If>
+              </Card>
+            </View>
           </If>
 
           <If when={currentTab() === "monitors"}>
@@ -781,8 +1550,10 @@ function App() {
               </View>
             </Card>
           </If>
-        </View>
-      </Scroll>
+            </View>
+          </Scroll>
+        </If>
+      </View>
 
       <Dialog
         open={authOpen()}
@@ -856,7 +1627,7 @@ function App() {
 }
 
 mount(() => (
-  <Window id="main" title="Oxiscope Studio" defaultSize={{ width: 1280, height: 860 }}>
+  <Window id="main" title="Oxiscope" defaultSize={{ width: 1280, height: 860 }}>
     <App />
   </Window>
 ));

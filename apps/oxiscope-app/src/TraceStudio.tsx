@@ -7,6 +7,8 @@ import { ActionBtn, Badge, Card, isInAppFrameLine, opColor, PALETTE } from "./ui
 export function TraceStudio(props: {
   trace: () => TraceDetail | null;
   onClose: () => void;
+  onBackToEndpoint?: () => void;
+  backLabel?: () => string;
 }) {
   const subTab = signal<"sequence" | "flame" | "logs">("sequence");
   const selectedSeqIdx = signal<number>(0);
@@ -64,7 +66,18 @@ export function TraceStudio(props: {
                   <Badge label={`Profiled (${t().profile?.sample_count ?? 0} samples)`} tone="ok" />
                 </If>
               </View>
-              <ActionBtn label="Close Trace" small onPress={props.onClose} testID="close-trace-detail" />
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                <If when={Boolean(props.onBackToEndpoint)}>
+                  <ActionBtn
+                    label={props.backLabel?.() ?? "← Back to Endpoint"}
+                    small
+                    primary
+                    onPress={() => props.onBackToEndpoint?.()}
+                    testID="back-to-endpoint"
+                  />
+                </If>
+                <ActionBtn label="Close Trace" small onPress={props.onClose} testID="close-trace-detail" />
+              </View>
             </View>
 
             <View style={{ flexDirection: "row", gap: 8, flexWrap: "wrap" }}>

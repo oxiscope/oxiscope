@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Oxiscope — OTel + Sentry Observability</title>
+<title>Oxiscope — OTel + Sentry APM</title>
 <style>
   :root {
     --bg: #0f1117; --surface: #171a23; --surface2: #1f2430; --border: #2a3140;
@@ -37,6 +37,10 @@
   th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid var(--border); vertical-align: middle; }
   th { color: var(--muted); font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: .04em; }
   tr.click:hover { background: rgba(255,255,255,.03); cursor: pointer; }
+  tr.click.sel { background: rgba(91,140,255,.16); }
+  .ep-split { display: grid; grid-template-columns: 400px minmax(0, 1fr); gap: 16px; align-items: start; }
+  .ep-rail { max-height: calc(100vh - 165px); overflow-y: auto; position: sticky; top: 16px; margin-bottom: 0; }
+  @media (max-width: 1079px) { .ep-split { grid-template-columns: 1fr; } .ep-rail { max-height: none; position: static; } }
   .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
   .bar { display: flex; height: 10px; width: 140px; border-radius: 4px; overflow: hidden; background: var(--surface2); }
   .seg-db { background: var(--db); } .seg-view { background: var(--view); }
@@ -55,7 +59,7 @@
 </head>
 <body>
 <header>
-  <div class="brand">Oxiscope <span class="badge">Apache-2.0</span> <span class="badge">OTel + Sentry APM</span> <span id="uiModeBadge" class="badge n1">Embedded Fallback UI</span></div>
+  <div class="brand">Oxiscope <span id="uiModeBadge" class="badge n1">Embedded Fallback UI</span></div>
   <div class="controls">
     <select id="projectSel"></select>
     <select id="windowSel">
@@ -100,23 +104,31 @@
   </div>
 
   <section id="tab-endpoints">
-    <div class="card">
-      <div class="legend">
-        <span><i class="dot seg-db"></i>SQL / DB</span>
-        <span><i class="dot seg-view"></i>View / UI</span>
-        <span><i class="dot seg-cache"></i>Cache</span>
-        <span><i class="dot seg-http"></i>HTTP Client</span>
-        <span><i class="dot seg-app"></i>App / Self Time</span>
+    <div class="ep-split">
+      <div class="card ep-rail">
+        <div class="legend">
+          <span><i class="dot seg-db"></i>SQL / DB</span>
+          <span><i class="dot seg-view"></i>View / UI</span>
+          <span><i class="dot seg-cache"></i>Cache</span>
+          <span><i class="dot seg-http"></i>HTTP Client</span>
+          <span><i class="dot seg-app"></i>App / Self Time</span>
+        </div>
+        <table>
+          <thead>
+            <tr><th>Endpoint</th><th>RPM / Cnt</th><th>p95</th><th>Breakdown</th><th>Impact</th></tr>
+          </thead>
+          <tbody id="endpointsBody"></tbody>
+        </table>
       </div>
-      <table>
-        <thead>
-          <tr><th>Endpoint</th><th>RPM</th><th>Count</th><th>p50</th><th>p95</th><th>Apdex</th><th>Misery</th><th>Breakdown</th><th>Errors</th><th>N+1</th><th>Impact</th></tr>
-        </thead>
-        <tbody id="endpointsBody"></tbody>
-      </table>
+      <div>
+        <div id="endpointOverview" class="card">
+          <h3 style="margin:0 0 6px">Window Triage Overview</h3>
+          <div id="overviewSummary" class="muted">Select an endpoint on the left to inspect latency distribution, exemplar traces, and SQL queries.</div>
+        </div>
+        <div id="endpointDetail" class="hidden"></div>
+        <div id="traceDetail" class="hidden"></div>
+      </div>
     </div>
-    <div id="endpointDetail" class="hidden"></div>
-    <div id="traceDetail" class="hidden"></div>
   </section>
 
   <section id="tab-n1" class="hidden">
@@ -288,20 +300,35 @@ async function loadEndpoints() {
   });
   if (env) qs.set('environment', env);
   const data = await api('/api/v1/apm/endpoints?' + qs);
-  $('endpointsBody').innerHTML = data.items.map(r => `
+  const items = data.items || [];
+  let totalReqs = 0, maxP95 = 0;
+  for (const r of items) {
+    totalReqs += r.count || 0;
+    if ((r.p95_ms || 0) > maxP95) maxP95 = r.p95_ms || 0;
+  }
+  const ov = $('overviewSummary');
+  if (ov) {
+    ov.textContent = items.length
+      ? `${items.length} endpoints · ${totalReqs} requests · Peak p95 ${maxP95} ms — select an endpoint on the left to inspect detail.`
+      : 'No transactions recorded in selected window.';
+  }
+  $('endpointsBody').innerHTML = items.map(r => `
     <tr class="click" data-tx="${esc(r.transaction)}">
-      <td><div class="mono" style="font-weight:600">${esc(r.transaction)}</div><div class="muted" style="font-size:11px"><span class="badge">${esc(r.platform||'unknown')}</span> ${esc(r.op)} (${r.total_time_pct}% time)</div></td>
-      <td>${r.rpm}</td><td>${r.count}</td><td>${r.p50_ms} ms</td><td>${r.p95_ms} ms</td>
-      <td>${(r.apdex ?? 1).toFixed(2)}</td>
-      <td>${((r.user_misery ?? 0)*100).toFixed(1)}%</td>
+      <td><div class="mono" style="font-weight:600">${esc(r.transaction)}</div><div class="muted" style="font-size:11px"><span class="badge">${esc(r.platform||'unknown')}</span> ${esc(r.op)}${r.error_count ? ` <span class="badge err">${r.error_count} err</span>` : ''}${r.n_plus_one_count ? ` <span class="badge n1">${r.n_plus_one_count} N+1</span>` : ''}</div></td>
+      <td>${r.rpm} / ${r.count}</td>
+      <td>${r.p95_ms} ms</td>
       <td>${stackedBar(r.breakdown_ms)}</td>
-      <td>${r.error_count ? `<span class="badge err">${r.error_count}</span>` : '0'}</td>
-      <td>${r.n_plus_one_count ? `<span class="badge n1">${r.n_plus_one_count}</span>` : '0'}</td>
       <td><strong>${r.impact_score}</strong></td>
-    </tr>`).join('') || '<tr><td colspan="11" class="muted">No transactions in selected window.</td></tr>';
+    </tr>`).join('') || '<tr><td colspan="5" class="muted">No transactions in selected window.</td></tr>';
   document.querySelectorAll('#endpointsBody tr.click').forEach(tr => {
     tr.onclick = () => loadEndpointDetail(tr.dataset.tx);
   });
+}
+function closeEndpointDetailPanel() {
+  $('endpointDetail').classList.add('hidden');
+  $('traceDetail').classList.add('hidden');
+  $('endpointOverview').classList.remove('hidden');
+  document.querySelectorAll('#endpointsBody tr.click').forEach(tr => tr.classList.remove('sel'));
 }
 async function loadEndpointDetail(txName) {
   const { since, until } = timeRange();
@@ -309,12 +336,14 @@ async function loadEndpointDetail(txName) {
   const qs = new URLSearchParams({ project_id: $('projectSel').value || '1', transaction: txName, since_ms: since, until_ms: until });
   if (env) qs.set('environment', env);
   const d = await api('/api/v1/apm/endpoints/detail?' + qs);
+  document.querySelectorAll('#endpointsBody tr.click').forEach(tr => tr.classList.toggle('sel', tr.dataset.tx === txName));
+  $('endpointOverview').classList.add('hidden');
   const el = $('endpointDetail');
   el.classList.remove('hidden');
   el.innerHTML = `<div class="card">
     <div style="display:flex;justify-content:space-between;align-items:center">
       <h3 class="mono" style="margin:0">${esc(d.transaction)} <span class="badge">${esc(d.platform||'unknown')}</span></h3>
-      <button onclick="document.getElementById('endpointDetail').classList.add('hidden')">Close</button>
+      <button onclick="closeEndpointDetailPanel()">Overview</button>
     </div>
     <div class="grid" style="margin-top:12px">
       <div class="kpi"><div class="label">Requests / Apdex</div><div class="val">${d.count} / ${(d.apdex??1).toFixed(2)}</div></div>
@@ -344,6 +373,7 @@ async function loadEndpointDetail(txName) {
     ${d.aggregate_trace && d.aggregate_trace.tree_text ? `<h4>Aggregate Trace</h4><pre>${esc(d.aggregate_trace.tree_text)}</pre>` : ''}
   </div>`;
   el.querySelectorAll('tr[data-ev]').forEach(tr => tr.onclick = () => loadTrace(tr.dataset.ev));
+  if (window.innerWidth < 1080) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
 async function loadTrace(id) {
   const t = await api('/api/v1/apm/traces/' + encodeURIComponent(id));
@@ -375,6 +405,7 @@ async function loadTrace(id) {
     ${errs ? `<div style="margin:10px 0">${errs}</div>` : ''}
     <div style="margin-top:10px">${rows || '<div class="muted">No child spans captured.</div>'}</div>
   </div>`;
+  el.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
 }
 async function loadN1() {
   const { since, until } = timeRange();
